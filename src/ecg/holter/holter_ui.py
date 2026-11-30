@@ -2497,8 +2497,9 @@ class HolterMainWindow(QDialog):
             self._refresh_ui()
 
     def _refresh_st_episodes(self):
-        """Put the ST Elevation / ST Depression and T Inversion episodes of
-        this recording into the summary ('st_episodes', 't_episodes') and
+        """Put the ST Elevation / ST Depression and T wave (T Inversion and
+        Tall T Wave together) episodes of this recording into the summary
+        ('st_episodes', 't_episodes') and
         redraw the OVERVIEW and REPLAY tables. They are values, not auto
         arrhythmia marks: ischemia_detection reads the recording itself and
         has nothing to do with the auto arrhythmia detection or its button.
@@ -2512,7 +2513,8 @@ class HolterMainWindow(QDialog):
             if ecgh_path and os.path.exists(ecgh_path):
                 cached = get_cached_ischemia(ecgh_path)
                 if cached is not None:
-                    st_eps, t_eps = cached.get('st', []), cached.get('t', [])
+                    st_eps = cached.get('st', [])
+                    t_eps = cached.get('t', []) + cached.get('tall_t', [])
                     self._st_info = cached.get('st_info')
                     self._qrs_axis = cached.get('axis')
                 elif not getattr(self, '_ischemia_pending', False):
@@ -2522,7 +2524,7 @@ class HolterMainWindow(QDialog):
                         self._ischemia_pending = False
                         if getattr(self, 'session_dir', '') and                                 os.path.join(self.session_dir, 'recording.ecgh') == path:
                             self._st_episodes = result.get('st', [])
-                            self._t_episodes = result.get('t', [])
+                            self._t_episodes = result.get('t', []) + result.get('tall_t', [])
                             self._st_info = result.get('st_info')
                             self._qrs_axis = result.get('axis')
                             self._push_ischemia_to_panels()

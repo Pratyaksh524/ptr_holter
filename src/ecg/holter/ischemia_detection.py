@@ -1,7 +1,9 @@
 """
-Ischemia findings for Holter recordings: ST Elevation / ST Depression and T
-Inversion. These are VALUES shown in the Overview / Replay tables and the
-report -- not auto arrhythmia marks.
+Ischemia findings for Holter recordings: ST Elevation / ST Depression, T
+Inversion and Tall T Wave (detect_t_inversion_episodes /
+detect_tall_t_episodes, one T wave measurement for both: t_wave_chunks).
+These are VALUES shown in the Overview / Replay tables (the "T wave" row:
+both T findings) and the report -- not auto arrhythmia marks.
 
 Independent of the auto arrhythmia detection (auto marking): it is not called
 from it and does not read its rhythm segments. It reads the recording itself
@@ -66,19 +68,15 @@ from scipy.signal import savgol_filter
 ST_ELEVATION = 'ST Elevation'
 ST_DEPRESSION = 'ST Depression'
 T_INVERSION = 'T Inversion'
+TALL_T = 'Tall T Wave'
 ST_COLORS = {
     ST_ELEVATION: '#00E5A0',   # mint green
     ST_DEPRESSION: '#00BFFF',  # deep sky blue
     T_INVERSION: '#FFB020',    # amber
+    TALL_T: '#FF8A65',         # light coral
 }
 # every label this module produces (they are ischemia findings, not rhythms)
-ST_LABELS = (ST_ELEVATION, ST_DEPRESSION, T_INVERSION)
-
-# Same ADC scale the Full Disclosure measuring ruler uses (theme.ADC_TO_MV).
-try:
-    from .theme import ADC_TO_MV as _ADC_TO_MV
-except Exception:  # pragma: no cover - theme needs Qt in some environments
-    _ADC_TO_MV = 1.0 / 200.0
+ST_LABELS = (ST_ELEVATION, ST_DEPRESSION, T_INVERSION, TALL_T)
 
 _CHUNK_SEC = 10.0
 _CHUNK_PAD_SEC = 1.5
@@ -152,10 +150,28 @@ _MAX_QRS_MS = 120.0
 
 # T inversion (detect_t_inversion_episodes)
 _T_INVERSION_MV = -0.10          # T wave 1 mm (0.1 mV) or more below the PR baseline
+# The T wave is in the recorder's own mV, _SCREEN_ADC_PER_MV (~1133) ADC per
+# mV, as ST. Was theme.ADC_TO_MV (200 ADC per mV): every T read ~5.7x too
+# large -- a simulator sinus beat R 5.3 mV, T 1.5-2.0 mV instead of R 0.94,
+# T 0.27-0.34 (lead II / V4, 2026-10-16 09:40:05); the -1 mm T Inversion test
+# fell at -0.18 mm, and a "Tall T" read on 117 of 190 recordings.
 _T_MAX_HR = 120.0                # above this the T wave runs into the next P wave
 _T_START_AFTER_J_SEC = 0.06      # T search window starts here after the J point
 _T_MIN_PROMINENCE_MV = 0.02      # a real T wave is a turning point, not a slope
 _T_NOT_JUDGED = {'limb': ('aVR',), 'chest': ('V1',)}   # inverted T is normal there
+# Per beat, as the ST measurement: a lead's T is the value most of its beats
+# have (bins this wide), and a lead whose beats spread wider than this
+# (interquartile range) is noisy in that chunk and not judged -- mm (10 mm
+# per mV), as ST's 0.1 / 1 mm.
+_T_MODE_BIN_MM = 0.1
+_T_LEAD_SPREAD_MM = 1.0
+
+# Tall T wave (detect_tall_t_episodes): the T wave measured as for T Inversion
+# (_chunk_t_wave), taller than this above the PR baseline -- more than 5 mm in
+# a limb lead, more than 10 mm in a chest lead (10 mm per mV). Every lead is
+# judged; a group qualifies with _MIN_LEADS_IN_GROUP of its leads, as T
+# Inversion.
+_TALL_T_MV = {'limb': 0.5, 'chest': 1.0}
 
 
 def _fd_filter(x: np.ndarray, fs: float) -> np.ndarray:
@@ -605,21 +621,30 @@ def detect_st_episodes(
 
 
 def _chunk_t_wave(data: np.ndarray, lead_names: List[str], fs: float, pan_tompkins, ref_idx: int):
-    """T wave amplitude (mV, signed, relative to the PR-segment baseline) of
-    every lead of one chunk: ({'limb': {lead: mV}, 'chest': {lead: mV}}, heart
-    rate), or None when the chunk can't be measured (too few beats, beats of
-    different shapes, wide QRS, heart rate above _T_MAX_HR).
+    """T wave amplitude (mV, the recorder's _SCREEN_ADC_PER_MV; signed, relative to the PR-segment
+    baseline) of every lead of one chunk: ({'limb': {lead: mV}, 'chest':
+    {lead: mV}, 'noisy': [leads not to judge]}, heart rate), or None when the
+    chunk can't be measured (too few beats, irregular RR, beats of different
+    shapes, wide QRS, heart rate above _T_MAX_HR).
 
-    Measured on the median beat (same beats / QRS bounds / baseline as the ST
-    measurement). Search window: from J + 60 ms to 0.55 x RR after the R peak
-    (at most 0.50 s), so it never reaches the next P wave. The T wave is the
-    largest turning point (local peak or trough) of the smoothed beat inside
-    that window; a slope that only runs into the window edge (a downsloping ST
-    segment, the next P wave) is not a T wave and counts as 0."""
+    Measured on EVERY beat, as the ST measurement (_chunk_st): the median
+    beat only locates the QRS onset / J point; each beat's T is taken from
+    that beat's own PR baseline (40-10 ms before the QRS onset). Search
+    window: from J + 60 ms to 0.55 x RR after the R peak (at most 0.50 s), so
+    it never reaches the next P wave. A beat's T wave is the largest turning
+    point (local peak or trough) of the smoothed beat inside that window; a
+    slope that only runs into the window edge (a downsloping ST segment, the
+    next P wave) is not a T wave and counts as 0. The lead's T is the value
+    most of its beats have (_modal_st, _T_MODE_BIN_MM bins); a lead whose
+    beats spread more than _T_LEAD_SPREAD_MM (interquartile range) is
+    'noisy'. An irregular RR (Atrial Fibrillation, frequent ectopics) leaves
+    the chunk out: the PR segment holds f waves there, no baseline."""
     from scipy.signal import find_peaks
 
     peaks = [int(p) for p in pan_tompkins(np.asarray(data[ref_idx], dtype=float), fs=fs)]
     if len(peaks) < _MIN_BEATS:
+        return None
+    if _rr_irregular(peaks):
         return None
     rr = np.diff(peaks) / float(fs)
     if not rr.size:
@@ -628,12 +653,13 @@ def _chunk_t_wave(data: np.ndarray, lead_names: List[str], fs: float, pan_tompki
     hr = 60.0 / rr_med
     if hr > _T_MAX_HR:
         return None
-    built = _median_beats(data, peaks, ref_idx, fs)
+    built = _aligned_beats(data, peaks, ref_idx, fs)
     if built is None:
         return None
-    med, r_idx, corr = built
+    beats, r_idx, corr = built
     if corr < 0.9:
         return None
+    med = np.median(beats, axis=0)     # only to locate the QRS onset / J point
     bounds = _qrs_bounds(med, r_idx, fs)
     if bounds is None:
         return None
@@ -646,21 +672,29 @@ def _chunk_t_wave(data: np.ndarray, lead_names: List[str], fs: float, pan_tompki
     if base_lo < 0 or t_hi - t_lo < int(0.08 * fs):
         return None
     win = int(0.04 * fs) | 1                      # ~40 ms smoothing, odd
-    min_prom = _T_MIN_PROMINENCE_MV / _ADC_TO_MV
-    out = {'limb': {}, 'chest': {}}
+    min_prom = _T_MIN_PROMINENCE_MV * _SCREEN_ADC_PER_MV
+    to_mm = _MM_PER_MV
+    out = {'limb': {}, 'chest': {}, 'noisy': []}
     for li, name in enumerate(lead_names):
         group = 'limb' if name in LIMB_LEADS else 'chest' if name in CHEST_LEADS else None
-        if group is None or li >= med.shape[0]:
+        if group is None or li >= beats.shape[1]:
             continue
-        x = np.asarray(med[li], dtype=float)
-        x = savgol_filter(x, win, 3) if x.size > win else x
-        seg = x[t_lo:t_hi + 1] - float(np.mean(x[base_lo:base_hi]))
-        cand = []
-        for sign in (1.0, -1.0):
-            idx, _ = find_peaks(sign * seg, prominence=min_prom)
-            cand.extend(float(seg[i]) for i in idx)
-        amp = max(cand, key=abs) if cand else 0.0
-        out[group][name] = amp * _ADC_TO_MV
+        per_beat = []
+        for x in beats[:, li, :]:
+            x = np.asarray(x, dtype=float)
+            x = savgol_filter(x, win, 3) if x.size > win else x
+            seg = x[t_lo:t_hi + 1] - float(np.mean(x[base_lo:base_hi]))   # this beat's own baseline
+            cand = []
+            for sign in (1.0, -1.0):
+                idx, _ = find_peaks(sign * seg, prominence=min_prom)
+                cand.extend(float(seg[i]) for i in idx)
+            per_beat.append((max(cand, key=abs) if cand else 0.0) / _SCREEN_ADC_PER_MV)
+        per_beat = np.asarray(per_beat, dtype=float)
+        level, _ = _modal_st(per_beat, per_beat, _T_MODE_BIN_MM / to_mm)
+        out[group][name] = float(level)
+        q1, q3 = np.percentile(per_beat, [25, 75])
+        if (q3 - q1) * to_mm > _T_LEAD_SPREAD_MM:
+            out['noisy'].append(name)
     return out, hr
 
 
@@ -669,29 +703,43 @@ def _t_chunk_label(t_mv: Dict[str, Dict[str, float]]):
     leads are judged separately, never mixed: a group qualifies when at least
     _MIN_LEADS_IN_GROUP of its leads have a T wave at or below
     _T_INVERSION_MV. aVR and V1 are not judged (an inverted T is normal
-    there). The returned dict holds the leads of the groups that qualified."""
+    there), nor a lead noisy in that chunk. The returned dict holds the
+    leads of the groups that qualified."""
     inverted = {}
+    noisy = set(t_mv.get('noisy', ()))
     for key in ('limb', 'chest'):
         inv = {name: float(mv) for name, mv in t_mv[key].items()
-               if name not in _T_NOT_JUDGED[key] and mv <= _T_INVERSION_MV}
+               if name not in _T_NOT_JUDGED[key] and name not in noisy and mv <= _T_INVERSION_MV}
         if len(inv) >= _MIN_LEADS_IN_GROUP:
             inverted.update(inv)
     return (T_INVERSION, inverted) if inverted else (None, {})
 
 
-def detect_t_inversion_episodes(
-    reader,
-    make_time_strs: Optional[Callable[[float, float], tuple]] = None,
-) -> List[Dict[str, Any]]:
-    """Return T Inversion episodes as segment dicts, same format as
-    detect_st_episodes() ('st_leads', 'st_mv', 'st_lead_mm' = qualifying
-    leads, 'st_all_mm' = T amplitude of all 12 leads, all in mm / worst = most
-    negative).
+def _tall_t_chunk_label(t_mv: Dict[str, Dict[str, float]]):
+    """(TALL_T | None, {lead: T mV}) for one chunk. Limb leads and chest leads
+    are judged separately, never mixed: a group qualifies when at least
+    _MIN_LEADS_IN_GROUP of its leads have a T wave taller than _TALL_T_MV of
+    that group (limb > 0.5 mV = 5 mm, chest > 1.0 mV = 10 mm). Every lead is
+    judged but one noisy in that chunk. The returned dict holds the leads of
+    the groups that qualified."""
+    tall = {}
+    noisy = set(t_mv.get('noisy', ()))
+    for key in ('limb', 'chest'):
+        hit = {name: float(mv) for name, mv in t_mv[key].items()
+               if name not in noisy and mv > _TALL_T_MV[key]}
+        if len(hit) >= _MIN_LEADS_IN_GROUP:
+            tall.update(hit)
+    return (TALL_T, tall) if tall else (None, {})
 
-    Reads the recording itself in 10 s chunks, every lead through the Full
-    Disclosure filter, exactly like detect_st_episodes(); chunks whose beats
-    differ in shape, with a wide QRS or above _T_MAX_HR are skipped; episodes
-    need >= _MIN_EPISODE_SEC and gaps up to _MERGE_GAP_SEC are joined."""
+
+def t_wave_chunks(reader) -> List[tuple]:
+    """The T wave of every lead in every 10 s chunk of the recording
+    (_chunk_t_wave): [(start s, end s, {'limb': {lead: mV}, 'chest': {lead:
+    mV}})], the chunks that could be measured only. Read once and handed to
+    detect_t_inversion_episodes and detect_tall_t_episodes. Reads the
+    recording itself, every lead through the Full Disclosure filter, exactly
+    like detect_st_episodes(); chunks whose beats differ in shape, with a
+    wide QRS or above _T_MAX_HR are left out."""
     try:
         from ecg.pan_tompkins import pan_tompkins
     except ImportError:  # pragma: no cover
@@ -704,14 +752,7 @@ def detect_t_inversion_episodes(
         return []
     ref_name = next((n for n in ('II', 'V5', 'I', 'V6') if n in lead_names), lead_names[0])
     ref_idx = lead_names.index(ref_name)
-
-    if make_time_strs is None:
-        def make_time_strs(s_sec, e_sec):
-            def fmt(t):
-                return f"{int(t // 3600):02d}:{int((t % 3600) // 60):02d}:{int(t % 60):02d}"
-            return fmt(s_sec), fmt(e_sec)
-
-    positives = []     # (start, end, {lead: mV qualifying}, {lead: mV all})
+    out = []
     for t, t_end in _chunks(total):
         try:
             data = _read_chunk(reader, t, t_end, total, fs)
@@ -719,25 +760,40 @@ def detect_t_inversion_episodes(
                 continue
             result = _chunk_t_wave(data, lead_names[:data.shape[0]], fs, pan_tompkins, ref_idx)
             if result is not None:
-                t_mv, _hr = result
-                label, lead_mv = _t_chunk_label(t_mv)
-                if label is not None:
-                    all_mv = {**t_mv['limb'], **t_mv['chest']}
-                    positives.append((t, t_end, lead_mv, all_mv))
+                out.append((t, t_end, result[0]))
         except Exception as e:
-            print(f"[T Inversion Detect] Chunk error {t:.1f}s: {e}")
+            print(f"[T wave] Chunk error {t:.1f}s: {e}")
+    return out
 
-    # Episodes: gaps up to _MERGE_GAP_SEC joined; per lead the most negative T
-    # of the episode is kept.
+
+def _t_episodes(chunks, chunk_label, label: str, worst, make_time_strs) -> List[Dict[str, Any]]:
+    """Episodes of one T wave finding from t_wave_chunks: the chunks
+    chunk_label marks, gaps up to _MERGE_GAP_SEC joined, kept from
+    _MIN_EPISODE_SEC; per lead the worst T of the episode (worst = min for
+    an inversion, max for a tall T). Segment dicts as detect_st_episodes()
+    ('st_leads', 'st_mv' = the worst qualifying value, 'st_lead_mm' =
+    qualifying leads, 'st_all_mm' = T of all 12 leads, in mm)."""
+    if make_time_strs is None:
+        def make_time_strs(s_sec, e_sec):
+            def fmt(t):
+                return f"{int(t // 3600):02d}:{int((t % 3600) // 60):02d}:{int(t % 60):02d}"
+            return fmt(s_sec), fmt(e_sec)
+
+    positives = []     # (start, end, {lead: mV qualifying}, {lead: mV all})
+    for t, t_end, t_mv in chunks:
+        found, lead_mv = chunk_label(t_mv)
+        if found is not None:
+            positives.append((t, t_end, lead_mv, {**t_mv['limb'], **t_mv['chest']}))
+
     episodes = []
     for s_sec, e_sec, lead_mv, all_mv in positives:
         if episodes and s_sec - episodes[-1]['end_sec'] <= _MERGE_GAP_SEC:
             ep = episodes[-1]
             ep['end_sec'] = e_sec
             for lead, v in lead_mv.items():
-                ep['lead_mv'][lead] = min(ep['lead_mv'][lead], v) if lead in ep['lead_mv'] else v
+                ep['lead_mv'][lead] = worst(ep['lead_mv'][lead], v) if lead in ep['lead_mv'] else v
             for lead, v in all_mv.items():
-                ep['all_mv'][lead] = min(ep['all_mv'][lead], v) if lead in ep['all_mv'] else v
+                ep['all_mv'][lead] = worst(ep['all_mv'][lead], v) if lead in ep['all_mv'] else v
             continue
         episodes.append({'start_sec': s_sec, 'end_sec': e_sec,
                          'lead_mv': dict(lead_mv), 'all_mv': dict(all_mv)})
@@ -751,18 +807,53 @@ def detect_t_inversion_episodes(
         out.append({
             'start_sec': float(ep['start_sec']),
             'end_sec': float(ep['end_sec']),
-            'label': T_INVERSION,
-            'color': ST_COLORS[T_INVERSION],
+            'label': label,
+            'color': ST_COLORS[label],
             'start_time_str': s_str,
             'end_time_str': e_str,
-            'detected_rhythm': T_INVERSION,
+            'detected_rhythm': label,
             'st_leads': leads,
-            'st_mv': round(float(min(ep['lead_mv'].values())), 3),
+            'st_mv': round(float(worst(ep['lead_mv'].values())), 3),
             'st_lead_mm': {lead: round(ep['lead_mv'][lead] * _MM_PER_MV, 1) for lead in leads},
             'st_all_mm': {lead: round(v * _MM_PER_MV, 1) for lead, v in
                           sorted(ep['all_mv'].items(), key=lambda kv: _lead_order(kv[0]))},
         })
     return out
+
+
+def detect_t_inversion_episodes(
+    reader,
+    make_time_strs: Optional[Callable[[float, float], tuple]] = None,
+    chunks: Optional[List[tuple]] = None,
+) -> List[Dict[str, Any]]:
+    """Return T Inversion episodes as segment dicts, same format as
+    detect_st_episodes() ('st_leads', 'st_mv', 'st_lead_mm' = qualifying
+    leads, 'st_all_mm' = T amplitude of all 12 leads, all in mm / worst = most
+    negative).
+
+    The T waves of t_wave_chunks (`chunks` when already measured): chunks
+    whose beats differ in shape, with a wide QRS or above _T_MAX_HR are
+    skipped; a chunk qualifies by _t_chunk_label; episodes need >=
+    _MIN_EPISODE_SEC and gaps up to _MERGE_GAP_SEC are joined."""
+    if chunks is None:
+        chunks = t_wave_chunks(reader)
+    return _t_episodes(chunks, _t_chunk_label, T_INVERSION, min, make_time_strs)
+
+
+def detect_tall_t_episodes(
+    reader,
+    make_time_strs: Optional[Callable[[float, float], tuple]] = None,
+    chunks: Optional[List[tuple]] = None,
+) -> List[Dict[str, Any]]:
+    """Return Tall T Wave episodes as segment dicts, the same format as
+    detect_t_inversion_episodes() (worst = tallest): the T wave taller than
+    5 mm in a limb lead or 10 mm in a chest lead (_TALL_T_MV), in
+    _MIN_LEADS_IN_GROUP leads of one group (_tall_t_chunk_label), in the T
+    waves of t_wave_chunks (`chunks` when already measured); the same
+    skipped chunks, episode length and joining as T Inversion."""
+    if chunks is None:
+        chunks = t_wave_chunks(reader)
+    return _t_episodes(chunks, _tall_t_chunk_label, TALL_T, max, make_time_strs)
 
 
 _CACHE_FILENAME = 'ischemia_cache.json'
@@ -774,7 +865,7 @@ _code_hash: Optional[str] = None
 def _code_fingerprint() -> str:
     """Hash of the code this result depends on: this module, axis_detection
     and everything of the ecg package they import, transitively (the
-    filters, the R-peak detector, the file reader, the theme constants --
+    filters, the R-peak detector, the file reader --
     cache_fingerprint.code_fingerprint follows the imports itself). Not the
     arrhythmia detection or the UI. In a frozen build (no sources) the
     build's fingerprint (cache_fingerprint.frozen_build_fingerprint); '' when
@@ -828,9 +919,10 @@ def get_cached_ischemia(path: str) -> Optional[Dict[str, List[Dict[str, Any]]]]:
 
 
 def compute_ischemia(path: str) -> Dict[str, List[Dict[str, Any]]]:
-    """ST and T Inversion episodes and the QRS axis (axis_detection) of the
-    recording at `path`: {'st': [...], 't': [...], 'st_info': {...},
-    'axis': {...}} (opens and closes the reader), cached in memory
+    """ST, T Inversion and Tall T Wave episodes and the QRS axis
+    (axis_detection) of the recording at `path`: {'st': [...], 't': [...]
+    (T Inversion), 'tall_t': [...], 'st_info': {...}, 'axis': {...}} (opens
+    and closes the reader; the T waves measured once for both), cached in memory
     and next to the recording. Blocking; ischemia_async() runs it on a worker
     thread."""
     import json
@@ -840,8 +932,10 @@ def compute_ischemia(path: str) -> Dict[str, List[Dict[str, Any]]]:
     try:
         st_info: Dict[str, Any] = {}
         from .axis_detection import detect_qrs_axis
+        t_chunks = t_wave_chunks(reader)
         result = {'st': detect_st_episodes(reader, info=st_info),
-                  't': detect_t_inversion_episodes(reader), 'st_info': st_info,
+                  't': detect_t_inversion_episodes(reader, chunks=t_chunks),
+                  'tall_t': detect_tall_t_episodes(reader, chunks=t_chunks), 'st_info': st_info,
                   'axis': detect_qrs_axis(reader)}
     finally:
         reader.close()
@@ -919,6 +1013,53 @@ def ischemia_async(path: str, on_done: Callable[[Dict[str, List[Dict[str, Any]]]
 
 
 _ST_OVERVIEW_EVENTS = 5
+
+
+def format_t_wave_summary(episodes: Optional[List[Dict[str, Any]]], multiline: bool = False,
+                          info: Optional[Dict[str, Any]] = None) -> str:
+    """Text for the Overview / Replay "T wave" row: the T Inversion and Tall
+    T Wave episodes together (episodes: both lists, any order; None when
+    detection hasn't run -- then "-"). Count and total time, then per
+    episode in time order its system start - end time, duration and kind
+    ("Inversion" / "Tall"), and its qualifying leads as "<lead> <value>" in
+    mm (the most negative / the tallest T of the episode), limb and chest
+    leads on their own lines; the longest _ST_OVERVIEW_EVENTS, then "+N
+    more". `info` (detect_st_episodes) gives the recording's start time.
+    multiline=True puts the parts on separate lines (for the tables),
+    otherwise they are joined with " | "."""
+    if episodes is None:
+        return "-"
+    sep = "\n" if multiline else " | "
+    eps = [e for e in episodes if e.get('label') in (T_INVERSION, TALL_T)]
+    if not eps:
+        return "None"
+    start = float((info or {}).get('start_time', 0.0) or 0.0)
+
+    def clock(sec):
+        if start > 0:
+            from datetime import datetime
+            return datetime.fromtimestamp(start + sec).strftime('%H:%M:%S')
+        return f"{int(sec // 3600):02d}:{int((sec % 3600) // 60):02d}:{int(sec % 60):02d}"
+
+    def dur(sec):
+        return f"{int(sec // 60)}m{int(sec % 60):02d}s"
+
+    kind = {T_INVERSION: 'Inversion', TALL_T: 'Tall'}
+    total = sum(max(0.0, float(e['end_sec']) - float(e['start_sec'])) for e in eps)
+    longest = sorted(eps, key=lambda e: float(e['start_sec']) - float(e['end_sec']))[:_ST_OVERVIEW_EVENTS]
+    shown = sorted(longest, key=lambda e: float(e['start_sec']))
+    lines = [f"{len(eps)} event{'s' if len(eps) != 1 else ''}, {dur(total)} (mm)"]
+    for i, e in enumerate(shown, 1):
+        s, en = float(e['start_sec']), float(e['end_sec'])
+        lines.append(f"{i}) {clock(s)} - {clock(en)} ({dur(en - s)}) {kind[e['label']]}")
+        mm = e.get('st_lead_mm') or {}
+        for group, names in (('Limb', LIMB_LEADS), ('Chest', CHEST_LEADS)):
+            leads = ", ".join(f"{lead} {float(mm[lead]):+.1f}" for lead in names if lead in mm)
+            if leads:
+                lines.append(f"    {group}: {leads}")
+    if len(eps) > len(shown):
+        lines.append(f"+{len(eps) - len(shown)} more (report)")
+    return sep.join(lines)
 
 
 def format_st_summary(episodes: Optional[List[Dict[str, Any]]], label: str, multiline: bool = False,

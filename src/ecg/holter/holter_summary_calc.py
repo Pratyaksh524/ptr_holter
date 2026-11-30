@@ -767,6 +767,14 @@ def _reclassify_beats_advanced(beats: List[Dict[str, Any]]) -> None:
                             beats[j]['short_code'] = 'Q'
                             beats[j]['is_artifact'] = True
 
+# Badge name of a paced beat by its 'pace' (ectopic_beats_detector._label_paced).
+PACED_BEAT_NAMES = {
+    'A': 'Atrial Paced Beat',
+    'V': 'Ventricular Paced Beat',
+    'AV': 'AV Sequential Paced Beat',
+}
+
+
 def get_template_beats_for_badges(beats: List[Dict[str, Any]], arrhythmias: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     Generate rich badge items for ALL ventricular ectopy (VE), supraventricular ectopy (SVE),
@@ -839,6 +847,11 @@ def get_template_beats_for_badges(beats: List[Dict[str, Any]], arrhythmias: List
         code = beat.get('short_code', '')
         pattern = beat.get('rhythm_pattern', '')
         beat_color = beat.get('color', '')
+        # A paced beat is named by what the pacemaker paced (its 'pace' from
+        # ectopic_beats_detector), not by the pattern label_beat_sequences
+        # gives every beat that is not V / S ('Normal').
+        if code == 'P':
+            pattern = PACED_BEAT_NAMES.get(beat.get('pace'), 'Paced Beat')
 
         # Show badges for:
         # 1. Explicitly ectopic beats (V, S, P, AF codes)

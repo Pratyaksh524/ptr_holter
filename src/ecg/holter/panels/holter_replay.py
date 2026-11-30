@@ -50,7 +50,7 @@ from ..tool_engine import ECGToolEngine
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas, HolterRRTrendCanvas, HRTrendCanvas
 
 # 6. HOLTER REPLAY PANEL
-from ..ischemia_detection import ST_DEPRESSION, ST_ELEVATION, T_INVERSION, format_st_summary
+from ..ischemia_detection import ST_DEPRESSION, ST_ELEVATION, format_st_summary, format_t_wave_summary
 
 # -- REPLAY look: KPI tiles, segmented toggles, class-coloured filters --------
 # Colours of the Lorenz classes, as LorenzCanvas draws the dots.
@@ -1409,7 +1409,7 @@ class HolterReplayPanel(QWidget):
             v_item.setForeground(QColor(UI_TEXT))
             self._overview_table.setItem(r, 0, n_item)
             self._overview_table.setItem(r, 1, v_item)
-            if name in ('T Inversion', 'ST Elevation', 'ST Depression') and "\n" in str(value):
+            if name in ('T wave', 'ST Elevation', 'ST Depression') and "\n" in str(value):
                 # limb leads on one line, chest leads below; wrapped to the column
                 self._overview_table.resizeRowToContents(r)
                 self._overview_table.setRowHeight(r, max(self._overview_table.rowHeight(r), 24))
@@ -1423,7 +1423,7 @@ class HolterReplayPanel(QWidget):
             name_item, value_item = table.item(r, 0), table.item(r, 1)
             if name_item is None or value_item is None:
                 continue
-            if name_item.text() in ('T Inversion', 'ST Elevation', 'ST Depression') and "\n" in value_item.text():
+            if name_item.text() in ('T wave', 'ST Elevation', 'ST Depression') and "\n" in value_item.text():
                 table.resizeRowToContents(r)
                 table.setRowHeight(r, max(table.rowHeight(r), 24))
 
@@ -1455,7 +1455,9 @@ class HolterReplayPanel(QWidget):
         # 'st_mv' stored in metrics.jsonl (one Lead II reading taken while
         # recording, never recomputed, seen reading up to 9 mV) is no longer
         # shown. "-" until the episodes have been calculated.
-        t_inversion_str = format_st_summary((getattr(self, '_summary', None) or {}).get('t_episodes'), T_INVERSION, multiline=True)
+        # T wave: T Inversion and Tall T Wave episodes, system time, leads in mm
+        t_wave_str = format_t_wave_summary((getattr(self, '_summary', None) or {}).get('t_episodes'), multiline=True,
+                                           info=(getattr(self, '_summary', None) or {}).get('st_info'))
         # ST: event list, Full Disclosure screen mm (average/max per lead)
         st_episodes = (getattr(self, '_summary', None) or {}).get('st_episodes')
         st_info = (getattr(self, '_summary', None) or {}).get('st_info')
@@ -1474,7 +1476,7 @@ class HolterReplayPanel(QWidget):
             ("AF Duration", af_dur_str),
             ("V Total", str(ve)),
             ("S Total", str(sve)),
-            ("T Inversion", t_inversion_str),
+            ("T wave", t_wave_str),
             ("ST Elevation", st_elevation_str),
             ("ST Depression", st_depression_str),
         ]

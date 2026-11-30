@@ -85,7 +85,7 @@ class HolterEventsPanel(QWidget):
         # Title; on the right the event-type filter and how many rows show.
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
-        ev_title = QLabel("PAC/PVC Events")
+        ev_title = QLabel("Events")
         ev_title.setStyleSheet(_card_title_style())
         title_row.addWidget(ev_title)
         title_row.addStretch(1)

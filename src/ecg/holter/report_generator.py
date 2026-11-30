@@ -353,15 +353,17 @@ _FD_BEATS_CACHE = 'full_disclosure_beats_cache.json'
 
 def _fd_beats_key(session_dir: str) -> Optional[str]:
     """The key full_disclosure_beats_cache.json is saved under: the file
-    (size / time), the strip's beat-finding code (panels/holter_widgets.py
-    and every ecg file it imports) and the clinical configuration; None when
+    (size / time), the strip's beat-finding code (panels/holter_widgets.py,
+    ectopic_beats_detector.py -- the pacing spikes taken out first -- and
+    every ecg file they import) and the clinical configuration; None when
     the file or the code cannot be read (no disk cache then)."""
     ecgh = os.path.join(session_dir, 'recording.ecgh')
     try:
         from .cache_fingerprint import clinical_config_fingerprint, code_fingerprint
         st = os.stat(ecgh)
-        code = code_fingerprint([os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                              'panels', 'holter_widgets.py')])
+        here = os.path.dirname(os.path.abspath(__file__))
+        code = code_fingerprint([os.path.join(here, 'panels', 'holter_widgets.py'),
+                                 os.path.join(here, 'ectopic_beats_detector.py')])
         if code:
             return (f"fd_beats|{os.path.abspath(ecgh)}|{st.st_size}|{st.st_mtime_ns}|{code}"
                     f"|cfg={clinical_config_fingerprint()}")
@@ -374,13 +376,18 @@ def _full_disclosure_beat_times(session_dir: str, compute: bool = True) -> Optio
     """R-peak times (s) of the whole recording exactly as the Full Disclosure
     strip finds them for its RR / HR numbers (panels.holter_widgets.
     StableBeatTimes: fixed 10 s chunks, so the same beats whatever the
-    scroll). The report's Heart Rate figures come from these, so a Min /
-    Max / Avg on page 1 or in the hourly table is one the strip prints.
+    scroll; on the signal without pacing spikes, ectopic_beats_detector.
+    without_pacing_spikes -- a spike counted as a beat read 227 bpm in an
+    AV-sequential paced rhythm, 2026-11-27 14:25:38). The report's Heart
+    Rate figures come from these, so a Min / Max / Avg on page 1 or in the
+    hourly table is one the strip prints.
 
     Saved next to the recording (full_disclosure_beats_cache.json), keyed by
     the file (size / time), the strip's beat-finding code (panels/
-    holter_widgets.py and every ecg file it imports -- not the arrhythmia
-    detection's: these beats do not come from it) and the clinical
+    holter_widgets.py, ectopic_beats_detector.py for the pacing spikes, and
+    every ecg file they import -- the second brings in the same files as the
+    auto segments' key, so these are found again exactly when the analysis
+    is, or when the strip's own code changes) and the clinical
     configuration: a 24 h recording takes about 2 min (12 ms per 10 s
     chunk), and a reopened report must not pay that again. None when the
     recording cannot be read -- or, with compute=False, when there is no
@@ -404,9 +411,11 @@ def _full_disclosure_beat_times(session_dir: str, compute: bool = True) -> Optio
     try:
         from .file_format import ECGHFileReader
         from .panels.holter_widgets import StableBeatTimes
+        from .ectopic_beats_detector import without_pacing_spikes
         reader = ECGHFileReader(ecgh)
         try:
-            beats = [float(t) for t in StableBeatTimes(reader).peaks_between(0.0, float(reader.duration_sec))]
+            beats = [float(t) for t in StableBeatTimes(without_pacing_spikes(reader)).peaks_between(
+                0.0, float(reader.duration_sec))]
         finally:
             try:
                 reader.close()

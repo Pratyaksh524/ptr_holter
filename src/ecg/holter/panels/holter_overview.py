@@ -47,11 +47,11 @@ from ..holter_helpers import (
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas, HolterRRTrendCanvas, HRTrendCanvas
 
 # 4. HOLTER OVERVIEW PANEL
-from ..ischemia_detection import ST_DEPRESSION, ST_ELEVATION, T_INVERSION, format_st_summary
+from ..ischemia_detection import ST_DEPRESSION, ST_ELEVATION, format_st_summary, format_t_wave_summary
 from ..axis_detection import format_axis_events, format_axis_summary
 
 # rows whose value is several lines, sized to their wrapped text
-_MULTILINE_ROWS = ('T Inversion', 'ST Elevation', 'ST Depression', 'QRS Axis', 'Axis Deviation')
+_MULTILINE_ROWS = ('T wave', 'ST Elevation', 'ST Depression', 'QRS Axis', 'Axis Deviation')
 
 class HolterOverviewPanel(QWidget):
     def __init__(self, parent=None):
@@ -424,7 +424,9 @@ class HolterExpertReviewPanel(QWidget):
             ("Pacing Min HR", "-"),
             ("Longest RR", f"{summary.get('longest_rr_ms', 0)/1000:.2f}s"),
             ("RRI (\u22652.0s)", f"{summary.get('pauses', 0)}"),
-            ("T Inversion", format_st_summary(summary.get('t_episodes'), T_INVERSION, multiline=True)),
+            # T wave: T Inversion and Tall T Wave episodes, system time, leads in mm
+            ("T wave", format_t_wave_summary(summary.get('t_episodes'), multiline=True,
+                                             info=summary.get('st_info'))),
             # ST: event list, Full Disclosure screen mm (average/max per lead)
             ("ST Elevation", format_st_summary(summary.get('st_episodes'), ST_ELEVATION, multiline=True,
                                                info=summary.get('st_info'))),
@@ -444,7 +446,7 @@ class HolterExpertReviewPanel(QWidget):
             ("AF / AFL", ("AVG HR of Af/AF", "Duration of Af/AF")),
             ("PACING", ("Paced Beats", "Pacing AVG HR", "Pacing Max HR", "Pacing Min HR")),
             ("RR / PAUSE", ("Longest RR", "RRI (\u22652.0s)")),
-            ("ST / T", ("T Inversion", "ST Elevation", "ST Depression")),
+            ("ST / T", ("T wave", "ST Elevation", "ST Depression")),
             ("QRS AXIS", ("QRS Axis", "Axis Deviation")),
         )
         section_before = {names[0]: title for title, names in sections}
