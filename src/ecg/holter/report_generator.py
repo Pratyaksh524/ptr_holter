@@ -19,7 +19,7 @@ import time
 import traceback
 import numpy as np
 from datetime import datetime
-from typing import List, Dict, Optional
+from typing import Any, List, Dict, Optional, Sequence, Tuple
 
 from .session_store import load_events, load_metrics
 
@@ -537,6 +537,260 @@ def _hr_min_avg_max(pairs):
     return {'avg': 60.0 * len(pairs) / total,
             'min': 60.0 / slow[1], 'min_t': slow[2],
             'max': 60.0 / fast[1], 'max_t': fast[2]}
+
+
+# ---------------------------------------------------------------------------
+# The recording's summary numbers as the report prints them -- one source for
+# the report (below), OVERVIEW and REPLAY (holter_ui._set_report_stats), so
+# the three show the same values. From the saved analyses
+# (recording_analysis), never the live 5 s chunks of metrics.jsonl (which
+# read e.g. VE 0, SVE 0, Max HR 200 and AF Duration 0.0 m where the report
+# had real values):
+#   - total beats, VE / SVE, paced beats: the PVC / PAC detector
+#     (ectopic_beats_detector) -- the report's page-1 denominator;
+#   - Avg / Max / Min HR: the Full Disclosure beats (60 / RR of each pair, as
+#     the strip prints), pairs touching Unidentified, Ventricular Fibrillation
+#     or Asystole left out -- report page 1 (hr_focus too);
+#   - Sinus Max / Min HR: hr_focus (the detector's sinus N-N intervals);
+#   - Longest RR and the pauses (>= PAUSE_SEC): the detector's beats,
+#     Unidentified / VFib stretches left out;
+#   - Tachy / Brady time: the Full Disclosure beat pairs, runs of
+#     RATE_RUN_BEATS beats (rate_time);
+#   - X (artifact beats): the Lorenz plots' X class (lorenz_beats);
+#   - AF / Flutter: the auto segments the report counts
+#     (_load_auto_segment_events: only when "Auto Arrhythmia Detection" is on,
+#     deleted segments left out), their HR from the Full Disclosure beat
+#     pairs inside them;
+#   - paced rate: the pacing interval (paced_stats).
+# ---------------------------------------------------------------------------
+STATS_NO_QRS_LABELS = ('Unidentified', 'Ventricular Fibrillation')
+# A paced-to-paced RR counts as the pacing interval only under this x the
+# median of the last PACING_RECENT such RRs: a missed capture between two
+# paced beats makes it about twice the interval -- a pacing pause, not a rate
+# (44 bpm at 2026-11-27 14:25:58, the pacing at 75). A local median follows a
+# rate-responsive pacemaker.
+PACING_PAUSE_FRACTION = 1.5
+PACING_RECENT = 8
+# Tachy / Brady time: Full Disclosure beat pairs (the report's HR) faster
+# than TACHY_BPM / slower than BRADY_BPM, only in runs of at least
+# RATE_RUN_BEATS beats in a row -- a lone fast PVC coupling or one long RR is
+# no tachycardia / bradycardia (was: every live 5 s chunk whose mean HR was
+# over / under, counted as 4 s).
+TACHY_BPM = 100.0
+BRADY_BPM = 60.0
+RATE_RUN_BEATS = 5
+# A pause: an RR of at least this between two of the detector's beats (the
+# Longest RR's beats). Was: the live 5 s chunks' RRs -- a beat the live pass
+# missed made one, a pause across two chunks was not seen.
+PAUSE_SEC = 2.0
+
+
+def _beat_code(beat: Dict[str, Any]) -> str:
+    """A beat's class: the pattern code (short_code) when it has one, else
+    the detector's label."""
+    return str(beat.get('short_code') or beat.get('label') or '')
+
+
+def _stat_spans(segments, labels: Optional[Sequence[str]] = None) -> List[Tuple[float, float]]:
+    """(start s, end s) of the segments, only those labelled `labels` when given."""
+    out = []
+    for s in segments or []:
+        if labels is not None and str(s.get('label', '')) not in labels:
+            continue
+        try:
+            out.append((float(s.get('start_sec', 0.0) or 0.0), float(s.get('end_sec', 0.0) or 0.0)))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def paced_stats(beats: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Paced beats of `beats` (the detector's, time order; 'P' with 'pace'
+    'A' / 'V' / 'AV'): {'total', 'by_kind': {'A', 'V', 'AV'}, 'rates_bpm'
+    (60 / each pacing interval, see PACING_PAUSE_FRACTION), 'max', 'min',
+    'avg' (bpm, None without a pacing interval)}. A pause before a paced
+    beat from a sinus beat is no pacing rate either (39 bpm at
+    2026-11-27 14:45:19)."""
+    total = 0
+    by_kind = {'A': 0, 'V': 0, 'AV': 0}
+    rates: List[float] = []
+    recent: List[float] = []
+    prev = None
+    for b in beats or []:
+        ts = float(b.get('timestamp', 0.0) or 0.0)
+        if _beat_code(b) == 'P':
+            total += 1
+            if b.get('pace') in by_kind:
+                by_kind[b['pace']] += 1
+            if prev is not None and _beat_code(prev) == 'P':
+                rr = ts - float(prev.get('timestamp', 0.0) or 0.0)
+                if rr > 0 and (not recent or rr < PACING_PAUSE_FRACTION * float(np.median(recent))):
+                    rates.append(60.0 / rr)
+                    recent = (recent + [rr])[-PACING_RECENT:]
+        prev = b
+    return {'total': total, 'by_kind': by_kind, 'rates_bpm': rates,
+            'max': max(rates) if rates else None, 'min': min(rates) if rates else None,
+            'avg': (sum(rates) / len(rates)) if rates else None}
+
+
+def longest_rr(beat_times: Sequence[float], no_qrs: Sequence[Tuple[float, float]]) -> Tuple[float, float]:
+    """(ms, s of its first beat) of the longest RR between consecutive beats,
+    RRs touching a span of `no_qrs` (Unidentified / VFib: no QRS to read)
+    left out; equal RRs to the 10 ms shown give the first one. (0, 0) when
+    there is none."""
+    best_cs, best_ms, best_t = 0, 0.0, 0.0
+    ts = sorted(float(t) for t in beat_times)
+    for t0, t1 in zip(ts, ts[1:]):
+        if t1 <= t0 or any(s < t1 and t0 < e for s, e in no_qrs):
+            continue
+        cs = int(round((t1 - t0) * 100.0))
+        if cs > best_cs:
+            best_cs, best_ms, best_t = cs, (t1 - t0) * 1000.0, t0
+    return best_ms, best_t
+
+
+def pause_list(beat_times: Sequence[float], no_qrs: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    """(s of its first beat, RR s) of every RR >= PAUSE_SEC between
+    consecutive beats, RRs touching a span of `no_qrs` (Unidentified / VFib:
+    no QRS to read) left out -- an Asystole is a pause and counts."""
+    out = []
+    ts = sorted(float(t) for t in beat_times)
+    for t0, t1 in zip(ts, ts[1:]):
+        if t1 - t0 >= PAUSE_SEC and not any(s < t1 and t0 < e for s, e in no_qrs):
+            out.append((t0, t1 - t0))
+    return out
+
+
+def rate_time(pairs: Sequence[Tuple[float, float, float]]) -> Tuple[float, float]:
+    """(tachy s, brady s) from Full Disclosure beat pairs (t0, t1, RR s;
+    _full_disclosure_hr_pairs, skipped stretches already out): the RRs of
+    runs of at least RATE_RUN_BEATS beats in a row (pairs sharing a beat)
+    all faster than TACHY_BPM, or all slower than BRADY_BPM."""
+    totals = {'tachy': 0.0, 'brady': 0.0}
+    run_kind, run_rr, last_t1 = None, [], None
+    for t0, t1, rr in list(pairs) + [(None, None, None)]:
+        hr = 60.0 / rr if rr else None
+        kind = ('tachy' if hr is not None and hr > TACHY_BPM else
+                'brady' if hr is not None and hr < BRADY_BPM else None)
+        if kind is not None and kind == run_kind and last_t1 is not None and abs(t0 - last_t1) < 1e-6:
+            run_rr.append(rr)
+        else:
+            if run_kind is not None and len(run_rr) + 1 >= RATE_RUN_BEATS:
+                totals[run_kind] += sum(run_rr)
+            run_kind, run_rr = kind, ([rr] if kind is not None else [])
+        last_t1 = t1
+    return totals['tachy'], totals['brady']
+
+
+def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
+    """The summary numbers of the recording in `session_dir` (see 'The
+    recording's summary numbers' above), or None while the PVC / PAC beats
+    are not saved:
+      'start_time' (epoch s), 'duration_sec',
+      'total_beats', 've_total', 'sve_total',
+      'hr': {'avg', 'max', 'max_t', 'min', 'min_t'} or None,
+      'sinus_max', 'sinus_min': (bpm, s) or None,
+      'longest_rr_ms', 'longest_rr_t',
+      'pauses': [(s, RR s)] (pause_list()),
+      'tachy', 'brady': {'sec', 'pct'} (rate_time()),
+      'x_total': artifact beats (Lorenz X class) or None,
+      'af': {'episodes', 'total_sec', 'pct', 'longest_sec', 'avg_hr'},
+      'paced': paced_stats().
+    Times are seconds from the recording start. Reads saved results only."""
+    path = os.path.join(session_dir or '', 'recording.ecgh')
+    if not session_dir or not os.path.exists(path):
+        return None
+    from .ectopic_beats_detector import get_cached_ectopic_beats
+    beats = get_cached_ectopic_beats(path)
+    if beats is None:
+        return None
+    beats = sorted(beats, key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
+    from .file_format import ECGHFileReader
+    reader = ECGHFileReader(path)
+    try:
+        start_time = float(getattr(reader, 'start_time', 0.0) or 0.0)
+        duration = float(reader.duration_sec)
+    finally:
+        try:
+            reader.close()
+        except Exception:
+            pass
+    try:
+        from .auto_segment_arrthymia_detection import get_cached_detection
+        from .auto_segment_edits import apply_edits_to_segments
+        segments = apply_edits_to_segments(get_cached_detection(path), session_dir) or []
+    except Exception as e:
+        print(f"[HolterReport] auto segments unavailable for the summary numbers: {e}")
+        segments = []
+    asystole = _load_asystole_events(session_dir)
+    no_qrs = _stat_spans(segments, STATS_NO_QRS_LABELS)
+
+    out: Dict[str, Any] = {
+        'start_time': start_time, 'duration_sec': duration,
+        'total_beats': len(beats),
+        've_total': sum(1 for b in beats if b.get('label') == 'V'),
+        'sve_total': sum(1 for b in beats if b.get('label') == 'S'),
+        'hr': None, 'sinus_max': None, 'sinus_min': None,
+    }
+
+    # Avg / Max / Min HR: report page 1; Tachy / Brady time from the same
+    # beat pairs
+    fd = _full_disclosure_beat_times(session_dir, compute=False)
+    pairs = []
+    if fd:
+        pairs = _full_disclosure_hr_pairs(fd, no_qrs + _stat_spans(asystole))
+        out['hr'] = _hr_min_avg_max(pairs)
+    tachy, brady = rate_time(pairs)
+    out['tachy'] = {'sec': tachy, 'pct': (100.0 * tachy / duration) if duration > 0 else 0.0}
+    out['brady'] = {'sec': brady, 'pct': (100.0 * brady / duration) if duration > 0 else 0.0}
+
+    # Sinus Max / Min: hr_focus (EDIT STRIPS shows the same)
+    try:
+        from .hr_focus import hr_focus_points
+        focus = hr_focus_points(session_dir)
+        out['sinus_max'], out['sinus_min'] = focus.get('sinus_max_hr'), focus.get('sinus_min_hr')
+    except Exception as e:
+        print(f"[HolterReport] sinus HR unavailable for the summary numbers: {e}")
+
+    beat_times = [float(b.get('timestamp', 0.0) or 0.0) for b in beats]
+    out['longest_rr_ms'], out['longest_rr_t'] = longest_rr(beat_times, no_qrs)
+    out['pauses'] = pause_list(beat_times, no_qrs)
+
+    # X: artifact beats, the Lorenz plots' X class (a beat inside an Artifact
+    # segment or an Asystole span; lorenz_beats)
+    try:
+        from .lorenz_beats import lorenz_points
+        points = lorenz_points(session_dir)
+        out['x_total'] = None if points is None else sum(1 for p in points if p[3] == 'X')
+    except Exception as e:
+        print(f"[HolterReport] Lorenz classes unavailable for the summary numbers: {e}")
+        out['x_total'] = None
+
+    # AF / Flutter: the report's auto segments; their HR from the Full
+    # Disclosure beat pairs inside them (pairs / time, as Avg HR)
+    def _is_af(label: str) -> bool:
+        lbl = str(label or '').lower()
+        return ('fibrillation' in lbl or 'flutter' in lbl) and 'ventricular' not in lbl
+    af = [e for e in _load_auto_segment_events(session_dir) if _is_af(e.get('label', ''))]
+    lens = [max(0.0, float(e.get('end_sec', 0.0) or 0.0) - float(e.get('start_sec', 0.0) or 0.0)) for e in af]
+    af_spans = _stat_spans(af)
+    af_pairs = [p for p in pairs if any(s <= p[0] and p[1] <= e for s, e in af_spans)]
+    af_rr = sum(p[2] for p in af_pairs)
+    out['af'] = {'episodes': len(af), 'total_sec': sum(lens),
+                 'pct': (100.0 * sum(lens) / duration) if duration > 0 else 0.0,
+                 'longest_sec': max(lens, default=0.0),
+                 'avg_hr': (60.0 * len(af_pairs) / af_rr) if af_rr > 0 else None}
+
+    out['paced'] = paced_stats(beats)
+    return out
+
+
+def stats_clock(stats: Optional[Dict[str, Any]], sec: Optional[float]) -> str:
+    """System time HH:MM:SS of `sec` seconds into the recording of `stats`
+    (recording_stats; '' without a start time or a time)."""
+    if not stats or sec is None or not stats.get('start_time'):
+        return ''
+    return datetime.fromtimestamp(float(stats['start_time']) + float(sec)).strftime('%H:%M:%S')
 
 
 def _build_timeline_events(session_dir: str,
@@ -1212,34 +1466,13 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         _r_on_t_beats = [b for b in _ectopic_raw if b.get('r_on_t')]
         _longest_sve_run = max(_sve_run_lengths) if _sve_run_lengths else 0
 
-        # Paced beats: short_code 'P' (the PVC / PAC detector's paced beats,
-        # with their 'pace': 'A' atrial, 'V' ventricular, 'AV' AV
-        # sequential). The paced rate is the pacing interval: 60 / the RR of
-        # two paced beats in a row, and only an RR under 1.5x the median of
-        # the last 8 such RRs -- a missed capture between them (a spike with
-        # no beat) makes it about twice the interval, a pacing pause, not a
-        # rate (44 bpm at 2026-11-27 14:25:58, the pacing at 75); a local
-        # median follows a rate-responsive pacemaker. A pause before a paced
-        # beat from a sinus beat is no pacing rate either (39 bpm at
-        # 2026-11-27 14:45:19).
-        _paced_total = 0
-        _paced_by_kind = {'A': 0, 'V': 0, 'AV': 0}
-        _paced_rates_bpm = []
-        _paced_rr_recent = []
-        _prev_beat = None
-        for _b in _grid_beats:
-            _ts = float(_b.get('timestamp', 0.0) or 0.0)
-            if _b.get('short_code') == 'P':
-                _paced_total += 1
-                if _b.get('pace') in _paced_by_kind:
-                    _paced_by_kind[_b['pace']] += 1
-                if _prev_beat is not None and _prev_beat.get('short_code') == 'P':
-                    _rr = _ts - float(_prev_beat.get('timestamp', 0.0) or 0.0)
-                    if _rr > 0 and (not _paced_rr_recent
-                                    or _rr < 1.5 * float(np.median(_paced_rr_recent))):
-                        _paced_rates_bpm.append(60.0 / _rr)
-                        _paced_rr_recent = (_paced_rr_recent + [_rr])[-8:]
-            _prev_beat = _b
+        # Paced beats (the PVC / PAC detector's, with their 'pace'): count,
+        # kinds and the pacing rate -- paced_stats (above), which OVERVIEW /
+        # REPLAY show too (the rate is the pacing interval only).
+        _paced = paced_stats(_grid_beats)
+        _paced_total = _paced['total']
+        _paced_by_kind = _paced['by_kind']
+        _paced_rates_bpm = _paced['rates_bpm']
 
         def _grid_pct(part, total):
             return f"{(100.0 * part / total):.1f}%" if total else "0.0%"
@@ -1332,6 +1565,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         # the interval's. The live value stays the fallback when the
         # detector could not run.
         _longest_rr_ms, _longest_rr_t = 0.0, 0.0
+        _report_pauses = int(summary.get('pauses', 0) or 0)   # the live tally only without the detector
         if _grid_beats_from_detector and len(_grid_beats) >= 2:
             # Unidentified / VFib stretches from the detection the beats came
             # from, not only when "Auto Arrhythmia Detection" was clicked
@@ -1344,14 +1578,14 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                         _no_qrs.append((float(_e.get('start_sec', 0.0) or 0.0), float(_e.get('end_sec', 0.0) or 0.0)))
                     except (TypeError, ValueError):
                         pass
-            _beat_ts = sorted(float(_b.get('timestamp', 0.0) or 0.0) for _b in _grid_beats)
-            _best_cs = 0
-            for _t0, _t1 in zip(_beat_ts, _beat_ts[1:]):
-                if _t1 <= _t0 or any(_s < _t1 and _t0 < _e for _s, _e in _no_qrs):
-                    continue
-                _cs = int(round((_t1 - _t0) * 100.0))      # 10 ms steps, as shown
-                if _cs > _best_cs:
-                    _best_cs, _longest_rr_ms, _longest_rr_t = _cs, (_t1 - _t0) * 1000.0, _t0
+            # longest_rr (above; OVERVIEW / REPLAY show the same): 10 ms
+            # steps as shown, the first of equal ones
+            _longest_rr_ms, _longest_rr_t = longest_rr(
+                [float(_b.get('timestamp', 0.0) or 0.0) for _b in _grid_beats], _no_qrs)
+            # pauses >= 2.0 s from the same beats (pause_list; OVERVIEW /
+            # REPLAY show the same); was the live 5 s chunks' tally
+            _report_pauses = len(pause_list(
+                [float(_b.get('timestamp', 0.0) or 0.0) for _b in _grid_beats], _no_qrs))
         # Heart Rate panel (and the hourly table on page 2): the HR the Full
         # Disclosure strip prints -- its own beats over the whole recording
         # (_full_disclosure_beat_times), 60000 / RR under every beat pair.
@@ -1422,7 +1656,10 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                 + (f" ({', '.join(_paced_kinds)})." if _paced_kinds else ".")
             )
         _brief_summary_text = (
-            f"This recording captured a total of <b>{summary.get('total_beats', 0):,}</b> beats, "
+            # total beats: the detector's count, as the VE / SVE beside it and
+            # page 2 (was the live 5 s chunks' tally: 120 beside 134)
+            f"This recording captured a total of "
+            f"<b>{(_report_total_beats if _grid_beats_from_detector else summary.get('total_beats', 0)):,}</b> beats, "
             f"including <b>{_ve_total}</b> ventricular ectopic (VE) beat{'s' if _ve_total != 1 else ''}"
             f"{f' (<b>{len(_r_on_t_beats)}</b> R-on-T)' if _r_on_t_beats else ''} and "
             f"<b>{_sve_total}</b> supraventricular ectopic (SVE) beat{'s' if _sve_total != 1 else ''}. "
@@ -1459,7 +1696,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             ]
         hr_panel = _grid_panel("Heart Rate (bpm)", _hr_rows + [
             ("Longest RR Interval", _longest_rr_str),
-            ("Pause (&gt;2.0s)", str(summary.get('pauses', 0))),
+            ("Pause (&gt;2.0s)", str(_report_pauses)),
         ])
         afib_panel = _grid_panel("Atrial Fibrillation/Flutter", [
             ("Total Event", str(len(_afib_events))),
@@ -1754,7 +1991,8 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         _snapshot_row('SVE', _snapshot_sve, _snapshot_sve_total),
         # the pause count sits under Total; the cells before it are merged
         # (the merge used to take in the Total cell too, so the count never showed)
-        ['Pause (>2.0s)', '', '', '', '', '', '', '', '', '', str(summary.get('pauses', 0)), ''],
+        ['Pause (>2.0s)', '', '', '', '', '', '', '', '', '',
+         str(int(locals().get('_report_pauses', summary.get('pauses', 0)) or 0)), ''],
     ]
     # widths from the header text at 7.2 pt bold + padding ("Trigeminy" 12.1 mm,
     # "Pause (>2.0s)" 16.3 mm in the first column)

@@ -51,6 +51,11 @@ from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, Magni
 
 # 6. HOLTER REPLAY PANEL
 from ..ischemia_detection import ST_DEPRESSION, ST_ELEVATION, format_st_summary, format_t_wave_summary
+from ..axis_detection import format_axis_events, format_axis_summary
+
+# Overview rows whose value is several lines, sized to their wrapped text
+# (as OVERVIEW's _MULTILINE_ROWS)
+_MULTILINE_ROWS = ('T wave', 'ST Elevation', 'ST Depression', 'QRS Axis', 'Axis Deviation')
 
 # -- REPLAY look: KPI tiles, segmented toggles, class-coloured filters --------
 # Colours of the Lorenz classes, as LorenzCanvas draws the dots.
@@ -1035,13 +1040,17 @@ class HolterReplayPanel(QWidget):
             m = int((dur % 3600) // 60)
             s = int(dur % 60)
             set_lbl("duration", f"{h:02d}h {m:02d}m {s:02d}s")
-            set_lbl("total_beats", summary.get('total_beats', 0))
-            set_lbl("avg_hr", f"{summary.get('avg_hr', 0)} bpm")
-            set_lbl("max_hr", f"{summary.get('max_hr', 0)} bpm")
-            set_lbl("min_hr", f"{summary.get('min_hr', 0)} bpm")
-            set_lbl("pauses", summary.get('pauses', 0))
-            set_lbl("ve", summary.get('ve_beats', 0))
-            set_lbl("sve", summary.get('sve_beats', 0))
+            # the report's own numbers (report_generator.recording_stats) once the recording
+            # is analysed, as OVERVIEW and the report; the live ones until then
+            stats = summary.get('report_stats') or {}
+            hr = stats.get('hr') if stats else None
+            set_lbl("total_beats", stats['total_beats'] if stats else summary.get('total_beats', 0))
+            set_lbl("avg_hr", f"{hr['avg']:.0f} bpm" if hr else f"{summary.get('avg_hr', 0)} bpm")
+            set_lbl("max_hr", f"{hr['max']:.0f} bpm" if hr else f"{summary.get('max_hr', 0)} bpm")
+            set_lbl("min_hr", f"{hr['min']:.0f} bpm" if hr else f"{summary.get('min_hr', 0)} bpm")
+            set_lbl("pauses", len(stats.get('pauses') or []) if stats else summary.get('pauses', 0))
+            set_lbl("ve", stats['ve_total'] if stats else summary.get('ve_beats', 0))
+            set_lbl("sve", stats['sve_total'] if stats else summary.get('sve_beats', 0))
             set_lbl("sdnn", f"{summary.get('sdnn', 0)} ms")
             set_lbl("rmssd", f"{summary.get('rmssd', 0)} ms")
         # ST episodes arrive through the summary; redraw the overview table
@@ -1409,13 +1418,14 @@ class HolterReplayPanel(QWidget):
             v_item.setForeground(QColor(UI_TEXT))
             self._overview_table.setItem(r, 0, n_item)
             self._overview_table.setItem(r, 1, v_item)
-            if name in ('T wave', 'ST Elevation', 'ST Depression') and "\n" in str(value):
+            if name in _MULTILINE_ROWS and "\n" in str(value):
                 # limb leads on one line, chest leads below; wrapped to the column
                 self._overview_table.resizeRowToContents(r)
                 self._overview_table.setRowHeight(r, max(self._overview_table.rowHeight(r), 24))
 
     def _fit_st_rows(self, *_args):
-        """Size the ST Elevation / ST Depression rows to their wrapped text.
+        """Size the multi-line rows (T wave, ST, QRS Axis, Axis Deviation;
+        _MULTILINE_ROWS) to their wrapped text.
         Called after the rows are filled and whenever a column is resized
         (the Value column's width is only final once the table is laid out)."""
         table = self._overview_table
@@ -1423,7 +1433,7 @@ class HolterReplayPanel(QWidget):
             name_item, value_item = table.item(r, 0), table.item(r, 1)
             if name_item is None or value_item is None:
                 continue
-            if name_item.text() in ('T wave', 'ST Elevation', 'ST Depression') and "\n" in value_item.text():
+            if name_item.text() in _MULTILINE_ROWS and "\n" in value_item.text():
                 table.resizeRowToContents(r)
                 table.setRowHeight(r, max(table.rowHeight(r), 24))
 
@@ -1448,6 +1458,27 @@ class HolterReplayPanel(QWidget):
         tachy_pct = (tachy_chunks / total_chunks) * 100.0
         brady_pct = (brady_chunks / total_chunks) * 100.0
         af_dur_str = f"{(af_chunks * chunk_dur) / 60.0:.1f} m"
+
+        # The report's own numbers (report_generator.recording_stats, from the saved analyses)
+        # where the recording has been analysed: total beats, Avg / Max / Min
+        # HR, Longest RR, AF / Flutter, VE / SVE -- the same as OVERVIEW and
+        # the report. The live 5 s chunks' values above only until then.
+        stats = (getattr(self, '_summary', None) or {}).get('report_stats')
+        if stats:
+            total_beats = int(stats['total_beats'])
+            hr = stats.get('hr')
+            if hr:
+                avg_hr, max_hr, min_hr = float(hr['avg']), float(hr['max']), float(hr['min'])
+            if stats.get('longest_rr_ms'):
+                longest_rr = float(stats['longest_rr_ms']) / 1000.0
+            af = stats.get('af') or {}
+            af_dur_str = f"{float(af.get('total_sec', 0.0)) / 60.0:.1f} m" if af.get('episodes') else "0.0 m"
+            ve, sve = int(stats['ve_total']), int(stats['sve_total'])
+            # pauses >= 2.0 s (detector beats); Tachy / Brady time (Full
+            # Disclosure beat pairs, runs of >= 5 beats), as OVERVIEW
+            pauses = len(stats.get('pauses') or [])
+            tachy_pct = float((stats.get('tachy') or {}).get('pct', 0.0))
+            brady_pct = float((stats.get('brady') or {}).get('pct', 0.0))
 
         # ST Elevation/Depression: the episodes ischemia_detection found on
         # the recording's own 12 leads (limb leads >= 1 mm, chest leads
@@ -1481,6 +1512,12 @@ class HolterReplayPanel(QWidget):
             ("T wave", t_wave_str),
             ("ST Elevation", st_elevation_str),
             ("ST Depression", st_depression_str),
+            # QRS axis (axis_detection, as OVERVIEW): dominant / range / time
+            # outside Normal, and the deviation events; "-" until calculated
+            ("QRS Axis", format_axis_summary((getattr(self, '_summary', None) or {}).get('qrs_axis'),
+                                             multiline=True)),
+            ("Axis Deviation", format_axis_events((getattr(self, '_summary', None) or {}).get('qrs_axis'),
+                                                  multiline=True)),
         ]
 
 

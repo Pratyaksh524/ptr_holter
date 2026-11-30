@@ -404,28 +404,80 @@ class HolterExpertReviewPanel(QWidget):
             hr_str = f"{int(round(float(hr or 0)))}bpm"
             return f"{hr_str} {t}" if t else hr_str
 
+        # The report's own numbers (report_generator.recording_stats, from the saved
+        # analyses) where the recording has been analysed: total beats,
+        # Avg / Max / Min and Sinus HR, VE / SVE, AF / Flutter, paced, Longest
+        # RR -- so this table says what the report says. The live 5 s chunks'
+        # values above only until then.
+        _total_str = f"{summary.get('total_beats', 0)}"
+        _avg_str = f"{summary.get('avg_hr', 0):.0f} bpm"
+        _max_str = _hr_with_time(summary.get('max_hr', 0), _max_hr_t)
+        _min_str = _hr_with_time(summary.get('min_hr', 0), _min_hr_t)
+        _sinus_max_str = _hr_with_time(_sinus_max, _sinus_max_t)
+        _sinus_min_str = _hr_with_time(_sinus_min, _sinus_min_t)
+        _ve_str, _sve_str = f"{summary.get('ve_beats', 0)}", f"{summary.get('sve_beats', 0)}"
+        _paced_str, _pacing_avg, _pacing_max, _pacing_min = "0", "-", "-", "-"
+        _longest_str = f"{summary.get('longest_rr_ms', 0)/1000:.2f}s"
+        _x_str = f"{summary.get('pauses', 0)}"
+        _pause_str = f"{summary.get('pauses', 0)}"
+        _af_hr_str = "-"
+        _stats = summary.get('report_stats')
+        if _stats:
+            from ..report_generator import stats_clock as _clock
+            _hr = _stats.get('hr')
+            _total_str = f"{_stats['total_beats']}"
+            _avg_str = f"{_hr['avg']:.0f} bpm" if _hr else "-"
+            _max_str = _hr_with_time(_hr['max'], _clock(_stats, _hr['max_t'])) if _hr else "-"
+            _min_str = _hr_with_time(_hr['min'], _clock(_stats, _hr['min_t'])) if _hr else "-"
+            _smax, _smin = _stats.get('sinus_max'), _stats.get('sinus_min')
+            _sinus_max_str = _hr_with_time(_smax[0], _clock(_stats, _smax[1])) if _smax else "-"
+            _sinus_min_str = _hr_with_time(_smin[0], _clock(_stats, _smin[1])) if _smin else "-"
+            _ve_str, _sve_str = f"{_stats['ve_total']}", f"{_stats['sve_total']}"
+            _af = _stats.get('af') or {}
+            _af_str = (f"{_fmt_dur(_af['total_sec'])} {_af['pct']:.2f}%" if _af.get('episodes') else "-")
+            _pc = _stats.get('paced') or {}
+            if _pc.get('total'):
+                _paced_str = f"{_pc['total']} (A {_pc['by_kind']['A']} / V {_pc['by_kind']['V']} / AV {_pc['by_kind']['AV']})"
+                if _pc.get('avg') is not None:
+                    _pacing_avg = f"{_pc['avg']:.0f} bpm"
+                    _pacing_max = f"{_pc['max']:.0f} bpm"
+                    _pacing_min = f"{_pc['min']:.0f} bpm"
+            if _stats.get('longest_rr_ms'):
+                _longest_str = f"{_stats['longest_rr_ms']/1000:.2f}s {_clock(_stats, _stats['longest_rr_t'])}".strip()
+            # Tachy / Brady: Full Disclosure beat pairs, runs of >= 5 beats
+            _tachy_str = f"{_fmt_dur(_stats['tachy']['sec'])} {_stats['tachy']['pct']:.2f}%"
+            _brady_str = f"{_fmt_dur(_stats['brady']['sec'])} {_stats['brady']['pct']:.2f}%"
+            # X: artifact beats (the Lorenz X class); was the pause count
+            _x_str = "-" if _stats.get('x_total') is None else f"{_stats['x_total']}"
+            # pauses >= 2.0 s from the detector's beats, with the longest
+            _pz = _stats.get('pauses') or []
+            _pause_str = (f"{len(_pz)} (longest {max(p[1] for p in _pz):.2f}s "
+                          f"{_clock(_stats, max(_pz, key=lambda p: p[1])[0])})" if _pz else "0")
+            if _af.get('avg_hr') is not None:
+                _af_hr_str = f"{_af['avg_hr']:.0f} bpm"
+
         rows = [
-            ("Total", f"{summary.get('total_beats', 0)}"),
-            ("X Total", f"{summary.get('pauses', 0)}"),
-            ("AVG HR", f"{summary.get('avg_hr', 0):.0f} bpm"),
-            ("Max HR", _hr_with_time(summary.get('max_hr', 0), _max_hr_t)),
-            ("Min HR", _hr_with_time(summary.get('min_hr', 0), _min_hr_t)),
-            ("Sinus Max HR", _hr_with_time(_sinus_max, _sinus_max_t)),
-            ("Sinus Min HR", _hr_with_time(_sinus_min, _sinus_min_t)),
+            ("Total", _total_str),
+            ("X Total", _x_str),
+            ("AVG HR", _avg_str),
+            ("Max HR", _max_str),
+            ("Min HR", _min_str),
+            ("Sinus Max HR", _sinus_max_str),
+            ("Sinus Min HR", _sinus_min_str),
             ("During of Tachy.", _tachy_str),
             ("During of Brady.", _brady_str),
-            ("V Total", f"{summary.get('ve_beats', 0)}"),
+            ("V Total", _ve_str),
             # R-on-T PVCs (ectopic_beats_detector.mark_r_on_t): count, first one's system time
             ("R-on-T PVC", summary.get('r_on_t') or "-"),
-            ("S Total", f"{summary.get('sve_beats', 0)}"),
-            ("AVG HR of Af/AF", "-"),
+            ("S Total", _sve_str),
+            ("AVG HR of Af/AF", _af_hr_str),
             ("Duration of Af/AF", _af_str),
-            ("Paced Beats", "0"),
-            ("Pacing AVG HR", "-"),
-            ("Pacing Max HR", "-"),
-            ("Pacing Min HR", "-"),
-            ("Longest RR", f"{summary.get('longest_rr_ms', 0)/1000:.2f}s"),
-            ("RRI (\u22652.0s)", f"{summary.get('pauses', 0)}"),
+            ("Paced Beats", _paced_str),
+            ("Pacing AVG HR", _pacing_avg),
+            ("Pacing Max HR", _pacing_max),
+            ("Pacing Min HR", _pacing_min),
+            ("Longest RR", _longest_str),
+            ("RRI (\u22652.0s)", _pause_str),
             # T wave: T Inversion and Tall T Wave episodes, system time, leads in mm
             ("T wave", format_t_wave_summary(summary.get('t_episodes'), multiline=True,
                                              info=summary.get('st_info'))),

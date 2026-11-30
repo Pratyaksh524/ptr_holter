@@ -2136,6 +2136,7 @@ class HolterMainWindow(QDialog):
             except Exception:
                 pass
         self._af_panel.update_from_metrics(self._metrics_list, duration)
+        self._af_panel.episodes_changed.connect(self._on_af_episodes_changed)
         self._tabs.addTab(self._af_panel, _make_icon("AF ANALYSIS"), "AF ANALYSIS")
 
         events = self._build_linked_events()
@@ -2369,13 +2370,16 @@ class HolterMainWindow(QDialog):
             return None
         beats = get_cached_ectopic_beats(path)
         if beats is not None:
+            self._set_report_stats(path)
             self._set_r_on_t_summary(beats)
             return pattern_beats(beats, self._metrics_list)
-        # not computed for this recording yet: no R-on-T value ("-"), not
-        # the one of the recording opened before
+        # not computed for this recording yet: no R-on-T value ("-") and no
+        # report numbers, not those of the recording opened before
         self._r_on_t_text = None
+        self._report_stats, self._report_stats_path = None, None
         if isinstance(getattr(self, '_summary', None), dict):
             self._summary['r_on_t'] = None
+            self._summary['report_stats'] = None
         if getattr(self, '_ectopic_pending_path', None) != path:
             self._ectopic_pending_path = path
 
@@ -2386,6 +2390,41 @@ class HolterMainWindow(QDialog):
 
             detect_ectopic_beats_async(path, _done)
         return None
+
+    def _set_report_stats(self, path):
+        """The report's own summary numbers for OVERVIEW / REPLAY
+        (report_generator.recording_stats: total beats, VE / SVE, Avg / Max /
+        Min and Sinus HR, Longest RR, AF / Flutter, paced) into the summary
+        as 'report_stats', once per recording; kept in self._report_stats
+        (the summary is rebuilt elsewhere; _refresh_ui and
+        _push_ischemia_to_panels put it back). The two tables are redrawn
+        when it is new. Was: the live 5 s chunks' numbers, which differ from
+        the report (VE 0, SVE 0, Max HR 200, AF Duration 0.0 m)."""
+        if getattr(self, '_report_stats_path', None) == path:
+            return
+        try:
+            from .report_generator import recording_stats
+            stats = recording_stats(os.path.dirname(path))
+        except Exception as e:
+            print(f"[Holter] report numbers unavailable: {e}")
+            stats = None
+        self._report_stats, self._report_stats_path = stats, path
+        if not isinstance(getattr(self, '_summary', None), dict):
+            return
+        self._summary['report_stats'] = stats
+        if hasattr(self, '_expert_panel'):
+            self._expert_panel.update_from_metrics(self._metrics_list, self._summary)
+        if hasattr(self, '_replay_panel'):
+            self._replay_panel.update_summary(self._summary)
+
+    def _on_af_episodes_changed(self):
+        """AF ANALYSIS removed or brought back AF / AFL episodes: the report
+        numbers (AF duration, AF avg HR) are read again for OVERVIEW /
+        REPLAY -- _set_report_stats reads them once per recording."""
+        path = getattr(self, '_report_stats_path', None)
+        if path:
+            self._report_stats_path = None
+            self._set_report_stats(path)
 
     def _set_r_on_t_summary(self, beats):
         """The OVERVIEW / REPLAY "R-on-T PVC" value from the PVC / PAC
@@ -2439,12 +2478,16 @@ class HolterMainWindow(QDialog):
                 if isinstance(b, dict):
                     all_beats.append(b)
 
-            # Keep NSR / Sinus Rhythm detection as requested
+            # Only "Normal Sinus Rhythm" / "Sinus Rhythm" from the live 5 s
+            # chunks. Was every label with "sinus" / "normal" in it: also
+            # Sinus Bradycardia / Tachycardia / Arrhythmia and "Tachycardia
+            # (non-sinus)" -- the live classifier's, not the detector's (at
+            # 15:14:21 of 2026-11-28_15-04-51 "Sinus Bradycardia" inside a
+            # Third-degree AV Block)
             base_t = float(metric.get('t', 0.0) or 0.0)
             for label in metric.get('arrhythmias', []) or []:
                 lbl = str(label).strip()
-                lbl_lower = lbl.lower()
-                if 'sinus' in lbl_lower or 'normal' in lbl_lower:
+                if lbl.lower() in ('normal sinus rhythm', 'sinus rhythm'):
                     events.append({
                         'timestamp': base_t,
                         'label': lbl,
@@ -2465,8 +2508,9 @@ class HolterMainWindow(QDialog):
                 badge_name = b.get('name', '').strip()
                 if not badge_name:
                     continue
-                # Skip normal badges (only include auto detection arrhythmia badges: SVT, VT, Couplet, etc.)
-                if b.get('code') in ['V', 'S', 'AF', 'P'] or b.get('critical', False) or 'run' in badge_name.lower() or 'couplet' in badge_name.lower() or 'bigeminy' in badge_name.lower() or 'trigeminy' in badge_name.lower():
+                # Only the PVC / PAC events (single, couplet, run, bigeminy ...)
+                # and paced beats -- no other beat badge
+                if b.get('code') in ('V', 'S', 'P'):
                     events.append({
                         'timestamp': float(b.get('timestamp', 0.0) or 0.0),
                         'label': badge_name,
@@ -2577,6 +2621,7 @@ class HolterMainWindow(QDialog):
             self._summary['st_info'] = getattr(self, '_st_info', None)
             self._summary['qrs_axis'] = getattr(self, '_qrs_axis', None)
             self._summary['r_on_t'] = getattr(self, '_r_on_t_text', None)
+            self._summary['report_stats'] = getattr(self, '_report_stats', None)
             if hasattr(self, '_expert_panel'):
                 self._expert_panel.update_from_metrics(self._metrics_list, self._summary)
             if hasattr(self, '_replay_panel'):
@@ -2590,6 +2635,7 @@ class HolterMainWindow(QDialog):
             self._summary['qrs_axis'] = getattr(self, '_qrs_axis', None)
         if isinstance(getattr(self, '_summary', None), dict):
             self._summary['r_on_t'] = getattr(self, '_r_on_t_text', None)
+            self._summary['report_stats'] = getattr(self, '_report_stats', None)
         if hasattr(self, '_summary_cards'):
             self._summary_cards.update_summary(self._summary)
         if hasattr(self, '_insight_panel'):
