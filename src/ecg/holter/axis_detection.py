@@ -58,7 +58,10 @@ AXIS_NORMAL_RANGE = '-30° to +90°'
 
 _CTX_SEC = 2.0                   # real samples on each side, as the strip pads
 _BASELINE_SEC = 0.02             # baseline: this long before the QRS onset
-_MIN_AREA_MV_MS = 2.0            # |net area| of I and aVF combined below this: no axis
+# |net area| of I and aVF combined below this: no axis. In the recorder's
+# mV (ischemia_detection._SCREEN_ADC_PER_MV, ~1133 ADC per mV); the same
+# limit as the 2.0 it was on the theme's 200 ADC per mV scale (~0.35)
+_MIN_AREA_MV_MS = 2.0 * 200.0 / 1133.0
 _MAX_QRS_MS = 120.0              # at or above: wide QRS (flagged, still measured)
 _MAX_VECTOR_SEC = 0.04           # maximal QRS vector searched within R +/- this
 # net-area axis vs maximal vector further apart than this: frame not measured.
@@ -133,7 +136,10 @@ def _read_frame(reader, t: float, t_end: float, total: float, fs: float):
 def _frame_axis(data: np.ndarray, lo: int, hi: int, lead_names: List[str], fs: float, pan_tompkins):
     """(axis deg, wide QRS) of the beats with their R-peak in data[:, lo:hi],
     or None when it can't be measured."""
-    from .ischemia_detection import _ADC_TO_MV, _aligned_beats, _qrs_bounds
+    # the recorder's ADC per mV (was _ADC_TO_MV, the theme's 1/200, removed
+    # from ischemia_detection: the import failed and no frame was measured)
+    from .ischemia_detection import _SCREEN_ADC_PER_MV, _aligned_beats, _qrs_bounds
+    adc_to_mv = 1.0 / _SCREEN_ADC_PER_MV
     try:
         i_idx, avf_idx = lead_names.index('I'), lead_names.index('aVF')
     except ValueError:
@@ -159,7 +165,7 @@ def _frame_axis(data: np.ndarray, lo: int, hi: int, lead_names: List[str], fs: f
 
     def net_area(idx):
         x = med[idx]
-        return float(np.sum(x[onset:j_point + 1] - np.mean(x[base_lo:onset]))) * _ADC_TO_MV * ms_per_sample
+        return float(np.sum(x[onset:j_point + 1] - np.mean(x[base_lo:onset]))) * adc_to_mv * ms_per_sample
 
     a_i, a_avf = net_area(i_idx), net_area(avf_idx)
     if np.hypot(a_i, a_avf) < _MIN_AREA_MV_MS:

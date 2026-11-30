@@ -60,6 +60,18 @@ def _episode_avg_hr(beat_times, start_sec: float, end_sec: float) -> Optional[fl
 
 # 12. HOLTER AF ANALYSIS PANEL
 class HolterAFPanel(QWidget):
+    # Remove / Remove All / "Analysis Af/AF" changed which AF episodes the
+    # recording keeps (HolterMainWindow redraws OVERVIEW / REPLAY's AF rows)
+    episodes_changed = pyqtSignal()
+
+    # deleted_auto_segments.json entries this tab wrote (Full Disclosure's
+    # own deletions carry no such tag), so "Analysis Af/AF" brings back only
+    # what was removed here
+    _REMOVED_TAG = "AF tab"
+    # copies of the manual AF episodes removed here: manual_segments.json
+    # loses them, so they are kept to be put back
+    _REMOVED_MANUAL_FILE = "af_tab_removed.json"
+
     def __init__(self, parent=None, session_dir: str = ""):
         super().__init__(parent)
         self.session_dir = session_dir
@@ -165,10 +177,12 @@ class HolterAFPanel(QWidget):
         self._no_items_lbl = no_items
         self._af_table.viewport().installEventFilter(self)
 
-        # Actions: step through events, remove.
+        # Actions: step through events, remove one / all, and bring back
+        # what was removed here ("Analysis Af/AF": greyed out until then).
+        # None of them needs "Auto Arrhythmia Detection" to have been run.
         nav_row = QHBoxLayout()
         nav_row.setSpacing(6)
-        for lbl in ["Prev Event", "Next Event", "Remove All", "Remove"]:
+        for lbl in ["Prev Event", "Next Event", "Remove All", "Remove", "Analysis Af/AF"]:
             btn = QPushButton(lbl)
             btn.setStyleSheet(_style_btn())
             btn.setCursor(Qt.PointingHandCursor)
@@ -176,6 +190,14 @@ class HolterAFPanel(QWidget):
                 btn.clicked.connect(lambda _=False: self._step_episode(-1))
             elif lbl == "Next Event":
                 btn.clicked.connect(lambda _=False: self._step_episode(1))
+            elif lbl == "Remove All":
+                btn.clicked.connect(lambda _=False: self._remove_all_episodes())
+            elif lbl == "Remove":
+                btn.clicked.connect(lambda _=False: self._remove_selected_episode())
+            else:
+                btn.clicked.connect(lambda _=False: self._restore_removed_episodes())
+                btn.setEnabled(False)
+                self._restore_btn = btn
             nav_row.addWidget(btn, 1)
         left_layout.addLayout(nav_row)
         layout.addWidget(left, 2)
@@ -308,7 +330,10 @@ class HolterAFPanel(QWidget):
 
     def _load_auto_af_segments(self) -> list:
         """AF/AFlutter episodes auto-detected and merged on the replay engine
-        (same source Full Disclosure's segment overlay draws from)."""
+        (same source Full Disclosure's segment overlay draws from), less the
+        ones in deleted_auto_segments.json (removed here or deleted in Full
+        Disclosure; the report leaves those out too). Not gated by the
+        "Auto Arrhythmia Detection" button."""
         segments = []
         engine = self._replay_engine
         if engine is None:
@@ -346,18 +371,40 @@ class HolterAFPanel(QWidget):
                     self._auto_segments_ready_for = engine
             if self._auto_segments_ready_for is not engine:
                 return segments  # still analysing; stored live labels aren't shown meanwhile
+        deleted = self._read_json_list(self._session_file("deleted_auto_segments.json"))
         for ev in (getattr(engine, "_structured_events", []) or []):
             if ev.get("end_timestamp") is None:
                 continue
-            af_type = self._af_type_from_label(ev.get("label", ev.get("type", "")))
+            if "manual" in str(ev.get("source", "")).lower():
+                continue  # manual ones come from manual_segments.json below
+            label = str(ev.get("label", ev.get("type", "")))
+            af_type = self._af_type_from_label(label)
             if af_type is None:
                 continue
             start_sec = float(ev.get("timestamp", 0.0) or 0.0)
             end_sec = float(ev.get("end_timestamp", start_sec) or start_sec)
-            if end_sec > start_sec:
+            if end_sec > start_sec and not self._is_deleted(deleted, start_sec, end_sec, label):
                 segments.append({"start_sec": start_sec, "end_sec": end_sec, "type": af_type,
+                                 "label": label,
                                  "source": "Auto (Edited)" if ev.get("edited") else "Auto"})
         return segments
+
+    @staticmethod
+    def _is_deleted(deleted: list, start_s: float, end_s: float, label: str) -> bool:
+        """The report's rule for a deleted auto segment
+        (report_generator._load_auto_segment_events): an entry of
+        deleted_auto_segments.json overlapping it by > 0.5 s, or within 1 s
+        at both ends, whose label is in its label or the other way round."""
+        lbl = str(label or "").strip().lower()
+        for ds in deleted:
+            ds_start = float(ds.get("start_sec", 0.0) or 0.0)
+            ds_end = float(ds.get("end_sec", ds_start) or ds_start)
+            ds_lbl = str(ds.get("label", "")).strip().lower()
+            overlap = max(0.0, min(end_s, ds_end) - max(start_s, ds_start))
+            if overlap > 0.5 or (abs(start_s - ds_start) < 1.0 and abs(end_s - ds_end) < 1.0):
+                if ds_lbl in lbl or lbl in ds_lbl:
+                    return True
+        return False
 
     def _load_manual_af_segments(self) -> list:
         """AF/AFlutter episodes manually marked on Full Disclosure (persisted
@@ -377,11 +424,166 @@ class HolterAFPanel(QWidget):
                     start_sec = float(seg.get("start_sec", 0.0) or 0.0)
                     end_sec = float(seg.get("end_sec", start_sec) or start_sec)
                     if end_sec > start_sec:
+                        # "entry": the file's own dict, to remove / keep it as is
                         segments.append({"start_sec": start_sec, "end_sec": end_sec, "type": af_type,
-                                         "source": "Manual"})
+                                         "label": str(seg.get("label", "")), "source": "Manual",
+                                         "entry": seg})
         except Exception as e:
             print(f"[HolterAFPanel] Error loading manual segments: {e}")
         return segments
+
+    # ---- Remove / Remove All / "Analysis Af/AF" ---------------------------
+    # Saved in the recording's own files, the ones Full Disclosure and the
+    # report read: an auto episode goes into deleted_auto_segments.json
+    # (tagged _REMOVED_TAG), a manual one leaves manual_segments.json (its
+    # copy kept in _REMOVED_MANUAL_FILE). "Analysis Af/AF" undoes only these,
+    # never a Full Disclosure deletion (that has its own Undo).
+
+    def _session_file(self, name: str) -> Optional[str]:
+        return os.path.join(self.session_dir, name) if self.session_dir else None
+
+    @staticmethod
+    def _read_json_list(path: Optional[str]) -> list:
+        if not path or not os.path.exists(path):
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, list) else []
+        except (OSError, ValueError) as e:
+            print(f"[HolterAFPanel] Could not read {os.path.basename(path)}: {e}")
+            return []
+
+    @staticmethod
+    def _write_json_list(path: Optional[str], items: list) -> None:
+        """Write the list; an empty one removes the file (as Full
+        Disclosure's Undo does for deleted_auto_segments.json)."""
+        if not path:
+            return
+        try:
+            if items:
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(items, f, indent=2)
+            elif os.path.exists(path):
+                os.remove(path)
+        except OSError as e:
+            print(f"[HolterAFPanel] Could not write {os.path.basename(path)}: {e}")
+
+    @staticmethod
+    def _same_manual(a: dict, b: dict) -> bool:
+        """Full Disclosure's rule for one manual segment (_delete_segment):
+        start and end within 0.01 s and the same label."""
+        return (abs(float(a.get("start_sec", 0) or 0) - float(b.get("start_sec", 0) or 0)) < 0.01
+                and abs(float(a.get("end_sec", 0) or 0) - float(b.get("end_sec", 0) or 0)) < 0.01
+                and a.get("label") == b.get("label"))
+
+    def _remove_episodes(self, episodes: list) -> None:
+        if not episodes or not self.session_dir:
+            return
+        del_path = self._session_file("deleted_auto_segments.json")
+        manual_path = self._session_file("manual_segments.json")
+        kept_path = self._session_file(self._REMOVED_MANUAL_FILE)
+        deleted = self._read_json_list(del_path)
+        manual = self._read_json_list(manual_path)
+        kept = self._read_json_list(kept_path)
+        for seg in episodes:
+            if seg.get("source") == "Manual":
+                entry = seg.get("entry") or {}
+                manual = [m for m in manual if not self._same_manual(m, entry)]
+                kept.append(entry)
+            else:
+                deleted.append({"start_sec": seg["start_sec"], "end_sec": seg["end_sec"],
+                                "label": seg.get("label") or seg["type"],
+                                "removed_in": self._REMOVED_TAG})
+        self._write_json_list(del_path, deleted)
+        if any(seg.get("source") == "Manual" for seg in episodes):
+            try:
+                with open(manual_path, "w", encoding="utf-8") as f:
+                    json.dump(manual, f, indent=2)   # [] stays a file, as Full Disclosure keeps it
+            except OSError as e:
+                print(f"[HolterAFPanel] Could not write manual_segments.json: {e}")
+        self._write_json_list(kept_path, kept)
+        print(f"[HolterAFPanel] Removed {len(episodes)} AF / AFL episode(s)")
+
+    def _remove_selected_episode(self):
+        rows = self._af_table.selectionModel().selectedRows()
+        if not rows or not self._af_rows:
+            return
+        row = rows[0].row()
+        if not 0 <= row < len(self._af_rows):
+            return
+        self._remove_episodes([self._af_rows[row]])
+        self._after_episodes_changed(select_row=row)
+
+    def _remove_all_episodes(self):
+        if not self._af_rows:
+            return
+        n = len(self._af_rows)
+        answer = QMessageBox.question(
+            self, "Remove All",
+            f"Remove all {n} AF / Atrial Flutter episode{'s' if n != 1 else ''} of this recording?\n"
+            "They can be brought back with \"Analysis Af/AF\".",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        self._remove_episodes(list(self._af_rows))
+        self._after_episodes_changed(select_row=0)
+
+    def _restore_removed_episodes(self):
+        """"Analysis Af/AF": every episode removed in this tab back --
+        its deleted_auto_segments.json entries out, its manual ones back into
+        manual_segments.json (one already there again is not added twice)."""
+        if not self.session_dir:
+            return
+        del_path = self._session_file("deleted_auto_segments.json")
+        manual_path = self._session_file("manual_segments.json")
+        kept_path = self._session_file(self._REMOVED_MANUAL_FILE)
+        deleted = self._read_json_list(del_path)
+        self._write_json_list(del_path, [d for d in deleted if d.get("removed_in") != self._REMOVED_TAG])
+        kept = self._read_json_list(kept_path)
+        if kept:
+            manual = self._read_json_list(manual_path)
+            manual += [k for k in kept if not any(self._same_manual(m, k) for m in manual)]
+            manual.sort(key=lambda m: float(m.get("start_sec", 0) or 0))
+            try:
+                with open(manual_path, "w", encoding="utf-8") as f:
+                    json.dump(manual, f, indent=2)
+            except OSError as e:
+                print(f"[HolterAFPanel] Could not write manual_segments.json: {e}")
+                return  # the copies stay kept, the button stays active
+        self._write_json_list(kept_path, [])
+        print("[HolterAFPanel] Removed AF / AFL episodes brought back")
+        self._after_episodes_changed(select_row=None)
+
+    def _has_removed_episodes(self) -> bool:
+        """Something removed in this tab is still out: a tagged entry in
+        deleted_auto_segments.json (Full Disclosure's "Auto Arrhythmia
+        Detection" run clears that file, and with it these), or a kept manual
+        copy not back in manual_segments.json."""
+        if not self.session_dir:
+            return False
+        if any(d.get("removed_in") == self._REMOVED_TAG
+               for d in self._read_json_list(self._session_file("deleted_auto_segments.json"))):
+            return True
+        kept = self._read_json_list(self._session_file(self._REMOVED_MANUAL_FILE))
+        if not kept:
+            return False
+        manual = self._read_json_list(self._session_file("manual_segments.json"))
+        return any(not any(self._same_manual(m, k) for m in manual) for k in kept)
+
+    def _after_episodes_changed(self, select_row: Optional[int]):
+        """Redraw the list after a remove / bring back; `select_row`: the
+        row to show next (the one after the removed one, or the last), None
+        keeps the shown episode. OVERVIEW / REPLAY are told."""
+        if select_row is not None:
+            self._shown_af_start = None
+        self._refresh_af_events()
+        if select_row is not None and self._af_rows:
+            row = min(select_row, len(self._af_rows) - 1)
+            if row > 0:
+                self._af_table.selectRow(row)
+                self._on_af_row_clicked(row, 0)
+        self.episodes_changed.emit()
 
     def _recording_start_timestamp(self) -> Optional[float]:
         engine = self._replay_engine
@@ -408,6 +610,8 @@ class HolterAFPanel(QWidget):
         self._af_table.setRowCount(len(segments))
         self._count_badge.setText(f"{len(segments)} episode" + ("" if len(segments) == 1 else "s"))
         self._update_af_stats(segments)
+        # "Analysis Af/AF" only while something removed here is still out
+        self._restore_btn.setEnabled(self._has_removed_episodes())
         beat_times = self._full_disclosure_beats() if segments else None
         if segments:
             self._no_items_lbl.hide()

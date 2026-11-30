@@ -4518,6 +4518,34 @@ class HolterFullDisclosureDialog(QDialog):
             self._ectopic_badges_path = path
         return [b for b in self._ectopic_badges if start_sec <= float(b.get('timestamp', 0.0)) <= end_sec]
 
+    def _paced_beat_name_at(self, second_start: float, second_end: float):
+        """Name of the paced beat (holter_summary_calc.PACED_BEAT_NAMES,
+        "Ventricular Paced Beat") when the heart is being paced at the scroll
+        second: the recording's last beat (ectopic_beats_detector) before
+        the second ends is a paced beat, at most PACE_PAIR_SEC before the
+        second starts. None otherwise, or while those beats are not computed
+        (_ectopic_window_badges starts them)."""
+        path = getattr(getattr(self._engine, '_reader', None), 'path', None)
+        if not path:
+            return None
+        if getattr(self, '_paced_beats_path', None) != path:
+            from .ectopic_beats_detector import get_cached_ectopic_beats
+            beats = get_cached_ectopic_beats(path)
+            if beats is None:
+                return None
+            beats = sorted(beats, key=lambda b: float(b.get('timestamp', 0.0)))
+            self._beat_times = np.array([float(b.get('timestamp', 0.0)) for b in beats], dtype=float)
+            self._beat_paces = [b.get('pace') if b.get('label') == 'P' else None for b in beats]
+            self._paced_beats_path = path
+        k = int(np.searchsorted(self._beat_times, second_end)) - 1
+        if k < 0 or self._beat_paces[k] is None:
+            return None
+        from .ectopic_beats_detector import PACE_PAIR_SEC
+        if self._beat_times[k] < second_start - PACE_PAIR_SEC:
+            return None
+        from .holter_summary_calc import PACED_BEAT_NAMES
+        return PACED_BEAT_NAMES.get(self._beat_paces[k], 'Paced Beat')
+
     def _update_time_and_arrhythmia_labels(self, start_sec: float, end_sec: float):
         self._last_label_window = (start_sec, end_sec)
         self._update_pr_qrs_label(start_sec, end_sec)
@@ -4713,6 +4741,21 @@ class HolterFullDisclosureDialog(QDialog):
                  if b.get('code') in ('V', 'S', 'AF', 'P')
                  and second_start <= float(b.get('timestamp', 0.0) or 0.0) < second_end),
                 key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
+            # Paced beats: where the heart is being paced the label names
+            # them in place of the Normal Sinus Rhythm fallback, with the
+            # scroll time, every second of the paced stretch -- not only the
+            # seconds a paced beat falls in, which would flick to Normal Sinus
+            # Rhythm between them. A paced stretch is no auto segment (the
+            # segment rules do not judge paced beats); an auto rhythm segment
+            # there keeps its text, and a paced beat is added like a PVC.
+            paced_name = self._paced_beat_name_at(second_start, second_end)
+            if paced_name and arrhythmia_label.startswith("Arrhythmia: Normal Sinus Rhythm"):
+                if reader_start_pvc:
+                    paced_time = datetime.fromtimestamp(reader_start_pvc + start_sec).strftime('%H:%M:%S')
+                    arrhythmia_label = f"Arrhythmia: {paced_name} at {paced_time}"
+                else:
+                    arrhythmia_label = f"Arrhythmia: {paced_name}"
+                at_second = [b for b in at_second if b.get('code') != 'P']
             if at_second and arrhythmia_label:
                 badge = at_second[0]
                 badge_name = badge.get('name', '')
@@ -5071,10 +5114,14 @@ class HolterFullDisclosureDialog(QDialog):
 
         # RR / HR numbers from beats found on fixed chunks of the recording,
         # not on each scroll position's own slice (which dropped them all
-        # when a big artifact reached the slice edge). One per reader.
+        # when a big artifact reached the slice edge). One per reader. On the
+        # signal without pacing spikes (found piece by piece as read), as the
+        # report's (report_generator._full_disclosure_beat_times): a spike
+        # counted as a beat read 227 bpm (2026-11-27 14:25:38).
         if getattr(self, '_beat_time_source_reader', None) is not self._reader:
             try:
-                self._beat_time_source = StableBeatTimes(self._reader)
+                from .ectopic_beats_detector import without_pacing_spikes
+                self._beat_time_source = StableBeatTimes(without_pacing_spikes(self._reader, lazy=True))
             except Exception:
                 self._beat_time_source = None
             self._beat_time_source_reader = self._reader
