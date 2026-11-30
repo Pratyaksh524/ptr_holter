@@ -1475,6 +1475,8 @@ class HolterReplayPanel(QWidget):
             ("During Brady (<60)", f"{brady_pct:.1f}%"),
             ("AF Duration", af_dur_str),
             ("V Total", str(ve)),
+            # R-on-T PVCs (ectopic_beats_detector.mark_r_on_t): count, first one's system time
+            ("R-on-T PVC", (getattr(self, '_summary', None) or {}).get('r_on_t') or "-"),
             ("S Total", str(sve)),
             ("T wave", t_wave_str),
             ("ST Elevation", st_elevation_str),

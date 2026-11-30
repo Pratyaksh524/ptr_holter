@@ -30,6 +30,65 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 
+def _r_on_t_strip_png(session_dir: str, t_sec: float) -> Optional[str]:
+    """A 10 s Lead II strip with the R-on-T PVC at t_sec in its middle,
+    marked, on ECG paper (0.2 s / 0.5 mV big squares, 0.04 s / 0.1 mV small;
+    mV at the recorder's own scale, ischemia_detection._SCREEN_ADC_PER_MV),
+    0.5-40 Hz; saved as r_on_t_strip.png next to the recording. The x axis
+    is the system time. None when it can't be drawn."""
+    try:
+        from .file_format import ECGHFileReader
+        from .ischemia_detection import _SCREEN_ADC_PER_MV
+        from scipy.signal import butter, filtfilt
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        reader = ECGHFileReader(os.path.join(session_dir, 'recording.ecgh'))
+        try:
+            fs = float(reader.fs)
+            names = list(reader.lead_names)
+            t0 = max(0.0, t_sec - 5.0)
+            t1 = min(float(reader.duration_sec), t0 + 10.0)
+            data = reader.read_range(t0, t1)
+        finally:
+            reader.close()
+        if data is None or 'II' not in names or data.shape[1] < int(2 * fs):
+            return None
+        x = np.asarray(data[names.index('II')], dtype=float)
+        b, a = butter(2, [0.5 / (fs / 2.0), 40.0 / (fs / 2.0)], btype='band')
+        mv = filtfilt(b, a, x - float(np.median(x))) / _SCREEN_ADC_PER_MV
+        tt = t0 + np.arange(mv.size) / fs
+        lo = min(-1.0, float(np.floor(np.percentile(mv, 0.5) * 2) / 2) - 0.5)
+        hi = max(1.5, float(np.ceil(np.percentile(mv, 99.5) * 2) / 2) + 0.5)
+        fig, ax = plt.subplots(figsize=(10.0, 2.6))
+        for step, col, lw in ((0.04, '#F6DADA', 0.3), (0.2, '#E8A5A5', 0.6)):
+            for gx in np.arange(t0, t1 + 1e-9, step):
+                ax.axvline(gx, color=col, linewidth=lw, zorder=0)
+        for step, col, lw in ((0.1, '#F6DADA', 0.3), (0.5, '#E8A5A5', 0.6)):
+            for gy in np.arange(np.floor(lo / step) * step, hi + 1e-9, step):
+                ax.axhline(gy, color=col, linewidth=lw, zorder=0)
+        ax.plot(tt, mv, color='black', linewidth=0.8, zorder=2)
+        ax.annotate('R-on-T PVC', xy=(t_sec, hi - 0.15), ha='center', va='top', fontsize=8,
+                    color='#B03A2E', fontweight='bold', zorder=3)
+        ax.axvline(t_sec, ymin=0.80, ymax=0.88, color='#B03A2E', linewidth=1.2, zorder=3)
+        ticks = np.arange(np.ceil(t0), t1 + 1e-9, 1.0)
+        ax.set_xticks(ticks)
+        ax.set_xticklabels([_format_system_time(session_dir, float(v)) for v in ticks], fontsize=6)
+        ax.set_yticks([])
+        ax.set_xlim(t0, t1)
+        ax.set_ylim(lo, hi)
+        ax.text(0.005, 0.97, 'Lead II', transform=ax.transAxes, fontsize=7, va='top', fontweight='bold')
+        for side in ax.spines.values():
+            side.set_visible(False)
+        path = os.path.join(session_dir, 'r_on_t_strip.png')
+        fig.savefig(path, dpi=150, bbox_inches='tight')
+        plt.close(fig)
+        return path
+    except Exception as e:
+        print(f"[HolterReport] R-on-T strip not drawn: {e}")
+        return None
+
+
 def _detector_owns_label(label: str) -> bool:
     """Labels decided only by the waveform auto-segment detector. For these,
     the live recording pipeline's stored tally (summary['arrhythmia_counts'])
@@ -164,7 +223,8 @@ def _load_asystole_events(session_dir: str) -> List[Dict[str, object]]:
 
 
 def _load_ischemia(session_dir: str) -> Dict[str, List[Dict[str, object]]]:
-    """{'st': ST episodes, 't': T Inversion episodes} of this recording from
+    """{'st': ST episodes, 't': T Inversion episodes, 'tall_t': Tall T Wave
+    episodes, ...} of this recording from
     ischemia_detection (reads the recording itself; nothing to do with the
     auto arrhythmia detection). Uses the cached result when there is one."""
     ecgh_path = os.path.join(session_dir, 'recording.ecgh')
@@ -188,8 +248,10 @@ def _load_st_episodes(session_dir: str) -> List[Dict[str, object]]:
 
 
 def _load_t_episodes(session_dir: str) -> List[Dict[str, object]]:
-    """T Inversion episodes, for the T wave section of the ST ANALYSIS page."""
-    episodes = _load_ischemia(session_dir).get('t', [])
+    """T Inversion and Tall T Wave episodes together, in time order, for the
+    T wave section of the ST ANALYSIS page."""
+    result = _load_ischemia(session_dir)
+    episodes = list(result.get('t', []) or []) + list(result.get('tall_t', []) or [])
     return sorted(episodes, key=lambda s: float(s.get('start_sec', 0.0) or 0.0))
 
 
@@ -1071,6 +1133,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         # from the signal; computed here when not cached); the live labels
         # above only when the recording file cannot be read.
         _grid_beats_from_detector = False
+        _ectopic_raw = []        # the detector's own beats (R-on-T index, coupling, QT)
         _grid_segments = []
         try:
             from .ectopic_beats_detector import detect_ectopic_beats, pattern_beats
@@ -1079,7 +1142,8 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             if os.path.exists(_ecgh):
                 _rd = ECGHFileReader(_ecgh)
                 try:
-                    _grid_beats = pattern_beats(detect_ectopic_beats(_rd), _grid_metrics)
+                    _ectopic_raw = detect_ectopic_beats(_rd)
+                    _grid_beats = pattern_beats(_ectopic_raw, _grid_metrics)
                     _grid_beats_from_detector = True
                     # the auto segments that detection ran with (cached by it),
                     # whether or not "Auto Arrhythmia Detection" was clicked:
@@ -1143,25 +1207,45 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                 bucket['single'] += 1
 
         _longest_ve_run = max(_ve_run_lengths) if _ve_run_lengths else 0
+        # R-on-T PVCs (ectopic_beats_detector.mark_r_on_t), for the VE box,
+        # the Brief Summary and the R-on-T section after the QT page
+        _r_on_t_beats = [b for b in _ectopic_raw if b.get('r_on_t')]
         _longest_sve_run = max(_sve_run_lengths) if _sve_run_lengths else 0
 
-        # Paced beats: short_code 'P' (see calculate_summary_metrics(), the
-        # same definition used elsewhere in this module). Instant rate per
-        # paced beat comes from the RR gap to the immediately preceding
-        # beat in the chronologically-sorted list.
+        # Paced beats: short_code 'P' (the PVC / PAC detector's paced beats,
+        # with their 'pace': 'A' atrial, 'V' ventricular, 'AV' AV
+        # sequential). The paced rate is the pacing interval: 60 / the RR of
+        # two paced beats in a row, and only an RR under 1.5x the median of
+        # the last 8 such RRs -- a missed capture between them (a spike with
+        # no beat) makes it about twice the interval, a pacing pause, not a
+        # rate (44 bpm at 2026-11-27 14:25:58, the pacing at 75); a local
+        # median follows a rate-responsive pacemaker. A pause before a paced
+        # beat from a sinus beat is no pacing rate either (39 bpm at
+        # 2026-11-27 14:45:19).
         _paced_total = 0
+        _paced_by_kind = {'A': 0, 'V': 0, 'AV': 0}
         _paced_rates_bpm = []
-        _prev_beat_ts = None
+        _paced_rr_recent = []
+        _prev_beat = None
         for _b in _grid_beats:
             _ts = float(_b.get('timestamp', 0.0) or 0.0)
             if _b.get('short_code') == 'P':
                 _paced_total += 1
-                if _prev_beat_ts is not None and _ts > _prev_beat_ts:
-                    _paced_rates_bpm.append(60.0 / (_ts - _prev_beat_ts))
-            _prev_beat_ts = _ts
+                if _b.get('pace') in _paced_by_kind:
+                    _paced_by_kind[_b['pace']] += 1
+                if _prev_beat is not None and _prev_beat.get('short_code') == 'P':
+                    _rr = _ts - float(_prev_beat.get('timestamp', 0.0) or 0.0)
+                    if _rr > 0 and (not _paced_rr_recent
+                                    or _rr < 1.5 * float(np.median(_paced_rr_recent))):
+                        _paced_rates_bpm.append(60.0 / _rr)
+                        _paced_rr_recent = (_paced_rr_recent + [_rr])[-8:]
+            _prev_beat = _b
 
         def _grid_pct(part, total):
             return f"{(100.0 * part / total):.1f}%" if total else "0.0%"
+
+        def _grid_pct_text(part, total):
+            return f"{(100.0 * part / total):.0f}%" if total else "0%"
 
         _hrv = compute_hrv_summary(_grid_rr_ms) if _grid_rr_ms else {}
 
@@ -1327,11 +1411,22 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             if _afib_events else
             "Atrial fibrillation/flutter burden was not assessed for this recording."
         )
+        # Paced beats, only when there are any: count, share of all beats
+        # and what was paced
+        _paced_sentence = ""
+        if _paced_total:
+            _paced_kinds = [name for key, name in (('A', 'atrial'), ('V', 'ventricular'), ('AV', 'AV sequential'))
+                            if _paced_by_kind[key]]
+            _paced_sentence = (
+                f" Paced beats: <b>{_paced_total:,}</b> ({_grid_pct_text(_paced_total, _report_total_beats)})"
+                + (f" ({', '.join(_paced_kinds)})." if _paced_kinds else ".")
+            )
         _brief_summary_text = (
             f"This recording captured a total of <b>{summary.get('total_beats', 0):,}</b> beats, "
-            f"including <b>{_ve_total}</b> ventricular ectopic (VE) beat{'s' if _ve_total != 1 else ''} and "
+            f"including <b>{_ve_total}</b> ventricular ectopic (VE) beat{'s' if _ve_total != 1 else ''}"
+            f"{f' (<b>{len(_r_on_t_beats)}</b> R-on-T)' if _r_on_t_beats else ''} and "
             f"<b>{_sve_total}</b> supraventricular ectopic (SVE) beat{'s' if _sve_total != 1 else ''}. "
-            f"{_afib_sentence}"
+            f"{_afib_sentence}{_paced_sentence}"
         )
         story.append(Paragraph(_brief_summary_text, body_style))
         story.append(Spacer(1, 3*mm))
@@ -1380,8 +1475,10 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             ("Triplet / Quadruplet", f"{_ve_patterns['triplet']} / {_ve_patterns['quadruplet']}"),
             ("Bigeminy", str(_ve_patterns['bigeminy'])),
             ("Trigeminy", str(_ve_patterns['trigeminy'])),
-            ("PVC run", str(_ve_patterns['run'])),
-            ("Longest PVC run", str(_longest_ve_run)),
+            # run count and longest run on one row, so the R-on-T row
+            # keeps the box at its height (page 1 still fits)
+            ("PVC run / Longest", f"{_ve_patterns['run']} / {_longest_ve_run}"),
+            ("R-on-T PVC", str(len(_r_on_t_beats))),
             ("Total VE", str(_ve_total)),
         ])
         sve_panel = _grid_panel("SVE and Rhythm", [
@@ -1409,10 +1506,15 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             ("HF", f"{_hrv.get('hf', 0):.3f}" if _hrv else "-"),
             ("LF/HF", f"{_hrv.get('lf_hf_ratio', 0):.3f}" if _hrv else "-"),
         ])
+        # four rows, as before (one more would push page 1's last Clinical
+        # Impression line onto page 2): Total with the Paced %, the paced
+        # kinds on one row, Max / Min on one row
         paced_panel = _grid_panel("Paced", [
-            ("Total", str(_paced_total)),
-            ("Max paced rate", f"{max(_paced_rates_bpm):.0f} bpm" if _paced_rates_bpm else "-"),
-            ("Min paced rate", f"{min(_paced_rates_bpm):.0f} bpm" if _paced_rates_bpm else "-"),
+            ("Total (Paced %)", f"{_paced_total} ({_grid_pct(_paced_total, _report_total_beats)})"),
+            ("Atrial / Ventricular / AV seq.",
+             f"{_paced_by_kind['A']} / {_paced_by_kind['V']} / {_paced_by_kind['AV']}"),
+            ("Max / Min paced rate",
+             f"{max(_paced_rates_bpm):.0f} / {min(_paced_rates_bpm):.0f} bpm" if _paced_rates_bpm else "-"),
             ("Ave paced rate", f"{sum(_paced_rates_bpm)/len(_paced_rates_bpm):.0f} bpm" if _paced_rates_bpm else "-"),
         ])
         others_panel = _grid_panel("Others", [
@@ -1967,10 +2069,12 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     ]))
     story.append(_st_event_table)
 
-    # T wave section (T Inversion, ischemia_detection): one row per episode,
-    # small, under the ST Event list on the same page. mV = the most negative
-    # T wave of the episode, At = the leads that met the criteria, Duration =
-    # the episode's start - end system time.
+    # T wave section (T Inversion and Tall T Wave, ischemia_detection): one
+    # row per episode, in time order, small, under the ST Event list on the
+    # same page. Max (mV) = the most negative T wave of an inversion / the
+    # tallest of a tall T, At = the leads that met the criteria with their
+    # value (mm), Duration = the episode's start - end system time, T wave =
+    # Inversion / Tall.
     _t_episodes = _load_t_episodes(session_dir)
     story.append(Spacer(1, 5*mm))
     story.append(Paragraph("T wave", h2_style))
@@ -1983,10 +2087,10 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                           key=lambda n: _st_lead_order.index(n) if n in _st_lead_order else 99)
         _t_rows.append([
             str(_i), _st_channel, '12 lead', f"{float(_ep.get('st_mv', 0.0)):+.2f}",
-            Paragraph(', '.join(_t_leads), _t_cell_style),
+            Paragraph(', '.join(f"{n} {float(_ep['st_lead_mm'][n]):+.1f}" for n in _t_leads), _t_cell_style),
             f"{_format_system_time(session_dir, float(_ep['start_sec']))} - "
             f"{_format_system_time(session_dir, float(_ep['end_sec']))}",
-            'Inversion',
+            'Tall' if _ep.get('label') == 'Tall T Wave' else 'Inversion',
         ])
     if len(_t_episodes) > _T_MAX_ROWS:
         _t_rows.append(['', '', '', '', f"+{len(_t_episodes) - _T_MAX_ROWS} more episodes", '', ''])
@@ -2371,6 +2475,32 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             ('PADDING', (0, 0), (-1, -1), 4),
         ]))
         story.append(_ax_table)
+
+    # R-on-T PVC (ectopic_beats_detector.mark_r_on_t), only when there are
+    # any: how many, and a 10 s Lead II strip of the one most inside the T
+    # wave (the lowest R-on-T index) with its system time, index, coupling
+    # and QT. Not in the Arrhythmia Summary table: PVCs are not listed there.
+    _r_on_t_beats = locals().get('_r_on_t_beats') or []
+    if _r_on_t_beats:
+        try:
+            from .ectopic_beats_detector import R_ON_T_INDEX
+            _ront = min(_r_on_t_beats, key=lambda b: float(b.get('r_on_t_index', 9.0)))
+            _ront_t = float(_ront['timestamp'])
+            story.append(Spacer(1, 4*mm))
+            story.append(Paragraph("R-on-T PVC", h2_style))
+            story.append(Paragraph(
+                f"<b>{len(_r_on_t_beats)}</b> R-on-T PVC{'s' if len(_r_on_t_beats) != 1 else ''}: a PVC "
+                f"starting inside the T wave of the beat before it (coupling interval / QT &lt; "
+                f"{R_ON_T_INDEX:.2f}). Shown: <b>{_format_system_time(session_dir, _ront_t)}</b> - "
+                f"R-on-T index <b>{float(_ront['r_on_t_index']):.2f}</b> "
+                f"(coupling {int(_ront.get('r_on_t_coupling_ms', 0))} ms, QT {int(_ront.get('r_on_t_qt_ms', 0))} ms).",
+                body_style))
+            _ront_png = _r_on_t_strip_png(session_dir, _ront_t)
+            if _ront_png:
+                story.append(Spacer(1, 2*mm))
+                story.append(Image(_ront_png, width=180*mm, height=46*mm))
+        except Exception as _ront_e:
+            print(f"[HolterReport] R-on-T section skipped: {_ront_e}")
 
     #    FULL DISCLOSURE ECG STRIPS                                              
     # User requested: "all waves should be attached to the report for how many time it has run all 12 lead data should go with time stamp"

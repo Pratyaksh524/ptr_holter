@@ -877,7 +877,11 @@ def get_template_beats_for_badges(beats: List[Dict[str, Any]], arrhythmias: List
                 pattern = 'AFib'
             else:
                 pattern = 'Abnormal Beat'
-        
+        # An R-on-T PVC (ectopic_beats_detector.mark_r_on_t) keeps its
+        # pattern name, marked: "Single PVC (R-on-T)", "PVC Run (R-on-T)".
+        if code == 'V' and beat.get('r_on_t'):
+            pattern = f"{pattern} (R-on-T)"
+
         # Determine color and priority based on pattern
         color, priority = _get_badge_appearance(code, pattern, beat)
 

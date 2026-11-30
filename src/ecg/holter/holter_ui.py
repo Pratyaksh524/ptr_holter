@@ -2369,7 +2369,13 @@ class HolterMainWindow(QDialog):
             return None
         beats = get_cached_ectopic_beats(path)
         if beats is not None:
+            self._set_r_on_t_summary(beats)
             return pattern_beats(beats, self._metrics_list)
+        # not computed for this recording yet: no R-on-T value ("-"), not
+        # the one of the recording opened before
+        self._r_on_t_text = None
+        if isinstance(getattr(self, '_summary', None), dict):
+            self._summary['r_on_t'] = None
         if getattr(self, '_ectopic_pending_path', None) != path:
             self._ectopic_pending_path = path
 
@@ -2380,6 +2386,30 @@ class HolterMainWindow(QDialog):
 
             detect_ectopic_beats_async(path, _done)
         return None
+
+    def _set_r_on_t_summary(self, beats):
+        """The OVERVIEW / REPLAY "R-on-T PVC" value from the PVC / PAC
+        detector's beats (ectopic_beats_detector.mark_r_on_t): "0", or the
+        count and the first one's system time, "3 (first 12:50:11)". Kept in
+        self._r_on_t_text (the summary is rebuilt elsewhere; _refresh_ui and
+        _push_ischemia_to_panels put it back); the two tables are redrawn
+        when it changes."""
+        hits = sorted(float(b.get('timestamp', 0.0) or 0.0) for b in beats or [] if b.get('r_on_t'))
+        text = "0"
+        if hits:
+            start = getattr(getattr(self._replay_engine, '_reader', None), 'start_time', None) \
+                if self._replay_engine else None
+            first = (datetime.fromtimestamp(float(start) + hits[0]).strftime('%H:%M:%S') if start
+                     else f"{int(hits[0] // 3600):02d}:{int((hits[0] % 3600) // 60):02d}:{int(hits[0] % 60):02d}")
+            text = f"{len(hits)} (first {first})"
+        self._r_on_t_text = text
+        if not isinstance(getattr(self, '_summary', None), dict) or self._summary.get('r_on_t') == text:
+            return
+        self._summary['r_on_t'] = text
+        if hasattr(self, '_expert_panel'):
+            self._expert_panel.update_from_metrics(self._metrics_list, self._summary)
+        if hasattr(self, '_replay_panel'):
+            self._replay_panel.update_summary(self._summary)
 
     def _reload_event_lists(self):
         """Rebuild the linked events and reload the panels that list them."""
@@ -2546,6 +2576,7 @@ class HolterMainWindow(QDialog):
             self._summary['t_episodes'] = getattr(self, '_t_episodes', None)
             self._summary['st_info'] = getattr(self, '_st_info', None)
             self._summary['qrs_axis'] = getattr(self, '_qrs_axis', None)
+            self._summary['r_on_t'] = getattr(self, '_r_on_t_text', None)
             if hasattr(self, '_expert_panel'):
                 self._expert_panel.update_from_metrics(self._metrics_list, self._summary)
             if hasattr(self, '_replay_panel'):
@@ -2557,6 +2588,8 @@ class HolterMainWindow(QDialog):
             self._summary['t_episodes'] = getattr(self, '_t_episodes', None)
             self._summary['st_info'] = getattr(self, '_st_info', None)
             self._summary['qrs_axis'] = getattr(self, '_qrs_axis', None)
+        if isinstance(getattr(self, '_summary', None), dict):
+            self._summary['r_on_t'] = getattr(self, '_r_on_t_text', None)
         if hasattr(self, '_summary_cards'):
             self._summary_cards.update_summary(self._summary)
         if hasattr(self, '_insight_panel'):

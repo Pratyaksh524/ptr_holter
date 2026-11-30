@@ -415,6 +415,8 @@ class HolterExpertReviewPanel(QWidget):
             ("During of Tachy.", _tachy_str),
             ("During of Brady.", _brady_str),
             ("V Total", f"{summary.get('ve_beats', 0)}"),
+            # R-on-T PVCs (ectopic_beats_detector.mark_r_on_t): count, first one's system time
+            ("R-on-T PVC", summary.get('r_on_t') or "-"),
             ("S Total", f"{summary.get('sve_beats', 0)}"),
             ("AVG HR of Af/AF", "-"),
             ("Duration of Af/AF", _af_str),
@@ -442,7 +444,7 @@ class HolterExpertReviewPanel(QWidget):
             ("BEATS", ("Total", "X Total")),
             ("HEART RATE", ("AVG HR", "Max HR", "Min HR", "Sinus Max HR", "Sinus Min HR",
                             "During of Tachy.", "During of Brady.")),
-            ("ECTOPY", ("V Total", "S Total")),
+            ("ECTOPY", ("V Total", "R-on-T PVC", "S Total")),
             ("AF / AFL", ("AVG HR of Af/AF", "Duration of Af/AF")),
             ("PACING", ("Paced Beats", "Pacing AVG HR", "Pacing Max HR", "Pacing Min HR")),
             ("RR / PAUSE", ("Longest RR", "RRI (\u22652.0s)")),

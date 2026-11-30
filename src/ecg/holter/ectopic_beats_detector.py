@@ -344,7 +344,8 @@ def get_cached_ectopic_beats(path: Optional[str]) -> Optional[List[Dict[str, Any
 def detect_ectopic_beats(reader, segments: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
     """Every beat of the recording: {'timestamp' (s), 'label' 'N'|'V'|'S'|'Q'|'P',
     'rr_ms', 'qrs_ms'}, a paced beat ('P') also 'pace' ('V' ventricular, 'A'
-    atrial, 'AV' both). Cached per file, segments and code. `segments` (the
+    atrial, 'AV' both), a PVC judged for R-on-T also 'r_on_t_index' and,
+    when it is one, 'r_on_t' True (mark_r_on_t). Cached per file, segments and code. `segments` (the
     auto segment detection) is fetched when not given and the reader has a
     path; when given they must be that detection's (a saved result made with
     other spans is not reused)."""
@@ -356,6 +357,10 @@ def detect_ectopic_beats(reader, segments: Optional[List[Dict[str, Any]]] = None
         from .auto_segment_arrthymia_detection import detect_arrhythmias
         segments = detect_arrhythmias(reader)
     beats = _detect_uncached(reader, segments)
+    try:
+        mark_r_on_t(reader, beats)
+    except Exception as e:
+        print(f"[Ectopic beats] R-on-T not judged: {e}")
     if path:
         _save_entry(path, beats, _spans_signature(segments))
     return beats
@@ -425,6 +430,151 @@ def detect_ectopic_beats_async(path: str, on_done: Callable[[List[Dict[str, Any]
 SEGMENT_PVC_MAX_RUN = 6     # a longer V run is VT / VFib: left to the segment rules for those
 
 
+# ---------------------------------------------------------------------------
+# R-on-T PVC
+#
+# A PVC whose QRS starts on the T wave of the beat before it (the vulnerable
+# period): it can set off VT / VFib / Torsades, about a third of VTs start
+# this way. Judged on a single PVC and on the first PVC of a run (the beat
+# before it N, S or P, which has a T wave of its own; inside a run the beat
+# before is a PVC):
+#   R-on-T index = coupling interval / QT
+#     coupling interval: QRS onset of the beat before -> QRS onset of the PVC
+#       (pqrst_measure._global_qrs, as this module's QRS width)
+#     QT: of the N beats before (up to R_ON_T_QT_BEATS within
+#       R_ON_T_QT_SPAN_SEC, their median; pqrst_measure, the QT the Full
+#       Disclosure top bar shows) -- not of the beat before itself: the PVC
+#       sits on its T wave, its T end can't be read
+#   index < R_ON_T_INDEX (0.85): the PVC starts inside that T wave -- on its
+#   peak / downslope, the vulnerable period -- not at its very end. The
+#   index is good to about +-0.1 (the tangent T end reads QT 4-17 ms short,
+#   the onsets +-10 ms), and below 1.0 most PVCs sat at 0.90-1.00: 59 of 844
+#   judged on MIT-BIH, 129 of 2456 on INCART (first 300 s); below 0.85, 13
+#   and 29; on the device recordings 61 / 38 of 379.
+# Not judged when an onset is off its QRS (R_ON_T_ONSET_MATCH_SEC).
+# The PVC keeps its 'V' label; it gets 'r_on_t_index' and, when it is one,
+# 'r_on_t' True. No QT or no QRS onset: not judged.
+# ---------------------------------------------------------------------------
+R_ON_T_INDEX = 0.85
+R_ON_T_QT_BEATS = 8
+R_ON_T_QT_SPAN_SEC = 30.0
+R_ON_T_SAME_BEAT_SEC = 0.06    # a pqrst_measure beat this close to a beat here is that beat
+# The two QRS onsets are a bounded QRS each only when their gap is within this
+# of the gap between the two beats' R peaks (a PVC's R comes later in its wide
+# QRS, but not by more): a bound on another wave read index 0.34 at an RR of
+# 520 ms (2026-10-22 12:26:39), 0.19 at 292 ms (2026-10-20 12:55:37).
+R_ON_T_ONSET_MATCH_SEC = 0.15
+
+
+def _measured_qt(reader) -> List[tuple]:
+    """(time s, QT ms) of every beat pqrst_measure measured: its saved whole-
+    recording frames (recording_frames) when the reader has a path, else
+    measured here."""
+    from . import pqrst_measure
+    path = getattr(reader, 'path', None)
+    if path:
+        frames = pqrst_measure.recording_frames(path)
+        return [(float(b[0]), float(b[4])) for fr in frames for b in fr.get('beats', [])
+                if b[4] is not None]
+    beats = pqrst_measure.measure_beats(reader, 0.0, float(reader.duration_sec))
+    return [(float(b['t']), float(b['qt_ms'])) for b in beats if b.get('qt_ms') is not None]
+
+
+def _qrs_onsets(reader, times: List[float]) -> List[Optional[float]]:
+    """QRS onset (s) of the beats with these R times (one read around them),
+    as this module measures the QRS (_global_qrs on the filtered QRS leads,
+    the quiet ones; retried 50 / 100 ms off the R when not bounded); None
+    where it can't be bounded."""
+    from scipy.signal import filtfilt
+    from ecg.enhanced_filter import make_notch
+    from .analysis_pipeline import SignalPreprocessor, HolterConfig
+    from .pqrst_measure import QRS_LEADS, _global_qrs, _quiet_qrs_leads
+    fs = float(reader.fs)
+    names = list(reader.lead_names)
+    qrs_idx = [names.index(n) for n in QRS_LEADS if n in names]
+    ps = max(0.0, min(times) - 1.5)
+    data = reader.read_range(ps, min(float(reader.duration_sec), max(times) + 1.5))
+    if data is None or data.shape[1] < int(fs) or len(qrs_idx) < 3:
+        return [None] * len(times)
+    preproc = SignalPreprocessor(fs=fs, config=HolterConfig.from_clinical_config())
+    notch_60 = make_notch(60.0, fs)
+    raw = np.asarray(data, dtype=float)[qrs_idx]
+    q = np.vstack([filtfilt(notch_60.b, notch_60.a, np.asarray(preproc.process(x), dtype=float)) for x in raw])
+    clip = (raw <= ADC_RAIL_LO) | (raw >= ADC_RAIL_HI)
+    f0 = int(ps * fs)
+    out = []
+    for k, t in enumerate(times):
+        r = int(round(t * fs)) - f0
+        prev_rr = (t - times[k - 1]) * 1000.0 if k > 0 else None
+        bad = _clipped_rows(clip, r - int(0.30 * fs), r + int(0.40 * fs))
+        usable = [i for i in range(q.shape[0]) if not (bad.size and bad[i])]
+        bounds = None
+        if len(usable) >= MIN_SHAPE_LEADS:
+            quiet = _quiet_qrs_leads(q, usable, r, prev_rr, fs)
+            for d in (0.0,) + RETRY_SHIFTS_SEC:
+                bounds = _global_qrs(q, quiet, r + int(d * fs), fs)
+                if bounds is not None:
+                    break
+        out.append(None if bounds is None else (f0 + bounds[0]) / fs)
+    return out
+
+
+def mark_r_on_t(reader, beats: List[Dict[str, Any]], measured: Optional[List[tuple]] = None) -> int:
+    """R-on-T PVCs among `beats` (this module's, in time order; see 'R-on-T
+    PVC' above): sets 'r_on_t_index' on every PVC judged and 'r_on_t' True on
+    those under R_ON_T_INDEX. `measured`: (time s, QT ms) of the beats
+    (_measured_qt when not given). Each judged PVC also gets
+    'r_on_t_coupling_ms' and 'r_on_t_qt_ms' (the two sides of the index).
+    Returns how many are R-on-T."""
+    cands = [k for k in range(1, len(beats))
+             if beats[k].get('label') == 'V' and beats[k - 1].get('label') in ('N', 'S', 'P')]
+    if not cands:
+        return 0
+    if measured is None:
+        measured = _measured_qt(reader)
+    if not measured:
+        return 0
+    mt = np.array([m[0] for m in measured], dtype=float)
+    mq = np.array([m[1] for m in measured], dtype=float)
+    order = np.argsort(mt)
+    mt, mq = mt[order], mq[order]
+
+    def qt_of(t):
+        j = int(np.searchsorted(mt, t))
+        best = [i for i in (j - 1, j) if 0 <= i < mt.size and abs(mt[i] - t) <= R_ON_T_SAME_BEAT_SEC]
+        return float(mq[best[0]]) if best else None
+
+    n_r_on_t = 0
+    for k in cands:
+        t_prev, t_pvc = float(beats[k - 1]['timestamp']), float(beats[k]['timestamp'])
+        qts = []
+        for j in range(k - 2, -1, -1):
+            tj = float(beats[j]['timestamp'])
+            if t_prev - tj > R_ON_T_QT_SPAN_SEC or len(qts) >= R_ON_T_QT_BEATS:
+                break
+            if beats[j].get('label') == 'N':
+                qt = qt_of(tj)
+                if qt is not None:
+                    qts.append(qt)
+        if not qts:
+            continue
+        onset_prev, onset_pvc = _qrs_onsets(reader, [t_prev, t_pvc])
+        if onset_prev is None or onset_pvc is None or onset_pvc <= onset_prev:
+            continue
+        if abs((onset_pvc - onset_prev) - (t_pvc - t_prev)) > R_ON_T_ONSET_MATCH_SEC:
+            continue                     # an onset not of that QRS
+        coupling_ms = (onset_pvc - onset_prev) * 1000.0
+        qt_ms = float(np.median(qts))
+        index = coupling_ms / qt_ms
+        beats[k]['r_on_t_index'] = round(index, 2)
+        beats[k]['r_on_t_coupling_ms'] = round(coupling_ms)
+        beats[k]['r_on_t_qt_ms'] = round(qt_ms)
+        if index < R_ON_T_INDEX:
+            beats[k]['r_on_t'] = True
+            n_r_on_t += 1
+    return n_r_on_t
+
+
 def pvc_times_for_segments(reader) -> np.ndarray:
     """Sorted times (s) of the beats the auto segment detector's sinus-rhythm
     beat rules (Mobitz I, Sinus Arrhythmia, plain Tachycardia, the sinus
@@ -461,15 +611,17 @@ def pvc_times_for_segments(reader) -> np.ndarray:
 def pattern_beats(beats: Optional[List[Dict[str, Any]]], metrics_list=None) -> List[Dict[str, Any]]:
     """The beats the PVC / PAC pattern labels are built from
     (holter_summary_calc.label_beat_sequences / get_template_beats_for_badges):
-    this module's beats -- N / V (PVC) / S (PAC, _classify_pacs) / P (paced,
-    with its 'pace') / Q -- with 'fixed_label' (not reclassified there). `metrics_list` is no longer
+    this module's beats -- N / V (PVC, with 'r_on_t' when an R-on-T PVC) /
+    S (PAC, _classify_pacs) / P (paced, with its 'pace') / Q -- with
+    'fixed_label' (not reclassified there). `metrics_list` is no longer
     read: until PACs were classified here, the live 'S' beats
     (metrics.jsonl all_beats, analysis_worker._label_beat: narrow and RR <
     90% of the chunk median) were laid over the N beats -- 124 S on a
     healthy human recording (2026-10-29_16-36-56), 13 now."""
     return [{'timestamp': float(b['timestamp']), 'label': b.get('label', 'N'),
              'rr_ms': b.get('rr_ms'), 'fixed_label': True,
-             **({'pace': b['pace']} if b.get('pace') else {})}
+             **({'pace': b['pace']} if b.get('pace') else {}),
+             **({'r_on_t': True} if b.get('r_on_t') else {})}
             for b in beats or []]
 
 
