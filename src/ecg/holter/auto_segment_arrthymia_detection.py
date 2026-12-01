@@ -475,6 +475,10 @@ _PVC_SAME_BEAT_SEC = 0.15   # a PVC-detector beat this close to an R peak is tha
 # delay read as First-degree AV Block (2026-11-27 14:44:52-14:45:01). Paced
 # beats are shown as beats (the Full Disclosure label), not as a segment.
 _PACED_WINDOW_MIN_SPIKES = 3
+# The QRS of a paced beat is within this of its spike (ventricular: at once;
+# atrial / AV sequential: after the programmed AV delay, ~150-300 ms): the
+# plain Bradycardia pass does not count an RR touching [spike, spike + this].
+_PACED_BEAT_AFTER_SPIKE_SEC = 0.35
 
 
 def _asystole_disk_cache_path(path: str) -> str:
@@ -7710,7 +7714,13 @@ def _detect_arrhythmias_uncached(
     # a healthy subject's breathing, 2026-10-29_16-36-56, 9 labels. Over all
     # data every Tachycardia taken out was a 2-RR one (MIT 15, INCART 31,
     # simulator / human 10), longer runs kept (a 2-RR head or tail cut off).
-    # Bradycardia is left as it was.
+    # A Bradycardia RR that touches a paced beat does not count either (the
+    # pacing spikes that made a beat, _paced_spike_times; a PVC still does,
+    # as before): a pacemaker pacing below 60 bpm -- its programmed lower
+    # rate, a sleep rate -- is the paced beats' label, no Bradycardia
+    # segment, as a paced rhythm above 100 bpm is no Tachycardia (paced
+    # beats are in _pvc_arr). The paced windows' rules are skipped
+    # (_PACED_WINDOW_MIN_SPIKES), so no segment there blocked it before.
     try:
         rhythm_spans = [
             (float(s['start_sec']), float(s['end_sec'])) for s in final_segments
@@ -7724,9 +7734,13 @@ def _detect_arrhythmias_uncached(
         # end used to be joined to).
         rhythm_spans.extend(_first_cut_ranges)
         plain_brady_peaks = brady_r_peaks if len(all_rr_ms) >= 3 else all_r_peaks
+        # each capture spike blocks the RRs on both sides of the beat it made
+        # (its QRS is within _PACED_BEAT_AFTER_SPIKE_SEC); no spike: as before
+        _brady_blocked = rhythm_spans + [(float(t), float(t) + _PACED_BEAT_AFTER_SPIKE_SEC)
+                                         for t in _paced_spike_times]
         final_segments.extend(_plain_rate_segments(
             plain_brady_peaks, lambda hr: _PLAIN_BRADY_HR[0] < hr < _PLAIN_BRADY_HR[1],
-            2.5, 'Bradycardia', '#20B2AA', rhythm_spans, make_time_strs))
+            2.5, 'Bradycardia', '#20B2AA', _brady_blocked, make_time_strs))
         _tachy_blocked = rhythm_spans + [(float(t) - 0.05, float(t) + 0.05) for t in _pvc_arr]
         final_segments.extend(_plain_rate_segments(
             all_r_peaks, lambda hr: hr > _PLAIN_TACHY_HR,
