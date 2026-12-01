@@ -5956,6 +5956,14 @@ def _detect_arrhythmias_uncached(
     #     measured in the segment (F-wave autocorrelation, 170-250 ms, as the
     #     AFib / Flutter edge refinement);
     #   - its QRS correlates >= 0.90 with the segment's (same conduction).
+    #     The QRS pieces (the segment's and the beat's) have their straight-
+    #     line tilt removed first, as the F-wave pieces do: a baseline step
+    #     inside the 120 ms QRS piece otherwise reads as a different QRS
+    #     (seen: Flutter 3:1 then 2:1, 2026-11-28 15:21:54, baseline wander
+    #     ending at that beat -- -0.55 mV before the QRS, +0.07 mV after --
+    #     QRS 0.83 with the mean only removed, 0.93 with the tilt removed,
+    #     every other beat 1.00 either way; the 0.83 stopped the chain and
+    #     the 2:1 Flutter to 15:22:01 was left as plain Tachycardia).
     # Extended only when at least _FLUTTER_CONT_MIN_BEATS beats in a row
     # pass; it ends at the last beat that passes.
     # backward=True runs the same test from the segment's start into the
@@ -5992,6 +6000,15 @@ def _detect_arrhythmias_uncached(
             s = x[i0:i1]
             return s - float(np.mean(s))
 
+        def _snip_untilted(t, w0, w1):
+            # _snip with its straight-line tilt removed too (the QRS pieces;
+            # see the QRS test in the comment above)
+            s = _snip(t, w0, w1)
+            if s is None:
+                return None
+            n = np.arange(len(s))
+            return s - np.polyval(np.polyfit(n, s, 1), n)
+
         def _corr(a, b):
             na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
             return float(np.dot(a, b)) / (na * nb) if na > 0 and nb > 0 else -1.0
@@ -6017,7 +6034,7 @@ def _detect_arrhythmias_uncached(
             return None
         cycle = float(np.median(lags))
         after_ref = [s for s in (_snip(p, 0.06, 0.34) for p in ref_peaks) if s is not None]
-        qrs_ref = [s for s in (_snip(p, -0.06, 0.06) for p in ref_peaks) if s is not None]
+        qrs_ref = [s for s in (_snip_untilted(p, -0.06, 0.06) for p in ref_peaks) if s is not None]
         if len(after_ref) < 4 or len(qrs_ref) < 4:
             return None
         after_tpl = np.median(np.asarray(after_ref), axis=0)
@@ -6039,7 +6056,7 @@ def _detect_arrhythmias_uncached(
         for p0, p1 in pairs:
             rr = p1 - p0
             k = rr / cycle
-            s_after, s_qrs = _snip(p0, 0.06, 0.34), _snip(p0, -0.06, 0.06)
+            s_after, s_qrs = _snip(p0, 0.06, 0.34), _snip_untilted(p0, -0.06, 0.06)
             if (rr < 0.36 or s_after is None or s_qrs is None
                     or not 2 <= round(k) <= 5 or abs(k - round(k)) > 0.10
                     or _corr(s_after, after_tpl) < 0.90 or _corr(s_qrs, qrs_tpl) < 0.90):
