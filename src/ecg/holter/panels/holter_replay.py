@@ -48,6 +48,7 @@ from ..holter_helpers import (
 
 from ..tool_engine import ECGToolEngine
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas, HolterRRTrendCanvas, HRTrendCanvas
+from .holter_lorenz import FreehandLorenzCanvas
 
 # 6. HOLTER REPLAY PANEL
 from ..ischemia_detection import ST_DEPRESSION, ST_ELEVATION, format_st_summary, format_t_wave_summary
@@ -243,7 +244,7 @@ class HolterReplayPanel(QWidget):
         lorenz_ttl = QLabel("RR Scatter (Lorenz)")
         lorenz_ttl.setStyleSheet(_card_title_style())
         lw_l.addWidget(lorenz_ttl)
-        self._lorenz_canvas = LorenzCanvas(parent=left_wrap)
+        self._lorenz_canvas = FreehandLorenzCanvas(parent=left_wrap)     # free-hand lasso selection (holter_lorenz)
         lw_l.addWidget(self._lorenz_canvas, 3)
         lorenz_filter_row = QHBoxLayout()
         lorenz_filter_row.setSpacing(4)
