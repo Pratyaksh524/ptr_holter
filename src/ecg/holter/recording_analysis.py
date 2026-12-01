@@ -29,6 +29,16 @@ button only shows or hides the auto segments, it does not compute them):
 Each is the module's own cached function: what it computes and saves is
 unchanged, this only decides when it runs. Manual markings, events and edited
 strips are not analyses and are not touched.
+
+Reanalysis (holter_ui._confirm_reanalysis) goes the other way:
+discard_doctor_changes() moves every change the doctor saved on the recording
+(_DOCTOR_FILES, EDIT EVENT's labels) to discarded_changes/<date_time>/ in its
+folder and removes analysis_done.json, so the list shows "Not analyzed".
+The results above are kept: they hold the detector's output only, no edit
+writes them, so analysing again reads them back at once and the recording
+opens as the software's own analysis left it (checked 2026-12-01 on
+2026-11-16_09-48-46 and 2026-11-28_12-14-57: every result and every view
+the same as a clean copy's).
 """
 
 import os
@@ -144,6 +154,84 @@ def _write_done(session_dir: str) -> None:
             pass
 
 
+# ---------------------------------------------------------------------------
+# Reanalysis: the doctor's changes back off the recording
+# ---------------------------------------------------------------------------
+# Every change a doctor saves on a recording, each in its own file next to
+# the analysis results (which no edit writes):
+_DOCTOR_FILES = (
+    'manual_beats.json',                     # Full Disclosure: beats labelled by hand
+    'manual_segments.json',                  # Full Disclosure: segments marked by hand
+    'deleted_auto_segments.json',            # auto segments removed (Full Disclosure, AF ANALYSIS)
+    'relabeled_auto_segments.json',          # auto segments given another label (auto_segment_edits)
+    'auto_arrhythmia_marking_enabled.json',  # "Auto Arrhythmia Detection" pressed
+    'af_tab_removed.json',                   # manual AF removed in AF ANALYSIS (its restore copy)
+    'report_preview.pdf',                    # PREVIEW's last preview, built with the changes
+    'report_preview_key.json',
+)
+DISCARDED_DIR = 'discarded_changes'
+
+
+def _json_list_len(path: str) -> int:
+    import json
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return len(data) if isinstance(data, list) else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def doctor_changes(session_dir: str) -> dict:
+    """How many of each change the doctor has saved on the recording:
+    manual beats / segments, auto segments relabelled / removed, "Auto
+    Arrhythmia Detection" on, EDIT EVENT labels. The Reanalysis popup only
+    asks whether there is any (its wording), it does not list them."""
+    from .auto_segment_arrthymia_detection import is_auto_marking_enabled
+    from .session_store import load_annotation_rows
+    j = lambda name: _json_list_len(os.path.join(session_dir, name))
+    return {
+        'manual_beats': j('manual_beats.json'),
+        'manual_segments': j('manual_segments.json'),
+        'relabelled': j('relabeled_auto_segments.json'),
+        'removed': j('deleted_auto_segments.json'),
+        'auto_detection_on': bool(is_auto_marking_enabled(session_dir)),
+        'edit_event_labels': len(load_annotation_rows(session_dir)),
+    }
+
+
+def discard_doctor_changes(session_dir: str) -> str:
+    """Take every change the doctor saved off the recording and mark it not
+    analysed: the _DOCTOR_FILES there and EDIT EVENT's labels (saved as
+    annotations.json) go to discarded_changes/<date_time>/ in its folder --
+    moved, not deleted, so a change discarded by mistake can be got back;
+    nothing reads that folder -- and analysis_done.json is removed. The
+    analysis results stay (see the module docstring). Returns the folder the
+    changes went to, '' when there was none."""
+    import json
+    import shutil
+    from .session_store import clear_annotations, load_annotation_rows
+    keep = os.path.join(session_dir, DISCARDED_DIR, time.strftime('%Y-%m-%d_%H-%M-%S'))
+    moved = False
+    for name in _DOCTOR_FILES:
+        src = os.path.join(session_dir, name)
+        if os.path.exists(src):
+            os.makedirs(keep, exist_ok=True)
+            shutil.move(src, os.path.join(keep, name))
+            moved = True
+    rows = load_annotation_rows(session_dir)
+    if rows:
+        os.makedirs(keep, exist_ok=True)
+        with open(os.path.join(keep, 'annotations.json'), 'w', encoding='utf-8') as f:
+            json.dump(rows, f, indent=1, default=str)
+        clear_annotations(session_dir)          # only after the copy is written
+        moved = True
+    done = os.path.join(session_dir, _DONE_FILENAME)
+    if os.path.exists(done):
+        os.remove(done)
+    return keep if moved else ''
+
+
 class _Progress:
     """The run's percentage, read by the popup's timer (main thread) while
     the worker thread moves through the steps."""
@@ -234,20 +322,12 @@ def _expected_minutes_text(duration_sec: float) -> str:
     return f"about {minutes // 60} h {minutes % 60:02d} min"
 
 
-def ask_to_analyse(parent, name: str = '', session_dir: str = '') -> bool:
-    """"This recording is not analyzed. Would you like to analyse it?" in the
-    app's own theme (navy panel, blue accent -- the colours of the other
-    Holter dialogs): the recording (patient `name`, start -> end and length
-    read from `session_dir`) in a card, what the analysis does and about how
-    long it takes; True for Analyse. Was the plain Windows message box, then
-    a GitHub-dark box with a green border and a green Yes."""
+def _recording_rows(name: str, session_dir: str):
+    """The recording card's rows -- ("Patient", name), ("Recorded", start ->
+    end), ("Length", ...) read from the file's header -- and its duration
+    (s); for the "Recording not analyzed" and "Reanalyse recording"
+    dialogs."""
     from datetime import datetime
-    from PyQt5.QtCore import Qt
-    from PyQt5.QtWidgets import QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
-    from .holter_helpers import (UI_ACCENT, UI_ACCENT_HOVER, UI_BORDER, UI_MUTED, UI_PANEL,
-                                 UI_PANEL_ALT, UI_TEXT, UI_WARNING)
-
-    # the recording's start / end / length (header of the file)
     rec_start = rec_end = length = ''
     duration = 0.0
     if session_dir and os.path.exists(_ecgh(session_dir)):
@@ -268,6 +348,53 @@ def ask_to_analyse(parent, name: str = '', session_dir: str = '') -> bool:
                       else f"{sec // 60}m {sec % 60:02d}s")
         except Exception as e:
             print(f"[Analysis] Could not read the recording header: {e}")
+    rows = [("Patient", name)] if name else []
+    if rec_start:
+        rows.append(("Recorded", f"{rec_start}  →  {rec_end}"))
+    if length:
+        rows.append(("Length", length))
+    return rows, duration
+
+
+def _recording_card(rows):
+    """The rows of _recording_rows in a card (panel-alt background, border),
+    or None when there are none."""
+    from PyQt5.QtWidgets import QFrame, QGridLayout, QLabel
+    from .holter_helpers import UI_BORDER, UI_MUTED, UI_PANEL_ALT, UI_TEXT
+    if not rows:
+        return None
+    card = QFrame()
+    card.setObjectName("analyseRec")
+    card.setStyleSheet(f"QFrame#analyseRec {{ background:{UI_PANEL_ALT}; border:1px solid {UI_BORDER};"
+                       f"border-radius:8px; }}")
+    grid = QGridLayout(card)
+    grid.setContentsMargins(14, 10, 14, 10)
+    grid.setHorizontalSpacing(14)
+    grid.setVerticalSpacing(6)
+    for r, (label, value) in enumerate(rows):
+        k = QLabel(label)
+        k.setStyleSheet(f"color:{UI_MUTED}; font-size:11px;")
+        v = QLabel(str(value))
+        v.setStyleSheet(f"color:{UI_TEXT}; font-size:12px; font-weight:700;")
+        grid.addWidget(k, r, 0)
+        grid.addWidget(v, r, 1)
+    grid.setColumnStretch(1, 1)
+    return card
+
+
+def ask_to_analyse(parent, name: str = '', session_dir: str = '') -> bool:
+    """"This recording is not analyzed. Would you like to analyse it?" in the
+    app's own theme (navy panel, blue accent -- the colours of the other
+    Holter dialogs): the recording (patient `name`, start -> end and length
+    read from `session_dir`) in a card, what the analysis does and about how
+    long it takes; True for Analyse. Was the plain Windows message box, then
+    a GitHub-dark box with a green border and a green Yes."""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+    from .holter_helpers import (UI_ACCENT, UI_ACCENT_HOVER, UI_BORDER, UI_MUTED, UI_PANEL,
+                                 UI_PANEL_ALT, UI_TEXT, UI_WARNING)
+
+    rows, duration = _recording_rows(name, session_dir)
 
     dialog = QDialog(parent, Qt.Dialog | Qt.FramelessWindowHint)
     dialog.setObjectName("analyseAsk")
@@ -320,28 +447,8 @@ def ask_to_analyse(parent, name: str = '', session_dir: str = '') -> bool:
     layout.addLayout(header)
 
     # the recording, so the user sees which one it is
-    rows = [("Patient", name)] if name else []
-    if rec_start:
-        rows.append(("Recorded", f"{rec_start}  \u2192  {rec_end}"))
-    if length:
-        rows.append(("Length", length))
-    if rows:
-        card = QFrame()
-        card.setObjectName("analyseRec")
-        card.setStyleSheet(f"QFrame#analyseRec {{ background:{UI_PANEL_ALT}; border:1px solid {UI_BORDER};"
-                           f"border-radius:8px; }}")
-        grid = QGridLayout(card)
-        grid.setContentsMargins(14, 10, 14, 10)
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(6)
-        for r, (label, value) in enumerate(rows):
-            k = QLabel(label)
-            k.setStyleSheet(f"color:{UI_MUTED}; font-size:11px;")
-            v = QLabel(str(value))
-            v.setStyleSheet(f"color:{UI_TEXT}; font-size:12px; font-weight:700;")
-            grid.addWidget(k, r, 0)
-            grid.addWidget(v, r, 1)
-        grid.setColumnStretch(1, 1)
+    card = _recording_card(rows)
+    if card is not None:
         layout.addWidget(card)
 
     # what happens, and about how long
@@ -370,12 +477,229 @@ def ask_to_analyse(parent, name: str = '', session_dir: str = '') -> bool:
     return dialog.exec_() == QDialog.Accepted
 
 
-def open_when_analysed(parent, session_dir: str, on_ready: Callable[[], None]) -> None:
+def _reanalyse_dialog(parent, name: str, session_dir: str, has_changes: bool):
+    """The REANALYSIS question, in the "Recording not analyzed" dialog's
+    theme: an icon, "Reanalyse recording", whether there are changes to
+    discard (not which -- asked 2026-12-01), the recording's card, and
+    Cancel / Discard and reanalyse (blue). Cancel is the default button:
+    Enter or Esc keeps the doctor's changes. Built here, run by
+    ask_to_reanalyse."""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+    from .holter_helpers import (UI_ACCENT, UI_ACCENT_HOVER, UI_BORDER, UI_MUTED, UI_PANEL,
+                                 UI_PANEL_ALT, UI_TEXT, UI_WARNING)
+    rows, _ = _recording_rows(name, session_dir)
+    dialog = QDialog(parent, Qt.Dialog | Qt.FramelessWindowHint)
+    dialog.setObjectName("reanalyseAsk")
+    dialog.setAttribute(Qt.WA_StyledBackground, True)
+    dialog.setFixedWidth(470)
+    dialog.setWindowModality(Qt.WindowModal)
+    dialog.setStyleSheet(f"""
+        QDialog#reanalyseAsk {{
+            background: {UI_PANEL};
+            border: 1px solid {UI_BORDER};
+            border-radius: 12px;
+        }}
+        QDialog#reanalyseAsk QLabel {{ background: transparent; border: none; }}
+        QDialog#reanalyseAsk QPushButton {{
+            min-width: 104px; padding: 8px 18px; border-radius: 8px;
+            font-size: 13px; font-weight: bold;
+        }}
+        QPushButton#reanalyseYes {{
+            background: {UI_ACCENT}; color: #FFFFFF; border: 1px solid {UI_ACCENT};
+        }}
+        QPushButton#reanalyseYes:hover {{ background: {UI_ACCENT_HOVER}; border-color: {UI_ACCENT_HOVER}; }}
+        QPushButton#reanalyseNo {{
+            background: transparent; color: {UI_TEXT}; border: 1px solid {UI_BORDER};
+        }}
+        QPushButton#reanalyseNo:hover, QPushButton#reanalyseNo:focus {{
+            background: {UI_PANEL_ALT}; border-color: #3A5378;
+        }}
+    """)
+    layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(24, 22, 24, 20)
+    layout.setSpacing(14)
+
+    header = QHBoxLayout()
+    header.setSpacing(12)
+    icon = QLabel("↻")
+    icon.setFixedSize(36, 36)
+    icon.setAlignment(Qt.AlignCenter)
+    icon.setStyleSheet(f"color:{UI_WARNING if has_changes else UI_ACCENT}; font-size:20px; font-weight:800;"
+                       f"background:{UI_PANEL_ALT}; border:1px solid {UI_BORDER}; border-radius:18px;")
+    header.addWidget(icon, 0, Qt.AlignTop)
+    head_text = QVBoxLayout()
+    head_text.setSpacing(2)
+    title = QLabel("Reanalyse recording")
+    title.setStyleSheet(f"color:{UI_TEXT}; font-size:16px; font-weight:700;")
+    head_text.addWidget(title)
+    sub = QLabel("All changes made to this recording will be discarded." if has_changes
+                 else "No changes have been made to this recording.")
+    sub.setWordWrap(True)
+    sub.setStyleSheet(f"color:{UI_MUTED}; font-size:12px;")
+    head_text.addWidget(sub)
+    header.addLayout(head_text, 1)
+    layout.addLayout(header)
+
+    card = _recording_card(rows)
+    if card is not None:
+        layout.addWidget(card)
+
+    what = QLabel("It returns to “Not analyzed” in the recordings list. "
+                  "Open it again to analyse it.")
+    what.setWordWrap(True)
+    what.setStyleSheet(f"color:{UI_MUTED}; font-size:11px;")
+    layout.addWidget(what)
+
+    buttons = QHBoxLayout()
+    buttons.setSpacing(10)
+    buttons.addStretch()
+    no_btn = QPushButton("Cancel")
+    no_btn.setObjectName("reanalyseNo")
+    no_btn.setCursor(Qt.PointingHandCursor)
+    no_btn.clicked.connect(dialog.reject)
+    yes_btn = QPushButton("Discard and reanalyse" if has_changes else "Reanalyse")
+    yes_btn.setObjectName("reanalyseYes")
+    yes_btn.setCursor(Qt.PointingHandCursor)
+    yes_btn.setAutoDefault(False)
+    yes_btn.clicked.connect(dialog.accept)
+    no_btn.setDefault(True)
+    buttons.addWidget(no_btn)
+    buttons.addWidget(yes_btn)
+    layout.addLayout(buttons)
+    no_btn.setFocus()
+    return dialog
+
+
+def ask_to_reanalyse(parent, name: str = '', session_dir: str = '', has_changes: bool = True) -> bool:
+    """True when the user chooses to discard the changes and reanalyse
+    (_reanalyse_dialog)."""
+    from PyQt5.QtWidgets import QDialog
+    return _reanalyse_dialog(parent, name, session_dir, has_changes).exec_() == QDialog.Accepted
+
+
+# Each Reanalysis step stays on the loader at least this long, so its line
+# can be read: the steps themselves (moving a few files, closing the
+# recording, refreshing the list) take milliseconds.
+_REANALYSIS_STEP_MS = 400
+
+
+def _reanalysis_loader(parent):
+    """The Reanalysis loader, in the theme of the dialogs before it: title
+    and percent, a blue progress bar, the step running. Returns (dialog,
+    set_state(percent, text))."""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QDialog, QHBoxLayout, QLabel, QProgressBar, QVBoxLayout
+    from .holter_helpers import UI_ACCENT, UI_ACCENT_HOVER, UI_BORDER, UI_MUTED, UI_PANEL, UI_PANEL_ALT, UI_TEXT
+    dialog = QDialog(parent, Qt.Dialog | Qt.FramelessWindowHint)
+    dialog.setObjectName("reanalysisProgress")
+    dialog.setAttribute(Qt.WA_StyledBackground, True)
+    dialog.setFixedSize(440, 136)
+    dialog.setWindowModality(Qt.WindowModal)
+    dialog.setStyleSheet(f"""
+        QDialog#reanalysisProgress {{
+            background: {UI_PANEL};
+            border: 1px solid {UI_BORDER};
+            border-radius: 12px;
+        }}
+        QDialog#reanalysisProgress QLabel {{ background: transparent; border: none; }}
+        QDialog#reanalysisProgress QProgressBar {{
+            background: {UI_PANEL_ALT}; border: 1px solid {UI_BORDER}; border-radius: 4px;
+        }}
+        QDialog#reanalysisProgress QProgressBar::chunk {{
+            border-radius: 3px;
+            background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {UI_ACCENT}, stop:1 {UI_ACCENT_HOVER});
+        }}
+    """)
+    layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(26, 20, 26, 20)
+    layout.setSpacing(10)
+    head = QHBoxLayout()
+    title = QLabel("Reanalysing recording")
+    title.setStyleSheet(f"color:{UI_TEXT}; font-size:15px; font-weight:700;")
+    pct = QLabel("0%")
+    pct.setStyleSheet(f"color:{UI_ACCENT_HOVER}; font-size:13px; font-weight:700;")
+    head.addWidget(title)
+    head.addStretch()
+    head.addWidget(pct)
+    layout.addLayout(head)
+    bar = QProgressBar()
+    bar.setRange(0, 100)
+    bar.setTextVisible(False)
+    bar.setFixedHeight(8)
+    layout.addWidget(bar)
+    status = QLabel("")
+    status.setStyleSheet(f"color:{UI_MUTED}; font-size:12px;")
+    layout.addWidget(status)
+    dialog.reject = lambda: None          # no closing it half way
+
+    def set_state(percent: int, text: str):
+        bar.setValue(int(percent))
+        pct.setText(f"{int(percent)}%")
+        status.setText(text)
+    return dialog, set_state
+
+
+def run_reanalysis_steps(parent, steps, on_error: Optional[Callable[[Exception], None]] = None) -> None:
+    """Run the Reanalysis `steps` ([(text, fn)], in order, on the Qt main
+    thread) behind _reanalysis_loader: each step's text shows, its fn runs
+    and the bar moves to its share; "Done" at 100 % and the loader closes.
+    A step that raises stops the rest, closes the loader and calls
+    on_error(exception). Returns at once; the steps run from the event
+    loop."""
+    from PyQt5.QtCore import QTimer
+    dialog, set_state = _reanalysis_loader(parent)
+    n = max(1, len(steps))
+    set_state(0, steps[0][0] if steps else "")
+    dialog.show()
+
+    def finish():
+        dialog.hide()
+        dialog.deleteLater()
+
+    def run(i):
+        if i >= len(steps):
+            set_state(100, "Done")
+            QTimer.singleShot(_REANALYSIS_STEP_MS, finish)
+            return
+        text, fn = steps[i]
+        set_state(int(100 * i / n), text)
+
+        def do():
+            try:
+                fn()
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                finish()
+                if on_error is not None:
+                    on_error(e)
+                return
+            set_state(int(100 * (i + 1) / n), text)
+            QTimer.singleShot(_REANALYSIS_STEP_MS // 2, lambda: run(i + 1))
+        QTimer.singleShot(_REANALYSIS_STEP_MS, do)
+    run(0)
+
+
+# show_always: the "Analysing recording... N%" popup at once, its percent
+# climbing to 100 over at least this long (see open_when_analysed).
+_REANALYSED_MIN_SHOW_MS = 1200
+
+
+def open_when_analysed(parent, session_dir: str, on_ready: Callable[[], None],
+                       show_always: bool = False) -> None:
     """Call on_ready() (which opens the recording) once every analysis of the
     recording is saved: at once when it already is, else after the
     "Analysing recording... N%" popup has run them. A failed analysis still
     opens the recording -- each panel then computes what it needs, as before
-    this module. Must be called from the Qt main thread."""
+    this module. Must be called from the Qt main thread.
+    show_always (only for a recording Reanalysis has just sent back to "Not
+    analyzed", holter_ui._open_recording): its results are all saved, so the
+    run ends in milliseconds and the popup -- shown only after
+    _POPUP_DELAY_MS -- never appeared, and the doctor could not tell the
+    recording had been analysed again. With it the same popup shows at once
+    and its percent climbs to 100 over at least _REANALYSED_MIN_SHOW_MS
+    before the recording opens. Every other call is unchanged."""
     global _busy
     from PyQt5.QtCore import QThread, QTimer, Qt, pyqtSignal
     from PyQt5.QtWidgets import QDialog, QLabel, QVBoxLayout
@@ -452,10 +776,8 @@ def open_when_analysed(parent, session_dir: str, on_ready: Callable[[], None]) -
             timer.start()
             dialog.show()
 
-    def finished(ok, err):
+    def complete(ok, err):
         global _busy
-        state['done'] = True
-        timer.stop()
         if dialog.isVisible():
             label.setText("Analysing recording... 100%")
         dialog.hide()
@@ -465,9 +787,41 @@ def open_when_analysed(parent, session_dir: str, on_ready: Callable[[], None]) -
             print(f"[Analysis] {os.path.basename(session_dir)} failed, opening anyway: {err}")
         on_ready()
 
+    def finished(ok, err):
+        state['done'] = True
+        timer.stop()
+        if not show_always:
+            complete(ok, err)
+            return
+        # show_always: the percent climbs from the one on the popup (not
+        # progress.percent(), already at 99 when the saved results are read
+        # back at once) to 100 over _REANALYSED_MIN_SHOW_MS, then the
+        # recording opens
+        try:
+            start = int(label.text().rsplit(' ', 1)[-1].rstrip('%'))
+        except ValueError:
+            start = 0
+        ticks = max(1, _REANALYSED_MIN_SHOW_MS // 40)
+        count = {'i': 0}
+        climb = QTimer(dialog)
+        climb.setInterval(40)
+
+        def step():
+            count['i'] += 1
+            label.setText(f"Analysing recording... {int(start + (100 - start) * min(1.0, count['i'] / ticks))}%")
+            if count['i'] >= ticks:
+                climb.stop()
+                complete(ok, err)
+        climb.timeout.connect(step)
+        climb.start()
+
     worker.finished_ok.connect(finished)
     worker.finished.connect(worker.deleteLater)
     if parent is not None:
         parent._recording_analysis_worker = worker      # keep it alive while it runs
+    if show_always:
+        timer.start()
+        dialog.show()
     worker.start()
-    QTimer.singleShot(_POPUP_DELAY_MS, show_popup)
+    if not show_always:
+        QTimer.singleShot(_POPUP_DELAY_MS, show_popup)

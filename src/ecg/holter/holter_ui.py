@@ -1455,168 +1455,68 @@ class HolterMainWindow(QDialog):
         self._refresh_ui()
 
     def _confirm_reanalysis(self):
-        msg_box = QMessageBox(self)
-        msg_box.setWindowTitle("Reanalyse Data")
-        msg_box.setText("Would you like to reanalyse the data?")
-        msg_box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
-        msg_box.setDefaultButton(QMessageBox.No)
-        msg_box.setStyleSheet(f"""
-            QMessageBox {{
-                background:{COL_BG};
-                border:2px solid {COL_GREEN_DRK};
-            }}
-            QMessageBox QLabel {{
-                color:{COL_WHITE};
-                font-size:13px;
-                font-weight:bold;
-                border:none;
-            }}
-            QPushButton {{
-                background:{COL_DARK};
-                color:{COL_GREEN};
-                border:1px solid {COL_GREEN_DRK};
-                padding:6px 22px;
-                border-radius:5px;
-                font-size:12px;
-                font-weight:bold;
-            }}
-            QPushButton:hover {{
-                background:{COL_GREEN_DRK};
-                color:{COL_WHITE};
-            }}
-            QPushButton:pressed {{
-                background:{COL_GREEN};
-                color:{COL_BLACK};
-            }}
-        """)
-        reply = msg_box.exec_()
-        if reply == QMessageBox.Yes:
-            self._run_reanalysis_with_progress()
+        """REANALYSIS (the tab, Record Settings' button): every change the
+        doctor saved on the open recording is discarded and it goes back to
+        the recordings list, selected, "Not analyzed"; opened again it shows
+        the software's own analysis, as when first opened. The changed files
+        are moved to discarded_changes/<date_time>/ in the recording's
+        folder, not deleted, and the analysis results are kept, so the
+        analysis on reopening reads them back at once
+        (recording_analysis.discard_doctor_changes).
+        The question and the loader after it are in the theme of the
+        "Recording not analyzed" dialog (recording_analysis.ask_to_reanalyse,
+        run_reanalysis_steps); the loader shows each real step.
+        Was: a plain message box, and Yes only reloaded the session behind a
+        progress bar driven by a timer -- nothing was discarded and nothing
+        analysed again."""
+        session_dir = getattr(self, 'session_dir', '') or ''
+        if self._writer:
+            _show_message_box(self, QMessageBox.Information, "Reanalyse Data",
+                              "Stop the recording before reanalysing it.")
+            return
+        if not session_dir or not os.path.isdir(session_dir):
+            _show_message_box(self, QMessageBox.Information, "Reanalyse Data", "No recording is open.")
+            return
+        from .recording_analysis import (ask_to_reanalyse, discard_doctor_changes, doctor_changes,
+                                         run_reanalysis_steps)
+        try:
+            ch = doctor_changes(session_dir)
+        except Exception as e:
+            print(f"[Reanalysis] Could not read the changes: {e}")
+            ch = {}
+        # The question says only whether there are changes to discard, not
+        # which ones (asked 2026-12-01: no list of counts in it).
+        has_changes = any(bool(v) for v in ch.values())
+        name = str((self.patient_info or {}).get('name') or '').strip()
+        if not name or name.lower() == 'unknown':
+            name = os.path.basename(os.path.normpath(session_dir))
+        if not ask_to_reanalyse(self, name, session_dir, has_changes):
+            return
 
-    def _run_reanalysis_with_progress(self):
-        # --- Progress dialog ---
-        dlg = QDialog(self, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
-        dlg.setFixedSize(480, 160)
-        dlg.setStyleSheet("""
-            QDialog {
-                background: #0D1117;
-                border: 1px solid #00CC66;
-                border-radius: 12px;
-            }
-        """)
-        dlg_layout = QVBoxLayout(dlg)
-        dlg_layout.setContentsMargins(28, 22, 28, 22)
-        dlg_layout.setSpacing(10)
+        if getattr(self, "_replay_engine", None) and self._replay_engine.is_playing():
+            self._replay_engine.pause()
 
-        # Header row
-        hdr_row = QHBoxLayout()
-        dot = QLabel(" ")
-        dot.setStyleSheet("color:#00FF00; font-size:14px; border:none;")
-        hdr_row.addWidget(dot)
-        title_lbl = QLabel("ECG Reanalysis")
-        title_lbl.setStyleSheet("color:#00FF00; font-size:14px; font-weight:bold; border:none; letter-spacing:1px;")
-        hdr_row.addWidget(title_lbl)
-        hdr_row.addStretch()
-        pct_lbl = QLabel("0%")
-        pct_lbl.setStyleSheet("color:#00CC66; font-size:12px; font-weight:bold; border:none;")
-        hdr_row.addWidget(pct_lbl)
-        dlg_layout.addLayout(hdr_row)
+        def discard():
+            kept = discard_doctor_changes(session_dir)
+            print(f"[Reanalysis] {os.path.basename(os.path.normpath(session_dir))}: changes "
+                  + (f"moved to {kept}" if kept else "none") + "; now not analysed")
+            # its next Analyse shows the "Analysing recording... N%" popup
+            # (_open_recording)
+            if not hasattr(self, '_reanalysed_sessions'):
+                self._reanalysed_sessions = set()
+            self._reanalysed_sessions.add(os.path.normcase(os.path.normpath(session_dir)))
 
-        # Progress bar
-        progress = QProgressBar()
-        progress.setRange(0, 100)
-        progress.setValue(0)
-        progress.setTextVisible(False)
-        progress.setFixedHeight(10)
-        progress.setStyleSheet("""
-            QProgressBar {
-                background: #161B22;
-                border: 1px solid #444444;
-                border-radius: 5px;
-            }
-            QProgressBar::chunk {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                    stop:0 #00CC66, stop:0.6 #00FF00, stop:1 #66FFB3);
-                border-radius: 5px;
-            }
-        """)
-        dlg_layout.addWidget(progress)
+        def failed(e):
+            _show_message_box(self, QMessageBox.Warning, "Reanalyse Data",
+                              f"The recording could not be reanalysed:\n{e}")
 
-        # Status label
-        status_lbl = QLabel("Initialising...")
-        status_lbl.setStyleSheet("color:#888888; font-size:11px; border:none;")
-        dlg_layout.addWidget(status_lbl)
-
-        # Sub info
-        sub_lbl = QLabel("This may take a few moments depending on recording length.")
-        sub_lbl.setStyleSheet("color:#444444; font-size:10px; border:none;")
-        dlg_layout.addWidget(sub_lbl)
-
-        dlg.setModal(True)
-        dlg.show()
-        QApplication.processEvents()
-
-        # --- Worker thread ---
-        class _ReanalysisWorker(QThread):
-            progress_changed = pyqtSignal(int, str)
-            finished_ok = pyqtSignal()
-
-            def __init__(self, fn):
-                super().__init__()
-                self._fn = fn
-
-            def run(self):
-                self.progress_changed.emit(10, "Loading session metadata...")
-                try:
-                    self._fn()
-                    self.progress_changed.emit(90, "Finalising...")
-                except Exception as e:
-                    print(f"[Reanalysis] Error: {e}")
-                self.progress_changed.emit(100, "Done!")
-                self.finished_ok.emit()
-
-        def _on_progress(val, txt):
-            progress.setValue(val)
-            pct_lbl.setText(f"{val}%")
-            status_lbl.setText(txt)
-            QApplication.processEvents()
-
-        def _on_done():
-            progress.setValue(100)
-            pct_lbl.setText("100%")
-            status_lbl.setText("Complete -- loading replay...")
-            QApplication.processEvents()
-            QTimer.singleShot(450, lambda: (dlg.accept(), _navigate_replay()))
-
-        def _navigate_replay():
-            try:
-                self._refresh_ui()
-            except Exception as e:
-                print(f"[Reanalysis] _refresh_ui error: {e}")
-            self._focus_tab('REPLAY')
-
-        self._reanalysis_worker = _ReanalysisWorker(self._load_session)
-        self._reanalysis_worker.progress_changed.connect(_on_progress)
-        self._reanalysis_worker.finished_ok.connect(_on_done)
-
-        # Animate progress bar smoothly with a timer while the thread runs
-        _tick_val = [10]
-        _anim_timer = QTimer(self)
-        def _tick():
-            if _tick_val[0] < 88:
-                _tick_val[0] += 1
-                progress.setValue(_tick_val[0])
-                msg = ("Loading recorded data..." if _tick_val[0] < 30 else
-                       "Running beat classification..." if _tick_val[0] < 55 else
-                       "Computing HRV metrics..." if _tick_val[0] < 75 else
-                       "Building summary...")
-                status_lbl.setText(msg)
-                pct_lbl.setText(f"{_tick_val[0]}%")
-        _anim_timer.timeout.connect(_tick)
-        _anim_timer.start(40)  # ~25 fps smooth fill
-
-        self._reanalysis_worker.finished_ok.connect(_anim_timer.stop)
-        self._reanalysis_worker.start()
+        # Close the recording (its replay engine holds the manual events in
+        # memory) and show it in the list, selected, "Not analyzed".
+        run_reanalysis_steps(self, [
+            ("Discarding the changes...", discard),
+            ("Closing the recording...", lambda: self.close_current_session_if_needed(session_dir)),
+            ("Updating the recordings list...", lambda: self._show_new_recording_in_list(session_dir)),
+        ], on_error=failed)
 
     def _on_workspace_section_requested(self, section: str):
         key = (section or '').strip().lower()
@@ -2189,6 +2089,9 @@ class HolterMainWindow(QDialog):
             session_name=session_name
         )
         self._record_settings_panel.settings_changed.connect(self._on_record_settings_changed)
+        # its Reanalysis button: the same flow as the REANALYSIS tab
+        if hasattr(self._record_settings_panel, "_btn_reanalysis"):
+            self._record_settings_panel._btn_reanalysis.clicked.connect(self._confirm_reanalysis)
         self._record_settings_panel.set_recording_info(
             self.session_dir, (self._summary or {}).get('duration_sec', 0))
         self._tabs.addTab(self._record_settings_panel, _make_icon("RECORD SETTINGS"), "RECORD SETTINGS")
@@ -2835,10 +2738,19 @@ class HolterMainWindow(QDialog):
         if not ask_to_analyse(self, name, session_dir):
             self._focus_tab("RECORDINGS")
             return
-        open_when_analysed(self, session_dir, open_it)
+        # A recording Reanalysis has just sent back to "Not analyzed"
+        # (_confirm_reanalysis) has every result saved: its analysis ends at
+        # once, so the "Analysing recording... N%" popup is shown anyway
+        # (show_always) -- only for it, and only this once.
+        reanalysed = getattr(self, '_reanalysed_sessions', set())
+        key = os.path.normcase(os.path.normpath(session_dir))
+        show_always = key in reanalysed
+        reanalysed.discard(key)
+        open_when_analysed(self, session_dir, open_it, show_always=show_always)
 
     def _show_new_recording_in_list(self, session_dir: str):
-        """A recording that has just been saved (live recording stopped) is
+        """A recording that has just been saved (live recording stopped), or
+        whose changes Reanalysis has just discarded (_confirm_reanalysis), is
         shown in the recordings list, selected and "Not analyzed" -- not
         opened: the user opens it by double-click and decides there whether
         to analyse it (_open_recording)."""
@@ -2895,7 +2807,7 @@ class HolterMainWindow(QDialog):
     def _generate_report(self):
         from PyQt5.QtCore import QThread, pyqtSignal
 
-        # Progress dialog in the app's dark style (as the ECG Reanalysis one):
+        # Progress dialog in the app's dark style (#0D1117 panel, green border):
         # the plain QProgressDialog drew in the light Windows style -- its
         # stylesheet background did not apply -- so the white text sat on a
         # light grey box and could not be read.
