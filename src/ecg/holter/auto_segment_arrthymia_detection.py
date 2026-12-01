@@ -475,6 +475,10 @@ _PVC_SAME_BEAT_SEC = 0.15   # a PVC-detector beat this close to an R peak is tha
 # delay read as First-degree AV Block (2026-11-27 14:44:52-14:45:01). Paced
 # beats are shown as beats (the Full Disclosure label), not as a segment.
 _PACED_WINDOW_MIN_SPIKES = 3
+# The QRS of a paced beat is within this of its spike (ventricular: at once;
+# atrial / AV sequential: after the programmed AV delay, ~150-300 ms): the
+# plain Bradycardia pass does not count an RR touching [spike, spike + this].
+_PACED_BEAT_AFTER_SPIKE_SEC = 0.35
 
 
 def _asystole_disk_cache_path(path: str) -> str:
@@ -5952,6 +5956,14 @@ def _detect_arrhythmias_uncached(
     #     measured in the segment (F-wave autocorrelation, 170-250 ms, as the
     #     AFib / Flutter edge refinement);
     #   - its QRS correlates >= 0.90 with the segment's (same conduction).
+    #     The QRS pieces (the segment's and the beat's) have their straight-
+    #     line tilt removed first, as the F-wave pieces do: a baseline step
+    #     inside the 120 ms QRS piece otherwise reads as a different QRS
+    #     (seen: Flutter 3:1 then 2:1, 2026-11-28 15:21:54, baseline wander
+    #     ending at that beat -- -0.55 mV before the QRS, +0.07 mV after --
+    #     QRS 0.83 with the mean only removed, 0.93 with the tilt removed,
+    #     every other beat 1.00 either way; the 0.83 stopped the chain and
+    #     the 2:1 Flutter to 15:22:01 was left as plain Tachycardia).
     # Extended only when at least _FLUTTER_CONT_MIN_BEATS beats in a row
     # pass; it ends at the last beat that passes.
     # backward=True runs the same test from the segment's start into the
@@ -5988,6 +6000,15 @@ def _detect_arrhythmias_uncached(
             s = x[i0:i1]
             return s - float(np.mean(s))
 
+        def _snip_untilted(t, w0, w1):
+            # _snip with its straight-line tilt removed too (the QRS pieces;
+            # see the QRS test in the comment above)
+            s = _snip(t, w0, w1)
+            if s is None:
+                return None
+            n = np.arange(len(s))
+            return s - np.polyval(np.polyfit(n, s, 1), n)
+
         def _corr(a, b):
             na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
             return float(np.dot(a, b)) / (na * nb) if na > 0 and nb > 0 else -1.0
@@ -6013,7 +6034,7 @@ def _detect_arrhythmias_uncached(
             return None
         cycle = float(np.median(lags))
         after_ref = [s for s in (_snip(p, 0.06, 0.34) for p in ref_peaks) if s is not None]
-        qrs_ref = [s for s in (_snip(p, -0.06, 0.06) for p in ref_peaks) if s is not None]
+        qrs_ref = [s for s in (_snip_untilted(p, -0.06, 0.06) for p in ref_peaks) if s is not None]
         if len(after_ref) < 4 or len(qrs_ref) < 4:
             return None
         after_tpl = np.median(np.asarray(after_ref), axis=0)
@@ -6035,7 +6056,7 @@ def _detect_arrhythmias_uncached(
         for p0, p1 in pairs:
             rr = p1 - p0
             k = rr / cycle
-            s_after, s_qrs = _snip(p0, 0.06, 0.34), _snip(p0, -0.06, 0.06)
+            s_after, s_qrs = _snip(p0, 0.06, 0.34), _snip_untilted(p0, -0.06, 0.06)
             if (rr < 0.36 or s_after is None or s_qrs is None
                     or not 2 <= round(k) <= 5 or abs(k - round(k)) > 0.10
                     or _corr(s_after, after_tpl) < 0.90 or _corr(s_qrs, qrs_tpl) < 0.90):
@@ -7710,7 +7731,13 @@ def _detect_arrhythmias_uncached(
     # a healthy subject's breathing, 2026-10-29_16-36-56, 9 labels. Over all
     # data every Tachycardia taken out was a 2-RR one (MIT 15, INCART 31,
     # simulator / human 10), longer runs kept (a 2-RR head or tail cut off).
-    # Bradycardia is left as it was.
+    # A Bradycardia RR that touches a paced beat does not count either (the
+    # pacing spikes that made a beat, _paced_spike_times; a PVC still does,
+    # as before): a pacemaker pacing below 60 bpm -- its programmed lower
+    # rate, a sleep rate -- is the paced beats' label, no Bradycardia
+    # segment, as a paced rhythm above 100 bpm is no Tachycardia (paced
+    # beats are in _pvc_arr). The paced windows' rules are skipped
+    # (_PACED_WINDOW_MIN_SPIKES), so no segment there blocked it before.
     try:
         rhythm_spans = [
             (float(s['start_sec']), float(s['end_sec'])) for s in final_segments
@@ -7724,9 +7751,13 @@ def _detect_arrhythmias_uncached(
         # end used to be joined to).
         rhythm_spans.extend(_first_cut_ranges)
         plain_brady_peaks = brady_r_peaks if len(all_rr_ms) >= 3 else all_r_peaks
+        # each capture spike blocks the RRs on both sides of the beat it made
+        # (its QRS is within _PACED_BEAT_AFTER_SPIKE_SEC); no spike: as before
+        _brady_blocked = rhythm_spans + [(float(t), float(t) + _PACED_BEAT_AFTER_SPIKE_SEC)
+                                         for t in _paced_spike_times]
         final_segments.extend(_plain_rate_segments(
             plain_brady_peaks, lambda hr: _PLAIN_BRADY_HR[0] < hr < _PLAIN_BRADY_HR[1],
-            2.5, 'Bradycardia', '#20B2AA', rhythm_spans, make_time_strs))
+            2.5, 'Bradycardia', '#20B2AA', _brady_blocked, make_time_strs))
         _tachy_blocked = rhythm_spans + [(float(t) - 0.05, float(t) + 0.05) for t in _pvc_arr]
         final_segments.extend(_plain_rate_segments(
             all_r_peaks, lambda hr: hr > _PLAIN_TACHY_HR,

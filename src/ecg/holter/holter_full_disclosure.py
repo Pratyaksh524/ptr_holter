@@ -307,6 +307,92 @@ class HorizontalOnlyScrollArea(QScrollArea):
         event.accept()
 
 
+# The labels a doctor can give a manually marked segment, grouped as the
+# right-click menu shows them (_show_segment_context_menu) and as the
+# label's own arrow menu lists them (_show_relabel_menu). The stored label
+# is "<sub label>(<first letter of the group>)", e.g. "2nd Deg AV Block
+# T2(C)"; the letter picks the colour (MANUAL_LABEL_COLORS).
+MANUAL_SEGMENT_LABELS = {
+    "Supraventricular": [
+        "Atrial Fibrillation 1",
+        "Atrial Fibrillation 2",
+        "Atrial Flutter",
+        "Sinus Arrhythmia",
+        "Missed Beat at 80 bpm",
+        "Missed Beat at 120 bpm",
+        "Atrial Tach",
+        "Paroxysmal A Tach",
+        "Nodal Rhythm",
+        "Supra VTach"
+    ],
+    "Premature": [
+        "Atrial PAC",
+        "Nodal PNC",
+        "PVC1 left Vent",
+        "PVC1 LV Early",
+        "PVC1 LV R on T",
+        "PVC2 Right Vent",
+        "PVC2 RV Early",
+        "PVC2 RV R on T",
+        "Multi-focal PVCs"
+    ],
+    "Ventricular": [
+        "PVCs",
+        "Freq Multi-focal PV",
+        "Trigeminy",
+        "Bigeminy",
+        "R on of PVCs",
+        "Mono VTach",
+        "Poly VTach",
+        "Ventricular Fibrillation",
+        "Asystole"
+    ],
+    "Conduction": [
+        "1st Deg AV Block",
+        "2nd Deg AV Block T1",
+        "2nd Deg AV Block T2",
+        "3rd Deg AV Block",
+        "Rt Bundle Branch Block",
+        "Lt Bundle Branch Block"
+    ],
+    "TV Paced": [
+        "Atrial 80 bpm",
+        "Asynchronous 75 bpm",
+        "Demand Freq Sinus",
+        "Demand Occ Sinus",
+        "Atr-Vent Sequential",
+        "Non-Capture",
+        "Non-Function"
+    ],
+    "ACLS": [
+        "Ventricular Fibrillation",
+        "Poly VTach (Unstable)",
+        "Asystole",
+        "Sinus Bradycardia",
+        "Sinus Tachycardia",
+        "2nd Deg AV Block T",
+        "3rd Deg AV Block",
+        "Rt Bundle Branch B",
+        "Lt Bundle Branch B1",
+        "Narrow QRS Tach",
+        "Wide QRS Tach",
+        "Atrial Fibrillation 1",
+        "Atrial Fibrillation 2",
+        "Atrial Flutter",
+        "Mono VTach (Unstable)",
+        "Torsade de Pointe"
+    ]
+}
+MANUAL_LABEL_COLORS = {
+    "S": "#00FFFF",      # Supraventricular - Cyan
+    "P": "#FF00FF",      # Premature - Magenta
+    "V": "#FF3333",      # Ventricular - Red
+    "C": "#FFA500",      # Conduction - Orange
+    "T": "#9932CC",      # TV Paced - Dark Orchid (Purple)
+    "A": "#FFFF00",      # ACLS - Yellow
+}
+
+
 class SegmentOverlay(QWidget):
     """
     Transparent overlay that draws segment selection rectangles across all leads.
@@ -322,9 +408,9 @@ class SegmentOverlay(QWidget):
         self._drag_start_x = None
         self._drag_end_x   = None
         self._segments     = []   # list of {start_x, end_x, start_sec, end_sec, label, color, start_time_str, end_time_str}
-        # Where the last paint drew each auto segment's label and its menu
-        # arrow (overlay = canvas frame coordinates): [{'label_rect',
-        # 'arrow_rect', 'seg'}] -- HolterFullDisclosureDialog.eventFilter
+        # Where the last paint drew each segment's (auto or manual) label
+        # and its menu arrow (overlay = canvas frame coordinates):
+        # [{'label_rect', 'arrow_rect', 'seg'}] -- HolterFullDisclosureDialog.eventFilter
         # hit-tests clicks (the arrow opens the relabel menu) and tooltips
         # against them, since this overlay lets the mouse through.
         self._label_hits   = []
@@ -445,9 +531,13 @@ class SegmentOverlay(QWidget):
             time_w = painter.fontMetrics().horizontalAdvance(time_str) if time_str else 0
 
             spacer_w = 4 if time_str else 0
-            # an auto segment's label ends with a small down arrow: the
-            # relabel menu (HolterFullDisclosureDialog._show_relabel_menu)
-            arrow_w = 12 if is_auto else 0
+            # every segment's label ends with a small down arrow: the
+            # relabel menu (HolterFullDisclosureDialog._show_relabel_menu).
+            # Auto and manual alike -- a doctor who marked a segment with
+            # the wrong label changes it from here. Only an auto segment
+            # shows that it was changed (dashed border, pencil); a manual
+            # segment is the doctor's own label either way.
+            arrow_w = 12
             total_w = lbl_w + spacer_w + time_w + (4 + arrow_w if arrow_w else 0)
 
             # The label always draws -- never hidden. It used to be hidden
@@ -1480,6 +1570,13 @@ class HolterFullDisclosureDialog(QDialog):
         _assets_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', 'assets'))
         _arrow_left = os.path.join(_assets_dir, 'scrollbar_arrow_left.png').replace('\\', '/')
         _arrow_right = os.path.join(_assets_dir, 'scrollbar_arrow_right.png').replace('\\', '/')
+        # The arrow buttons (add-line / sub-line) set their height here as
+        # well as their width: the Holter main window, this dialog's parent,
+        # styles every scrollbar under it with
+        # "QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }"
+        # (holter_helpers._global_style). With only a width here, that
+        # inherited height 0 made both buttons 20 x 0 px -- the left / right
+        # arrows were gone from the strip's scrollbar.
         self.time_scrollbar.setStyleSheet(f"""
             QScrollBar:horizontal {{
                 background: #16233A; height: 18px; border: 1px solid #2A4268; border-radius: 9px; margin: 0 20px;
@@ -1490,11 +1587,11 @@ class HolterFullDisclosureDialog(QDialog):
             QScrollBar::handle:horizontal:hover {{ background: #6AAEFF; }}
             QScrollBar::handle:horizontal:pressed {{ background: #9CC7FF; }}
             QScrollBar::add-line:horizontal {{
-                background: #E8EEF4; width: 20px; border-radius: 3px;
+                background: #E8EEF4; width: 20px; height: 18px; border-radius: 3px;
                 subcontrol-position: right; subcontrol-origin: margin;
             }}
             QScrollBar::sub-line:horizontal {{
-                background: #E8EEF4; width: 20px; border-radius: 3px;
+                background: #E8EEF4; width: 20px; height: 18px; border-radius: 3px;
                 subcontrol-position: left; subcontrol-origin: margin;
             }}
             QScrollBar::add-line:horizontal:hover, QScrollBar::sub-line:horizontal:hover {{
@@ -1723,10 +1820,11 @@ class HolterFullDisclosureDialog(QDialog):
             return super().eventFilter(obj, event)
         
         # ----------------------------------------------------------------
-        # AUTO SEGMENT LABEL: its small arrow opens the relabel menu;
-        # hovering the label shows its times and whether a doctor changed
-        # it. Hit-tested against where the overlay last drew them (the
-        # overlay itself lets the mouse through to the strips).
+        # SEGMENT LABEL (auto or manual): its small arrow opens the relabel
+        # menu; hovering the label shows its times and who set the label
+        # (and, for an auto one, whether a doctor changed it). Hit-tested
+        # against where the overlay last drew them (the overlay itself lets
+        # the mouse through to the strips).
         # ----------------------------------------------------------------
         if event.type() in (QEvent.MouseButtonPress, QEvent.ToolTip) and hasattr(self, '_segment_overlay'):
             pos = obj.mapTo(self._canvas_frame, event.pos()) if obj in self._canvases else event.pos()
@@ -2448,90 +2546,11 @@ class HolterFullDisclosureDialog(QDialog):
             QMenu::item {{ padding: 6px 20px; }}
         """)
 
-        # Define hierarchical arrhythmia structure with main labels and sub-labels
-        # Format: sub_label(First capital letter of main label)
-        arrhythmia_structure = {
-            "Supraventricular": [
-                "Atrial Fibrillation 1",
-                "Atrial Fibrillation 2",
-                "Atrial Flutter",
-                "Sinus Arrhythmia",
-                "Missed Beat at 80 bpm",
-                "Missed Beat at 120 bpm",
-                "Atrial Tach",
-                "Paroxysmal A Tach",
-                "Nodal Rhythm",
-                "Supra VTach"
-            ],
-            "Premature": [
-                "Atrial PAC",
-                "Nodal PNC",
-                "PVC1 left Vent",
-                "PVC1 LV Early",
-                "PVC1 LV R on T",
-                "PVC2 Right Vent",
-                "PVC2 RV Early",
-                "PVC2 RV R on T",
-                "Multi-focal PVCs"
-            ],
-            "Ventricular": [
-                "PVCs",
-                "Freq Multi-focal PV",
-                "Trigeminy",
-                "Bigeminy",
-                "R on of PVCs",
-                "Mono VTach",
-                "Poly VTach",
-                "Ventricular Fibrillation",
-                "Asystole"
-            ],
-            "Conduction": [
-                "1st Deg AV Block",
-                "2nd Deg AV Block T1",
-                "2nd Deg AV Block T2",
-                "3rd Deg AV Block",
-                "Rt Bundle Branch Block",
-                "Lt Bundle Branch Block"
-            ],
-            "TV Paced": [
-                "Atrial 80 bpm",
-                "Asynchronous 75 bpm",
-                "Demand Freq Sinus",
-                "Demand Occ Sinus",
-                "Atr-Vent Sequential",
-                "Non-Capture",
-                "Non-Function"
-            ],
-            "ACLS": [
-                "Ventricular Fibrillation",
-                "Poly VTach (Unstable)",
-                "Asystole",
-                "Sinus Bradycardia",
-                "Sinus Tachycardia",
-                "2nd Deg AV Block T",
-                "3rd Deg AV Block",
-                "Rt Bundle Branch B",
-                "Lt Bundle Branch B1",
-                "Narrow QRS Tach",
-                "Wide QRS Tach",
-                "Atrial Fibrillation 1",
-                "Atrial Fibrillation 2",
-                "Atrial Flutter",
-                "Mono VTach (Unstable)",
-                "Torsade de Pointe"
-            ]
-        }
-        
-        # Color mapping for main label first letters
-        main_label_colors = {
-            "S": "#00FFFF",      # Supraventricular - Cyan
-            "P": "#FF00FF",      # Premature - Magenta
-            "V": "#FF3333",      # Ventricular - Red
-            "C": "#FFA500",      # Conduction - Orange
-            "T": "#9932CC",      # TV Paced - Dark Orchid (Purple)
-            "A": "#FFFF00",      # ACLS - Yellow
-        }
-        
+        # Labels and colours: MANUAL_SEGMENT_LABELS / MANUAL_LABEL_COLORS
+        # (module level; the label's arrow menu uses the same).
+        arrhythmia_structure = MANUAL_SEGMENT_LABELS
+        main_label_colors = MANUAL_LABEL_COLORS
+
         # Create hierarchical menu structure
         for main_label, sub_labels in arrhythmia_structure.items():
             # Get first letter of main label
@@ -2630,11 +2649,13 @@ class HolterFullDisclosureDialog(QDialog):
             self._segment_overlay.clear_drag()
 
     # ------------------------------------------------------------------
-    # Relabel an auto segment (the doctor's decision; auto_segment_edits)
+    # Relabel a segment from its label's arrow: an auto segment (the
+    # doctor's decision; auto_segment_edits) or a manual one (the doctor's
+    # own marking; manual_segments.json)
     # ------------------------------------------------------------------
     def _auto_label_hit(self, pos):
-        """The auto segment label (or its arrow) drawn at `pos` (canvas
-        frame coordinates), or None."""
+        """The segment label (auto or manual; or its arrow) drawn at `pos`
+        (canvas frame coordinates), or None."""
         for hit in reversed(getattr(self._segment_overlay, '_label_hits', []) or []):
             if hit['arrow_rect'].contains(pos) or hit['label_rect'].contains(pos):
                 return hit
@@ -2651,7 +2672,9 @@ class HolterFullDisclosureDialog(QDialog):
             return self._engine._sec_to_hms(t)
         dur = max(0.0, e_sec - s_sec)
         dur_str = f"{int(dur // 3600):02d}:{int(dur % 3600 // 60):02d}:{int(dur % 60):02d}"
-        if seg.get('edited'):
+        if not seg.get('auto'):
+            who = "Manual (marked by the doctor)"
+        elif seg.get('edited'):
             who = f"Auto \u2192 changed by the doctor (was: {seg.get('original_label') or '?'})"
         else:
             who = "Auto"
@@ -2672,9 +2695,12 @@ class HolterFullDisclosureDialog(QDialog):
         return QIcon(pm)
 
     def _show_relabel_menu(self, seg, global_pos):
-        """The auto segment's arrow: every label grouped as in clinical
-        reports, each with the colour it is drawn in, the current one ticked;
-        "Delete segment" below."""
+        """The segment label's arrow. Auto segment: every detector label
+        grouped as in clinical reports (LABEL_GROUPS), each with the colour
+        it is drawn in, the current one ticked. Manual segment: the same
+        groups and labels the right-click marking menu offers
+        (MANUAL_SEGMENT_LABELS), as submenus, the current one ticked.
+        "Delete segment" below either."""
         from PyQt5.QtWidgets import QMenu, QWidgetAction
         menu = QMenu(self)
         menu.setStyleSheet(f"""
@@ -2688,6 +2714,23 @@ class HolterFullDisclosureDialog(QDialog):
             QMenu::separator {{ height: 1px; background: #30363D; margin: 4px 6px; }}
         """)
         current = str(seg.get('label', ''))
+        if not seg.get('auto'):
+            for group, subs in MANUAL_SEGMENT_LABELS.items():
+                letter = group[0]
+                color = MANUAL_LABEL_COLORS.get(letter, "#FFFF00")
+                sub = menu.addMenu(group)
+                sub.setStyleSheet(menu.styleSheet())
+                for name in subs:
+                    label = f"{name}({letter})"
+                    text = f"{label}   \u2713" if label == current else label
+                    act = sub.addAction(self._color_dot_icon(color), text)
+                    act.triggered.connect(lambda _checked=False, new=label, col=color:
+                                          self._relabel_manual_segment(seg, new, col))
+            menu.addSeparator()
+            del_act = menu.addAction("Delete segment")
+            del_act.triggered.connect(lambda: self._delete_manual_segment(seg))
+            menu.exec_(global_pos)
+            return
         for group, items in LABEL_GROUPS:
             head = QLabel(group)
             head.setStyleSheet("color:#8B949E; font-size:10px; font-weight:bold; "
@@ -2704,6 +2747,64 @@ class HolterFullDisclosureDialog(QDialog):
         del_act = menu.addAction("Delete segment")
         del_act.triggered.connect(lambda: self._delete_segment(seg))
         menu.exec_(global_pos)
+
+    def _stored_manual_segment(self, seg):
+        """The entry of self._segment_annotations that the drawn manual
+        segment `seg` (the overlay's copy, with its own pixel / auto keys
+        added by _refresh_segment_overlay) came from: same start, end and
+        label, matched as _delete_segment matches the saved file. None if
+        there is none. The overlay is rebuilt from the annotations after
+        every relabel, so a changed label is matched under its new name."""
+        s_sec, e_sec = float(seg.get('start_sec', 0.0)), float(seg.get('end_sec', 0.0))
+        label = str(seg.get('label', ''))
+        for ann in self._segment_annotations:
+            if (abs(float(ann.get('start_sec', 0.0)) - s_sec) < 0.01 and
+                    abs(float(ann.get('end_sec', 0.0)) - e_sec) < 0.01 and
+                    str(ann.get('label', '')) == label):
+                return ann
+        return None
+
+    def _delete_manual_segment(self, seg):
+        """"Delete segment" from a manual segment label's arrow: delete the
+        stored annotation itself. Was: the overlay's drawn copy went to
+        _delete_segment, whose `segment in self._segment_annotations` never
+        matched it (7 extra keys), so the segment stayed in memory and on
+        screen, left manual_segments.json only until the next save wrote
+        it back, and Undo lit up with nothing removed. Right-click Delete
+        segment already passes the stored annotation."""
+        target = self._stored_manual_segment(seg)
+        if target is None:
+            print(f"[Full Disclosure] Manual segment {float(seg.get('start_sec', 0.0)):.1f}-"
+                  f"{float(seg.get('end_sec', 0.0)):.1f} s '{seg.get('label', '')}' not found; not deleted")
+            return
+        self._delete_segment(target)
+
+    def _relabel_manual_segment(self, seg, new_label: str, color: str):
+        """Give the drawn manual segment `seg` the label `new_label` (and its
+        group colour) over its same start and end: the stored annotation
+        (self._segment_annotations, manual_segments.json -- the report, AF
+        ANALYSIS and EVENTS read it) is changed in place. No mark that it
+        was changed: it is the doctor's own marking either way. Undo
+        restores the previous label."""
+        old = str(seg.get('label', ''))
+        if not new_label or new_label == old:
+            return
+        s_sec, e_sec = float(seg.get('start_sec', 0.0)), float(seg.get('end_sec', 0.0))
+        target = self._stored_manual_segment(seg)
+        if target is None:
+            print(f"[Full Disclosure] Manual segment {s_sec:.1f}-{e_sec:.1f} s '{old}' not found; label not changed")
+            return
+        self._snapshot_state(f"Change label to {new_label}")
+        target['label'] = new_label
+        target['color'] = color
+        self._persist_segment_annotations()
+        print(f"[Full Disclosure] Manual segment {s_sec:.1f}-{e_sec:.1f} s relabelled '{old}' -> '{new_label}'")
+        self._update_canvases(self._current_start)
+        self._refresh_segment_overlay()
+        try:
+            self._update_time_and_arrhythmia_labels(self._current_start, self._current_start + self._window_sec)
+        except Exception:
+            pass
 
     def _relabel_auto_segment(self, seg, new_label: str):
         """Give the drawn auto segment `seg` the label `new_label` over its
@@ -3153,12 +3254,25 @@ class HolterFullDisclosureDialog(QDialog):
                         batch_id = int(time.time() * 1000)  # Unique ID for this batch
                         
                         print(f"[Full Disclosure] Parallel multi marking: label='{label}', start_ts={start_ts:.3f}s, end_ts={end_ts:.3f}s")
-                        
+
+                        # The beats this marking labels: the detected R peaks
+                        # between the two lines (the same list the per-canvas
+                        # loop below snaps to). The structured event carries
+                        # them ('beat_timestamps') so it is handed to the
+                        # strip only while one of them is on screen, never
+                        # for the flat drag range alone
+                        # (_structured_events_for_canvas). Replaced below by
+                        # the times the beats are stored under once the
+                        # engine's beats have been labelled.
+                        batch_beats = sorted(float(p) for p in (getattr(self, '_detected_r_peaks', None) or [])
+                                             if start_ts <= p <= end_ts)
+                        structured_event = None
+
                         # Add structured event for entire waveform coloring (non-NSR labels only)
                         if label != 'N':
                             if not hasattr(self._engine, '_structured_events'):
                                 self._engine._structured_events = []
-                            
+
                             structured_event = {
                                 'timestamp': start_ts,
                                 'end_timestamp': end_ts,
@@ -3166,7 +3280,9 @@ class HolterFullDisclosureDialog(QDialog):
                                 'label_full': full_label,  # Store full label for reporting
                                 'color': label_colors.get(label, "#FFFF00"),
                                 'event_type': label,
-                                'source': 'manual_parallel_multi'  # Track source for debugging
+                                'source': 'manual_parallel_multi',  # Track source for debugging
+                                'batch_id': batch_id,              # the beats' batch (restore matches on it)
+                                'beat_timestamps': batch_beats
                             }
                             self._engine._structured_events.append(structured_event)
                             self._event_index_dirty = True
@@ -3264,6 +3380,19 @@ class HolterFullDisclosureDialog(QDialog):
                                             'batch_id': batch_id
                                         })
                             self._beat_index_dirty = True
+
+                        # The event's beats as the engine stores them (a beat
+                        # already there keeps its own time, within the 0.15 s
+                        # snap): the same times _beats_in_window hands the
+                        # strip and manual_beats.json saves, so "on screen"
+                        # means the same thing in _structured_events_for_canvas
+                        # and in the strip.
+                        if structured_event is not None:
+                            stored = sorted(float(b.get('timestamp', 0.0))
+                                            for m in (getattr(self._engine, '_metrics', None) or [])
+                                            for b in m.get('all_beats', []) if b.get('batch_id') == batch_id)
+                            if stored:
+                                structured_event['beat_timestamps'] = stored
 
                         print(f"[Full Disclosure] Labeled all beats between {start_ts:.3f}s and {end_ts:.3f}s as '{label}'")
                         
@@ -3976,7 +4105,30 @@ class HolterFullDisclosureDialog(QDialog):
             combined = [e for e in combined if 'manual' in str(e.get('source', '')).lower()]
         else:
             combined = self._without_asystole_spans(combined)
-        return combined
+
+        # A Parallel Multi beat marking carries its beats ('beat_timestamps',
+        # set in _label_beat when it is made and in _update_canvases when it
+        # is restored from manual_beats.json). Its span is the drag range,
+        # which can reach the window while every one of its beats is still
+        # past the edge. The strip (ECGStripCanvas.paintEvent) only knows
+        # the beats on screen, finds none inside the span, and falls back
+        # to painting the whole span: the flat line in the marking colour
+        # (2026-11-27 18:23:50, scrolled to 18:24:10.85: yellow from the
+        # drag start 18:24:18 to the strip end, the marked beat at
+        # 18:24:20.9 just off screen). A beat marking with beats colours
+        # beats only, so with none of them on screen it is not handed to
+        # the strip at all. A marking with no beats at all keeps the
+        # whole-span fallback, as before. Done here, not in the strip:
+        # holter_widgets.py is in the Full Disclosure beats cache
+        # fingerprint, and a change there marks every recording
+        # "Not analyzed".
+        kept = []
+        for e in combined:
+            beats = e.get('beat_timestamps')
+            if beats and not any(start_sec <= float(t) <= end_sec for t in beats):
+                continue
+            kept.append(e)
+        return kept
 
     # A piece of an auto region left over next to an Asystole span shorter
     # than this is dropped rather than drawn: no rhythm is established in
@@ -5003,7 +5155,11 @@ class HolterFullDisclosureDialog(QDialog):
                     if not color or color in ('#00FF00', '#FFFF00', ''):
                         color = beat_label_colors.get(label_code, beats[0].get('color') or '#FFFF00')
                     
-                    # Create structured event for waveform coloring
+                    # Create structured event for waveform coloring. It
+                    # carries the batch's beats ('beat_timestamps') so it
+                    # reaches the strip only while one of them is on screen
+                    # (_structured_events_for_canvas; same key as the live
+                    # marking in _label_beat).
                     structured_event = {
                         'timestamp': start_ts,
                         'end_timestamp': end_ts,
@@ -5011,19 +5167,31 @@ class HolterFullDisclosureDialog(QDialog):
                         'label_full': lbl,
                         'color': color,
                         'event_type': label_code,
-                        'source': 'restored_parallel_multi'
+                        'source': 'restored_parallel_multi',
+                        'batch_id': batch_id,
+                        'beat_timestamps': sorted(timestamps)
                     }
-                    
-                    # Update existing event if found, or append new structured event
+
+                    # Update existing event if found, or append new structured
+                    # event. The replay engine outlives this dialog, so the
+                    # event made at marking time (drag range as its span,
+                    # same batch_id) is usually still in it: that one is
+                    # matched on batch_id and keeps its span. Was: matched
+                    # only when both ends were within 0.5 s of the beats'
+                    # span, which the drag range rarely is, so every reopen
+                    # added a second event for the same marking.
                     event_exists = False
                     for ev in self._engine._structured_events:
-                        if (abs(float(ev.get('timestamp', 0.0)) - start_ts) < 0.5 and
-                            abs(float(ev.get('end_timestamp', 0.0)) - end_ts) < 0.5):
+                        if ((ev.get('batch_id') is not None and ev.get('batch_id') == batch_id) or
+                            (abs(float(ev.get('timestamp', 0.0)) - start_ts) < 0.5 and
+                             abs(float(ev.get('end_timestamp', 0.0)) - end_ts) < 0.5)):
                             ev['label'] = label_code
                             ev['label_full'] = lbl
                             ev['color'] = color
                             ev['event_type'] = label_code
                             ev['source'] = 'restored_parallel_multi'
+                            ev['batch_id'] = batch_id
+                            ev['beat_timestamps'] = sorted(timestamps)
                             event_exists = True
                             break
                     
