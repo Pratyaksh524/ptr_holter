@@ -2017,7 +2017,7 @@ class HolterMainWindow(QDialog):
 
         # Histogram
         self._hist_panel = HolterHistogramPanel()
-        self._hist_panel.update_from_metrics(self._metrics_list)
+        self._hist_panel.update_from_metrics(self._metrics_list, session_dir=self.session_dir)   # detector beats (holter_histogram)
         self._hist_panel.seek_requested.connect(self._on_seek_requested)
         self._tabs.addTab(self._hist_panel, _make_icon("HISTOGRAM"), "HISTOGRAM")
 
@@ -2569,7 +2569,7 @@ class HolterMainWindow(QDialog):
                 except Exception:
                     pass
         if hasattr(self, '_hist_panel'):
-            self._hist_panel.update_from_metrics(self._metrics_list)
+            self._hist_panel.update_from_metrics(self._metrics_list, session_dir=self.session_dir)
         if hasattr(self, '_lorenz_tab_panel'):
             self._lorenz_tab_panel.update_from_metrics(self._metrics_list, session_dir=self.session_dir)
         if hasattr(self, '_af_panel'):
