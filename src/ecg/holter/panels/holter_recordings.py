@@ -146,7 +146,9 @@ class HolterRecordManagementPanel(QWidget):
         # "Analysis": whether every analysis of the recording is saved
         # (recording_analysis.is_analysed) -- a new live recording or an
         # imported one is "Not analyzed" until the user opens it and says Yes.
-        cols = ["Record Name","Age","Gender","Record Time","Duration","Channel","Import Time","Recording Status","Analysis","Reporter","Conclusion"]
+        # "Size": the recorded data, recording.ecgh, in MB (_size_text; the
+        # whole folder in its tooltip).
+        cols = ["Record Name","Age","Gender","Record Time","Duration","Channel","Import Time","Recording Status","Analysis","Size","Reporter","Conclusion"]
         self._table = QTableWidget(0, len(cols))
         self._table.setHorizontalHeaderLabels(cols)
         header = self._table.horizontalHeader()
@@ -154,14 +156,14 @@ class HolterRecordManagementPanel(QWidget):
         header.setHighlightSections(False)
         header.setFixedHeight(36)
         # Name and Conclusion take the free width; the short columns stay compact.
-        _fixed_widths = {1: 60, 2: 80, 3: 160, 4: 100, 5: 72, 6: 160, 7: 120, 8: 140, 9: 96}
+        _fixed_widths = {1: 60, 2: 80, 3: 160, 4: 100, 5: 72, 6: 160, 7: 120, 8: 140, 9: 100, 10: 96}
         for col in range(len(cols)):
             if col in _fixed_widths:
                 header.setSectionResizeMode(col, QHeaderView.Fixed)
                 self._table.setColumnWidth(col, _fixed_widths[col])
             else:
                 header.setSectionResizeMode(col, QHeaderView.Stretch)
-        for col in (1, 2, 4, 5, 7):
+        for col in (1, 2, 4, 5, 7, 9):
             self._table.horizontalHeaderItem(col).setTextAlignment(Qt.AlignCenter)
         self._table.verticalHeader().setDefaultSectionSize(34)
         self._table.verticalHeader().setFixedWidth(40)
@@ -305,12 +307,13 @@ class HolterRecordManagementPanel(QWidget):
                 pass
 
             analysis = "Analyzed" if is_analysed(session_dir) else "Not analyzed"
-            row_values = [p_name, age, gender, rec_time, dur_str, "12", rec_time, "Completed", analysis, "Device", "-"]
+            size_str, size_tip = self._size_text(session_dir)
+            row_values = [p_name, age, gender, rec_time, dur_str, "12", rec_time, "Completed", analysis, size_str, "Device", "-"]
             if query and not any(query in str(v).lower() for v in row_values): continue
-            rows.append((row_values, session_dir))
+            rows.append((row_values, session_dir, size_tip))
 
         active_row = None
-        for row_values, session_dir in rows:
+        for row_values, session_dir, size_tip in rows:
             r = self._table.rowCount()
             self._table.insertRow(r)
 
@@ -327,12 +330,14 @@ class HolterRecordManagementPanel(QWidget):
                     font.setBold(bold)
                     font.setItalic(italic)
                     item.setFont(font)
-                if c in (1, 2, 4, 5, 7):
+                if c in (1, 2, 4, 5, 7, 9):
                     item.setTextAlignment(Qt.AlignCenter)
                 else:
                     item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
                 if c == 0:
                     item.setToolTip(session_dir)
+                if c == 9 and size_tip:
+                    item.setToolTip(size_tip)
                 item.setData(Qt.UserRole, session_dir)
                 if is_active:
                     item.setBackground(QColor(46, 84, 137, 150))  # Semi-transparent blue highlight
@@ -349,6 +354,34 @@ class HolterRecordManagementPanel(QWidget):
             self._sync_selected_session()
 
     @staticmethod
+    def _size_text(session_dir: str):
+        """("1,123 MB", tooltip) for the Size column: recording.ecgh -- the
+        recorded data itself, 13 kB per second -- in MB (1024 x 1024 bytes,
+        as Windows shows file sizes); the tooltip adds the whole folder
+        (analysis results, reports, discarded changes...). ("-", "") when
+        the file cannot be read."""
+        def mb_text(n):
+            mb = n / (1024.0 * 1024.0)
+            if mb < 10:
+                return f"{mb:.2f} MB"
+            if mb < 1000:
+                return f"{mb:.1f} MB"
+            return f"{mb:,.0f} MB"
+        try:
+            data = os.path.getsize(os.path.join(session_dir, "recording.ecgh"))
+        except OSError:
+            return "-", ""
+        folder = 0
+        for root, _dirs, files in os.walk(session_dir):
+            for f in files:
+                try:
+                    folder += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+        return mb_text(data), (f"Recorded data (recording.ecgh): {mb_text(data)}\n"
+                               f"Whole folder (with analysis files and reports): {mb_text(folder)}")
+
+    @staticmethod
     def _display_cell(col: int, value: str):
         """(text, colour, bold, italic) of one table cell. Display only: the
         row values used for searching are not changed."""
@@ -357,9 +390,9 @@ class HolterRecordManagementPanel(QWidget):
             if value.strip().lower() in ("", "unknown"):
                 return "Unknown patient", UI_MUTED, False, False
             return value, COL_GREEN, True, False
-        if col in (1, 2, 10) and empty:  # Age, Gender, Conclusion not filled in
+        if col in (1, 2, 11) and empty:  # Age, Gender, Conclusion not filled in
             return "—", "#5F708A", False, False
-        if col == 4 and empty:  # Duration unknown
+        if col in (4, 9) and empty:  # Duration / Size unknown
             return "—", "#5F708A", False, False
         if col == 7:  # Status
             ok = value.strip().lower() == "completed"
@@ -367,7 +400,7 @@ class HolterRecordManagementPanel(QWidget):
         if col == 8:  # Analysis
             ok = value.strip().lower() == "analyzed"
             return f"●  {value}", UI_SUCCESS if ok else UI_WARNING, True, False
-        if col == 9:  # Reporter
+        if col == 10:  # Reporter
             return value, UI_MUTED, False, False
         return value, UI_TEXT, False, False
 
