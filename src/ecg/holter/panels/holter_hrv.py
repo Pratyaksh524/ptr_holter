@@ -66,6 +66,18 @@ def _seg_btn_style(active: bool) -> str:
 # ---------------------------------------------------------------------------
 # Time-domain HRV
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# NN HRV figures -- the one source of every HRV figure of the software
+# (2026-12-04): this tab, the recording summary (replay_engine.get_summary:
+# OVERVIEW, REPLAY, the cards, the report's pages) and the report's first
+# page all call these functions. An NN interval is the RR between two
+# consecutive normal ('N') beats of the PVC / PAC detector (Task Force of the
+# ESC / NASPE, 1996); before, OVERVIEW / REPLAY / the report took every RR of
+# the live recording worker (metrics.jsonl), PVCs included and beats missed:
+# rMSSD 316 ms where the NNs give 116 (2026-11-06 15:18:05, 20 PVCs). Plain
+# numpy / scipy, no Qt -- callers outside this tab import them inside their
+# functions.
+# ---------------------------------------------------------------------------
 _NN_MIN_MS = 200.0             # an NN outside these is no heartbeat interval (missed / double beat)
 _NN_MAX_MS = 3000.0
 _SEGMENT_SEC = 300.0           # SDANN / SDNNIDX segments: 5 min (Task Force)
@@ -133,6 +145,151 @@ def hrv_figures(nn: Dict[str, np.ndarray], start: float, end: float) -> dict:
     b = np.floor(x / _TRI_BIN_MS).astype(int)
     out['hist'] = np.bincount(b[b < n_bins], minlength=n_bins)[:n_bins]
     return out
+
+
+_TREND_STEP_SEC = 300.0        # one point per 5 min segment
+_TREND_LONG_SEC = 3600.0       # SDANN / SDNNIDX: the last hour of segments up to the point
+
+# (key, name, unit, y max as the clinical Holter's axes; raised to fit a larger value)
+TREND_ROWS = (
+    ('sdnn', 'SDNN', 'ms', 400.0),
+    ('sdann', 'SDANN', 'ms', 400.0),
+    ('sdnnidx', 'SDNNIDX', 'ms', 200.0),
+    ('rmssd', 'rMSSD', 'ms', 400.0),
+    ('pnn50', 'pNN50', '(%)', 100.0),
+    ('triidx', 'TRIIDX', '(1)', 80.0),
+)
+
+
+def hrv_tendency(nn: Dict[str, np.ndarray], duration: float) -> dict:
+    """The six HRV trends, one point per 5 min segment from the recording's
+    start (at the segment's middle): SDNN, rMSSD, pNN50 and TRIIDX of the
+    segment (hrv_figures); SDANN and SDNNIDX of the last hour of segments up
+    to it (SDANN needs two segments of >= _SEGMENT_MIN_NN NNs). A segment
+    with fewer than _SEGMENT_MIN_NN NNs has no point -- the line breaks
+    there. {'t': [s], key: [value or nan]}."""
+    out = {'t': []}
+    for k, *_ in TREND_ROWS:
+        out[k] = []
+    n_seg = int(np.ceil(max(0.0, duration) / _TREND_STEP_SEC))
+    for i in range(n_seg):
+        a, b = i * _TREND_STEP_SEC, min(duration, (i + 1) * _TREND_STEP_SEC)
+        f = hrv_figures(nn, a, b)
+        long = hrv_figures(nn, max(0.0, b - _TREND_LONG_SEC), b) if f['nns'] >= _SEGMENT_MIN_NN else {}
+        out['t'].append((a + b) / 2.0)
+        ok = f['nns'] >= _SEGMENT_MIN_NN
+        for k in ('sdnn', 'rmssd', 'pnn50', 'triidx'):
+            v = f.get(k) if ok else None
+            out[k].append(np.nan if v is None else float(v))
+        for k in ('sdann', 'sdnnidx'):
+            v = long.get(k) if ok else None
+            out[k].append(np.nan if v is None else float(v))
+    return {k: np.asarray(v, dtype=float) for k, v in out.items()}
+
+
+_FD_SEG_SEC = 300.0            # 5 min segments (Task Force short-term recordings)
+_FD_RESAMPLE_HZ = 4.0          # the NN tachogram resampled evenly at 4 Hz
+_FD_MIN_COVER = 0.8            # a segment's NNs must cover >= 80% of it (the rest interpolated)
+_FD_BANDS = {'vlf': (0.0033, 0.04), 'lf': (0.04, 0.15), 'hf': (0.15, 0.40)}   # Hz, Task Force
+PSD_MAX_HZ = 0.5               # the spectrum's axis
+
+
+def hrv_frequency(nn: Dict[str, np.ndarray], start: float, end: float) -> dict:
+    """Frequency-domain HRV of [start, end) s (Task Force of the ESC /
+    NASPE, 1996): the period cut into whole 5 min segments from its start;
+    in each segment whose NN intervals cover >= _FD_MIN_COVER of it, the NN
+    tachogram (NN value at its beat's time) resampled at 4 Hz by a cubic
+    spline -- also across the gaps the PVC / PAC / unreadable beats leave --,
+    its linear trend taken out, a Hann window, the periodogram (ms^2/Hz);
+    the segments' spectra averaged. Band powers integrated: VLF 0.0033-0.04,
+    LF 0.04-0.15, HF 0.15-0.40 Hz; Total Power 0.0033-0.40 Hz (ms^2);
+    LFnu / HFnu = LF / HF x 100 / (Total - VLF). 'valid' False when no
+    segment qualifies (a period under 5 min, or too few normal beats) --
+    the table's "Data invalid"."""
+    from scipy.interpolate import CubicSpline
+    from scipy.signal import detrend, periodogram
+    out = {'valid': False, 'nns': 0, 'mean_nn': None, 'analysed_sec': 0.0, 'freqs': np.zeros(0),
+           'psd': np.zeros(0), 'seg_psd': [], 'vlf': None, 'lf': None, 'hf': None, 'tp': None,
+           'lfnu': None, 'hfnu': None, 'lf_hf': None}
+    if nn is None or end - start < _FD_SEG_SEC:
+        return out
+    n_seg = int((end - start) // _FD_SEG_SEC)
+    n_samp = int(_FD_SEG_SEC * _FD_RESAMPLE_HZ)
+    grid_t = np.arange(n_samp) / _FD_RESAMPLE_HZ
+    spectra, used_nn = [], []
+    freqs = None
+    for k in range(n_seg):
+        a = start + k * _FD_SEG_SEC
+        b = a + _FD_SEG_SEC
+        sel = (nn['t'] >= a) & (nn['t'] < b)
+        t, x = nn['t'][sel], nn['nn'][sel]
+        if x.size < 10 or x.sum() / 1000.0 < _FD_MIN_COVER * _FD_SEG_SEC:
+            continue
+        # cubic spline through the NN values (straight lines damped HF: a
+        # 0.25 Hz sine of 312 ms^2 read 223); held flat before the first /
+        # after the last NN of the segment
+        tt = np.clip(a + grid_t, t[0], t[-1])
+        y = CubicSpline(t, x)(tt) if t.size >= 4 and np.all(np.diff(t) > 0) else np.interp(tt, t, x)
+        y = detrend(y, type='linear')
+        freqs, p = periodogram(y, fs=_FD_RESAMPLE_HZ, window='hann', detrend=False, scaling='density')
+        spectra.append(p)
+        used_nn.append(x)
+    if not spectra:
+        return out
+    psd = np.mean(spectra, axis=0)
+    df = float(freqs[1] - freqs[0]) if freqs.size > 1 else 0.0
+
+    def band(lo, hi):
+        m = (freqs >= lo) & (freqs < hi)
+        return float(np.sum(psd[m]) * df)
+
+    vlf, lf, hf = band(*_FD_BANDS['vlf']), band(*_FD_BANDS['lf']), band(*_FD_BANDS['hf'])
+    tp = band(_FD_BANDS['vlf'][0], _FD_BANDS['hf'][1])
+    allx = np.concatenate(used_nn)
+    out.update({'valid': True, 'nns': int(allx.size), 'mean_nn': float(np.mean(allx)),
+                'analysed_sec': len(spectra) * _FD_SEG_SEC, 'freqs': freqs, 'psd': psd,
+                'seg_psd': spectra, 'vlf': vlf, 'lf': lf, 'hf': hf, 'tp': tp,
+                'lfnu': 100.0 * lf / (tp - vlf) if tp - vlf > 0 else None,
+                'hfnu': 100.0 * hf / (tp - vlf) if tp - vlf > 0 else None,
+                'lf_hf': lf / hf if hf > 0 else None})
+    return out
+
+
+def recording_nn(path: str) -> Optional[Dict[str, np.ndarray]]:
+    """NN intervals of the recording at `path` (its .ecgh) from the saved
+    PVC / PAC beats; None when they are not saved for the current file and
+    code (the recording not analysed, a live recording)."""
+    try:
+        from ..ectopic_beats_detector import get_cached_ectopic_beats
+        beats = get_cached_ectopic_beats(path)
+    except Exception:
+        return None
+    return nn_intervals(beats) if beats else None
+
+
+def nn_summary(path: str, duration_sec: float) -> Optional[dict]:
+    """The whole recording's NN HRV under the summary's own keys (sdnn,
+    rmssd, pnn50, triidx, vlf_power, lf_power, hf_power, lf_hf_ratio,
+    total_power) plus sdann, sdnnidx, mean_nn, nns, lfnu, hfnu,
+    'hrv_source': 'nn'; band powers in ms^2. None without saved beats."""
+    nn = recording_nn(path)
+    if nn is None or nn['nn'].size == 0:
+        return None
+    td = hrv_figures(nn, 0.0, float(duration_sec) + 1.0)
+    fd = hrv_frequency(nn, 0.0, float(duration_sec) + 1.0)
+
+    def r(v, nd):
+        return None if v is None else round(float(v), nd)
+    return {
+        'hrv_source': 'nn', 'nns': td['nns'], 'mean_nn': r(td['mean_nn'], 1),
+        'sdnn': r(td['sdnn'], 1) or 0.0, 'rmssd': r(td['rmssd'], 1) or 0.0,
+        'pnn50': r(td['pnn50'], 2) or 0.0, 'triidx': r(td['triidx'], 2) or 0.0,
+        'sdann': r(td['sdann'], 1), 'sdnnidx': r(td['sdnnidx'], 1),
+        'fd_valid': bool(fd['valid']), 'fd_analysed_sec': fd['analysed_sec'],
+        'vlf_power': r(fd['vlf'], 1) or 0.0, 'lf_power': r(fd['lf'], 1) or 0.0,
+        'hf_power': r(fd['hf'], 1) or 0.0, 'total_power': r(fd['tp'], 1) or 0.0,
+        'lf_hf_ratio': r(fd['lf_hf'], 3) or 0.0, 'lfnu': r(fd['lfnu'], 1), 'hfnu': r(fd['hfnu'], 1),
+    }
 
 
 def _fmt_ms(v):
@@ -238,46 +395,6 @@ class NNHistogramCanvas(QWidget):
 # ---------------------------------------------------------------------------
 # HRV Tendency
 # ---------------------------------------------------------------------------
-_TREND_STEP_SEC = 300.0        # one point per 5 min segment
-_TREND_LONG_SEC = 3600.0       # SDANN / SDNNIDX: the last hour of segments up to the point
-
-# (key, name, unit, y max as the clinical Holter's axes; raised to fit a larger value)
-TREND_ROWS = (
-    ('sdnn', 'SDNN', 'ms', 400.0),
-    ('sdann', 'SDANN', 'ms', 400.0),
-    ('sdnnidx', 'SDNNIDX', 'ms', 200.0),
-    ('rmssd', 'rMSSD', 'ms', 400.0),
-    ('pnn50', 'pNN50', '(%)', 100.0),
-    ('triidx', 'TRIIDX', '(1)', 80.0),
-)
-
-
-def hrv_tendency(nn: Dict[str, np.ndarray], duration: float) -> dict:
-    """The six HRV trends, one point per 5 min segment from the recording's
-    start (at the segment's middle): SDNN, rMSSD, pNN50 and TRIIDX of the
-    segment (hrv_figures); SDANN and SDNNIDX of the last hour of segments up
-    to it (SDANN needs two segments of >= _SEGMENT_MIN_NN NNs). A segment
-    with fewer than _SEGMENT_MIN_NN NNs has no point -- the line breaks
-    there. {'t': [s], key: [value or nan]}."""
-    out = {'t': []}
-    for k, *_ in TREND_ROWS:
-        out[k] = []
-    n_seg = int(np.ceil(max(0.0, duration) / _TREND_STEP_SEC))
-    for i in range(n_seg):
-        a, b = i * _TREND_STEP_SEC, min(duration, (i + 1) * _TREND_STEP_SEC)
-        f = hrv_figures(nn, a, b)
-        long = hrv_figures(nn, max(0.0, b - _TREND_LONG_SEC), b) if f['nns'] >= _SEGMENT_MIN_NN else {}
-        out['t'].append((a + b) / 2.0)
-        ok = f['nns'] >= _SEGMENT_MIN_NN
-        for k in ('sdnn', 'rmssd', 'pnn50', 'triidx'):
-            v = f.get(k) if ok else None
-            out[k].append(np.nan if v is None else float(v))
-        for k in ('sdann', 'sdnnidx'):
-            v = long.get(k) if ok else None
-            out[k].append(np.nan if v is None else float(v))
-    return {k: np.asarray(v, dtype=float) for k, v in out.items()}
-
-
 class HRVTendencyCanvas(QWidget):
     """Six stacked trend charts over a common clock axis (24 h from the
     recording's starting hour, longer for a longer recording; 'D2', 'D3' at
@@ -407,77 +524,9 @@ class HRVTendencyCanvas(QWidget):
 # ---------------------------------------------------------------------------
 # HRV-FD: frequency domain
 # ---------------------------------------------------------------------------
-_FD_SEG_SEC = 300.0            # 5 min segments (Task Force short-term recordings)
-_FD_RESAMPLE_HZ = 4.0          # the NN tachogram resampled evenly at 4 Hz
-_FD_MIN_COVER = 0.8            # a segment's NNs must cover >= 80% of it (the rest interpolated)
-_FD_BANDS = {'vlf': (0.0033, 0.04), 'lf': (0.04, 0.15), 'hf': (0.15, 0.40)}   # Hz, Task Force
-PSD_MAX_HZ = 0.5               # the spectrum's axis
-
-
 def _fmt_hms(sec: float) -> str:
     s = int(round(max(0.0, sec)))
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
-
-
-def hrv_frequency(nn: Dict[str, np.ndarray], start: float, end: float) -> dict:
-    """Frequency-domain HRV of [start, end) s (Task Force of the ESC /
-    NASPE, 1996): the period cut into whole 5 min segments from its start;
-    in each segment whose NN intervals cover >= _FD_MIN_COVER of it, the NN
-    tachogram (NN value at its beat's time) resampled at 4 Hz by a cubic
-    spline -- also across the gaps the PVC / PAC / unreadable beats leave --,
-    its linear trend taken out, a Hann window, the periodogram (ms^2/Hz);
-    the segments' spectra averaged. Band powers integrated: VLF 0.0033-0.04,
-    LF 0.04-0.15, HF 0.15-0.40 Hz; Total Power 0.0033-0.40 Hz (ms^2);
-    LFnu / HFnu = LF / HF x 100 / (Total - VLF). 'valid' False when no
-    segment qualifies (a period under 5 min, or too few normal beats) --
-    the table's "Data invalid"."""
-    from scipy.interpolate import CubicSpline
-    from scipy.signal import detrend, periodogram
-    out = {'valid': False, 'nns': 0, 'mean_nn': None, 'analysed_sec': 0.0, 'freqs': np.zeros(0),
-           'psd': np.zeros(0), 'seg_psd': [], 'vlf': None, 'lf': None, 'hf': None, 'tp': None,
-           'lfnu': None, 'hfnu': None, 'lf_hf': None}
-    if nn is None or end - start < _FD_SEG_SEC:
-        return out
-    n_seg = int((end - start) // _FD_SEG_SEC)
-    n_samp = int(_FD_SEG_SEC * _FD_RESAMPLE_HZ)
-    grid_t = np.arange(n_samp) / _FD_RESAMPLE_HZ
-    spectra, used_nn = [], []
-    freqs = None
-    for k in range(n_seg):
-        a = start + k * _FD_SEG_SEC
-        b = a + _FD_SEG_SEC
-        sel = (nn['t'] >= a) & (nn['t'] < b)
-        t, x = nn['t'][sel], nn['nn'][sel]
-        if x.size < 10 or x.sum() / 1000.0 < _FD_MIN_COVER * _FD_SEG_SEC:
-            continue
-        # cubic spline through the NN values (straight lines damped HF: a
-        # 0.25 Hz sine of 312 ms^2 read 223); held flat before the first /
-        # after the last NN of the segment
-        tt = np.clip(a + grid_t, t[0], t[-1])
-        y = CubicSpline(t, x)(tt) if t.size >= 4 and np.all(np.diff(t) > 0) else np.interp(tt, t, x)
-        y = detrend(y, type='linear')
-        freqs, p = periodogram(y, fs=_FD_RESAMPLE_HZ, window='hann', detrend=False, scaling='density')
-        spectra.append(p)
-        used_nn.append(x)
-    if not spectra:
-        return out
-    psd = np.mean(spectra, axis=0)
-    df = float(freqs[1] - freqs[0]) if freqs.size > 1 else 0.0
-
-    def band(lo, hi):
-        m = (freqs >= lo) & (freqs < hi)
-        return float(np.sum(psd[m]) * df)
-
-    vlf, lf, hf = band(*_FD_BANDS['vlf']), band(*_FD_BANDS['lf']), band(*_FD_BANDS['hf'])
-    tp = band(_FD_BANDS['vlf'][0], _FD_BANDS['hf'][1])
-    allx = np.concatenate(used_nn)
-    out.update({'valid': True, 'nns': int(allx.size), 'mean_nn': float(np.mean(allx)),
-                'analysed_sec': len(spectra) * _FD_SEG_SEC, 'freqs': freqs, 'psd': psd,
-                'seg_psd': spectra, 'vlf': vlf, 'lf': lf, 'hf': hf, 'tp': tp,
-                'lfnu': 100.0 * lf / (tp - vlf) if tp - vlf > 0 else None,
-                'hfnu': 100.0 * hf / (tp - vlf) if tp - vlf > 0 else None,
-                'lf_hf': lf / hf if hf > 0 else None})
-    return out
 
 
 class PSDCanvas(QWidget):

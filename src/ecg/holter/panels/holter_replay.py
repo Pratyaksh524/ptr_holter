@@ -1497,7 +1497,9 @@ class HolterReplayPanel(QWidget):
         st_depression_str = format_st_summary(st_episodes, ST_DEPRESSION, multiline=True, info=st_info)
 
         return [
-            ("Total NNs", str(total_beats)),
+            # every beat (as OVERVIEW's "Total"); was "Total NNs", but the
+            # count is all beats, not the NN intervals (the HRV tab's NNs)
+            ("Total", str(total_beats)),
             ("AVG HR", f"{avg_hr:.0f} bpm"),
             ("Max HR", f"{max_hr:.0f} bpm"),
             ("Min HR", f"{min_hr:.0f} bpm"),

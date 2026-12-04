@@ -509,6 +509,22 @@ class HolterHistogramPanel(QWidget):
 
         self._hist_canvas.set_histogram_data(ranked, mode=self._rank_mode, data_type=axis_label)
 
+        # The HRV figures from the NN intervals of the detector's beats
+        # (holter_hrv -- the HRV tab's numbers), for the analysed recording;
+        # the live chunks' RRs below only when the beats are not saved.
+        nn_fig = self._nn_figures()
+        if nn_fig is not None:
+            fmt = lambda v, nd=0, u=' ms': '-' if v is None else f"{v:.{nd}f}{u}"
+            self._hist_stats['nns'].setText(str(nn_fig['nns']))
+            self._hist_stats['mean_nn'].setText(fmt(nn_fig['mean_nn']))
+            self._hist_stats['sdnn'].setText(fmt(nn_fig['sdnn']))
+            self._hist_stats['sdann'].setText(fmt(nn_fig['sdann']))
+            self._hist_stats['rmssd'].setText(fmt(nn_fig['rmssd']))
+            self._hist_stats['pnn50'].setText(fmt(nn_fig['pnn50'], 2, '%'))
+            self._hist_stats['triidx'].setText(fmt(nn_fig['triidx'], 2, ''))
+            self._hist_stats['sdnnidx'].setText(fmt(nn_fig['sdnnidx']))
+            return
+
         self._hist_stats['nns'].setText(str(len(rr_arr)))
         self._hist_stats['mean_nn'].setText(f"{rr_arr.mean():.0f} ms")
         self._hist_stats['sdnn'].setText(f"{rr_arr.std():.0f} ms")
@@ -520,6 +536,31 @@ class HolterHistogramPanel(QWidget):
         self._hist_stats['pnn50'].setText(f"{pnn50:.2f}%")
         self._hist_stats['triidx'].setText('?')
         self._hist_stats['sdnnidx'].setText('?')
+
+    def _nn_figures(self):
+        """The whole recording's time-domain HRV from its NN intervals
+        (holter_hrv.hrv_figures), once per recording; None without saved beats."""
+        sd = getattr(self, '_session_dir', '') or ''
+        if not sd:
+            return None
+        cached = getattr(self, '_nn_fig_cache', None)
+        path = os.path.join(sd, 'recording.ecgh')
+        try:
+            stamp = (path, os.path.getmtime(os.path.join(sd, 'ectopic_beats_cache.json')))
+        except OSError:
+            return None
+        if cached and cached[0] == stamp:
+            return cached[1]
+        fig = None
+        try:
+            from .holter_hrv import hrv_figures, recording_nn
+            nn = recording_nn(path)
+            if nn is not None and nn['nn'].size:
+                fig = hrv_figures(nn, 0.0, float(nn['t'][-1]) + 1.0)
+        except Exception as e:
+            print(f"[Histogram] NN HRV not computed: {e}")
+        self._nn_fig_cache = (stamp, fig)
+        return fig
 
     def _on_bar_clicked(self, payload: dict):
         if not payload:

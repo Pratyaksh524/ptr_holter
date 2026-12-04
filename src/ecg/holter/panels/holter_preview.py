@@ -327,8 +327,10 @@ class HolterInsightPanel(QFrame):
     _SAVED_KEY = 'report_preview_key.json'
 
     def _key_text(self, key) -> str:
-        sd, patient, files = key
-        return json.dumps([os.path.normcase(os.path.abspath(sd)), patient, [list(f) for f in files]])
+        # _state_key's four parts; the version too, so a preview kept before
+        # it (three parts in its file) reads as out of date and is built again
+        sd, patient, files, version = key
+        return json.dumps([os.path.normcase(os.path.abspath(sd)), patient, [list(f) for f in files], version])
 
     def _save_to_recording(self, pdf_path: str):
         """Keep `pdf_path` (just shown, up to date) in the recording folder
@@ -403,7 +405,13 @@ class HolterInsightPanel(QFrame):
                 files.append((f, st.st_size, int(st.st_mtime)))
         except Exception:
             pass
-        return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files))
+        # _REPORT_CONTENT_VERSION: a change to what the report shows from the
+        # same files (2026-12-04: HRV from the NN intervals, holter_hrv) builds
+        # every kept preview again once
+        return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
+                self._REPORT_CONTENT_VERSION)
+
+    _REPORT_CONTENT_VERSION = 'hrv-nn-2026-12-04'
 
     def _finish_build(self):
         self._building = False

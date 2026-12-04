@@ -9,21 +9,34 @@ next one of the same class: a PVC's RR with the RR of a PVC minutes later).
 The beats are the PVC / PAC detector's (ectopic_beats_detector -- the same
 beats as the report's VE / SVE, the Template cards and Full Disclosure), not
 the live 5 s chunks' labels (a healthy human recording read 124 S there, 13
-here). The class of beat n, first rule that holds:
+here). The class of a beat (beat_class), first rule that holds -- the way
+a clinical Holter counts (2026-12-04, the user's choice):
   P      a paced beat (detector 'P': a pacing spike made it) -- before the
          segment rules: the pacing spikes themselves made the segment
          detector read a paced rhythm as Unidentified (muscle noise) or AF
          (2026-11-27_14-23-01 / 14-38-41)
-  U      inside an auto "Unidentified" segment (no readable QRS: noise)
-  X      inside an auto "Artifact" segment or an Asystole span
   Other  inside an auto Ventricular Fibrillation segment (waves, not beats)
+  X      artifact: a beat inside an auto "Artifact" segment -- the Full
+         Disclosure Artifact label (50 / 60 Hz mains). The user's choice
+         (2026-12-04): X Total is those beats, and they are not counted
+         again as N / V / S (before, they were both: 1529 X on 2026-11-28
+         15:04:51, 1520 of them in the total as N too)
+  U      unidentified: a complex whose QRS could not be read (detector 'Q')
+         or any beat inside an auto "Unidentified" segment (muscle noise,
+         a test signal, a lead off) -- the Unidentified label has these
   V      a PVC (detector 'V') or a beat of an auto Ventricular Tachycardia
-  S      a PAC (detector 'S') or a beat of an auto SVT segment
+         -- every beat of a VT run is a ventricular beat
+  S      a PAC (detector 'S') or a beat of an auto SVT segment -- every beat
+         of an SVT run is a supraventricular ectopic beat
   AF     a beat of an auto Atrial Fibrillation / Atrial Flutter segment
+         (a rhythm, its beats are not SVE)
   N      a normal beat (detector 'N') anywhere else (sinus rhythm, sinus
          brady / tachy, AV blocks, BBB: their QRS is the conducted one)
-  Other  anything else (a 'Q' beat the detector could not classify)
-"Other" points are left out of the plots (and the RR trend) altogether.
+  Other  anything else
+"Other" points are left out of the plots (and the RR trend) altogether. The
+summary numbers (report_generator.recording_stats: OVERVIEW / REPLAY / the
+report) count the same classes: V Total = V, S Total = S, X Total = X,
+Total = N + V + S + AF + P (X, U and VFib left out).
 Results are read from the saved analysis (recording_analysis); None when it
 is not there, and the plots then keep their old live-chunk points.
 """
@@ -37,7 +50,7 @@ CLASS_NAMES = {
 }
 
 _U_LABELS = ('Unidentified',)
-_X_LABELS = ('Artifact', 'Asystole')
+_X_LABELS = ('Artifact',)        # the Full Disclosure Artifact label (50 / 60 Hz mains)
 _VF_LABELS = ('Ventricular Fibrillation',)
 _VT_LABELS = ('Ventricular Tachycardia',)
 _SVT_LABELS = ('Supraventricular Tachycardia (SVT)',)
@@ -59,31 +72,12 @@ def _inside(t: float, spans) -> bool:
     return any(a <= t <= b for a, b in spans)
 
 
-def lorenz_points(session_dir: str) -> Optional[List[Tuple[float, float, float, str]]]:
-    """[(t of beat n (s), RR(n) ms, RR(n+1) ms, class)] of every beat that
-    has a beat before and after it; None when the recording's PVC / PAC beats
-    or auto segments are not saved."""
-    if not session_dir:
-        return None
-    path = os.path.join(session_dir, 'recording.ecgh')
-    if not os.path.exists(path):
-        return None
-    try:
-        from .auto_segment_arrthymia_detection import get_cached_asystole, get_cached_detection
-        from .ectopic_beats_detector import get_cached_ectopic_beats
-        from .auto_segment_edits import apply_edits_to_segments
-        beats = get_cached_ectopic_beats(path)
-        # the doctor's label changes count (auto_segment_edits)
-        segments = apply_edits_to_segments(get_cached_detection(path), session_dir)
-        asystole = get_cached_asystole(path) or []
-    except Exception as e:
-        print(f"[Lorenz] Could not read the saved beats: {e}")
-        return None
-    if beats is None or segments is None:
-        return None
-    beats = sorted(beats, key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
+def beat_classes(beats, segments) -> List[str]:
+    """The class of every beat of `beats` (the PVC / PAC detector's, in
+    their order) against the auto `segments` (with the doctor's label
+    changes): the rules in the module docstring."""
     u_spans = _spans(segments, _U_LABELS)
-    x_spans = _spans(segments, _X_LABELS) + _spans(asystole, _X_LABELS)
+    x_spans = _spans(segments, _X_LABELS)
     vf_spans = _spans(segments, _VF_LABELS)
     vt_spans = _spans(segments, _VT_LABELS)
     svt_spans = _spans(segments, _SVT_LABELS)
@@ -94,12 +88,12 @@ def lorenz_points(session_dir: str) -> Optional[List[Tuple[float, float, float, 
         lab = str(b.get('label', 'N'))
         if lab == 'P':
             return 'P'
-        if _inside(t, u_spans):
-            return 'U'
-        if _inside(t, x_spans):
-            return 'X'
         if _inside(t, vf_spans):
             return 'Other'
+        if _inside(t, x_spans):
+            return 'X'
+        if lab == 'Q' or _inside(t, u_spans):
+            return 'U'
         if lab == 'V' or _inside(t, vt_spans):
             return 'V'
         if lab == 'S' or _inside(t, svt_spans):
@@ -109,7 +103,42 @@ def lorenz_points(session_dir: str) -> Optional[List[Tuple[float, float, float, 
         if lab == 'N':
             return 'N'
         return 'Other'
+    return [classify(b) for b in beats or []]
 
+
+def saved_beat_classes(session_dir: str):
+    """(beats sorted by time, their classes) of the recording in
+    `session_dir` from its saved PVC / PAC beats and auto segments (the
+    doctor's label changes included); None when they are not saved."""
+    if not session_dir:
+        return None
+    path = os.path.join(session_dir, 'recording.ecgh')
+    if not os.path.exists(path):
+        return None
+    try:
+        from .auto_segment_arrthymia_detection import get_cached_detection
+        from .ectopic_beats_detector import get_cached_ectopic_beats
+        from .auto_segment_edits import apply_edits_to_segments
+        beats = get_cached_ectopic_beats(path)
+        # the doctor's label changes count (auto_segment_edits)
+        segments = apply_edits_to_segments(get_cached_detection(path), session_dir)
+    except Exception as e:
+        print(f"[Lorenz] Could not read the saved beats: {e}")
+        return None
+    if beats is None or segments is None:
+        return None
+    beats = sorted(beats, key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
+    return beats, beat_classes(beats, segments)
+
+
+def lorenz_points(session_dir: str) -> Optional[List[Tuple[float, float, float, str]]]:
+    """[(t of beat n (s), RR(n) ms, RR(n+1) ms, class)] of every beat that
+    has a beat before and after it; None when the recording's PVC / PAC beats
+    or auto segments are not saved."""
+    got = saved_beat_classes(session_dir)
+    if got is None:
+        return None
+    beats, classes = got
     times = [float(b.get('timestamp', 0.0) or 0.0) for b in beats]
     points = []
     for n in range(1, len(beats) - 1):
@@ -117,10 +146,10 @@ def lorenz_points(session_dir: str) -> Optional[List[Tuple[float, float, float, 
         rr_next = (times[n + 1] - times[n]) * 1000.0
         if rr <= 0 or rr_next <= 0:
             continue
-        cls = classify(beats[n])
+        cls = classes[n]
         if cls == 'Other':
-            # not shown (VFib waves, beats the detector could not classify):
-            # no button for them and their white cloud hid the real beats.
+            # not shown (VFib waves): no button for them and their white
+            # cloud hid the real beats. (An unreadable 'Q' complex is U.)
             # The other points keep their real next beat (the times above).
             continue
         points.append((times[n], rr, rr_next, cls))
