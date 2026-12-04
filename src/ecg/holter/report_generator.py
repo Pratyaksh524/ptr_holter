@@ -226,7 +226,10 @@ def _load_ischemia(session_dir: str) -> Dict[str, List[Dict[str, object]]]:
     """{'st': ST episodes, 't': T Inversion episodes, 'tall_t': Tall T Wave
     episodes, ...} of this recording from
     ischemia_detection (reads the recording itself; nothing to do with the
-    auto arrhythmia detection). Uses the cached result when there is one."""
+    auto arrhythmia detection). Uses the cached result when there is one.
+    With the doctor's ST TENDENCY changes, as OVERVIEW / REPLAY show them:
+    events removed there left out, ST at the confirmed I / J / K
+    (panels.holter_st.apply_st_doctor_changes)."""
     ecgh_path = os.path.join(session_dir, 'recording.ecgh')
     if not os.path.exists(ecgh_path):
         return {'st': [], 't': []}
@@ -235,6 +238,11 @@ def _load_ischemia(session_dir: str) -> Dict[str, List[Dict[str, object]]]:
         result = get_cached_ischemia(ecgh_path)
         if result is None:
             result = compute_ischemia(ecgh_path)
+        try:
+            from .panels.holter_st import apply_st_doctor_changes
+            result = apply_st_doctor_changes(session_dir, result) or result
+        except Exception as exc:
+            print(f"[HolterReport] ST TENDENCY changes not applied: {exc}")
         return result
     except Exception as exc:
         print(f"[HolterReport] Could not load ST / T Inversion episodes: {exc}")
@@ -2459,6 +2467,19 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         ('PADDING', (0, 0), (-1, -1), 3),
     ]))
     story.append(_t_table)
+
+    # the ST TENDENCY tab's Conclusion (panels.holter_st, the recording's
+    # st_tendency.json), when the doctor wrote one
+    try:
+        from .panels.holter_st import load_st_doctor
+        _st_conclusion = str(load_st_doctor(session_dir).get('conclusion') or '').strip()
+    except Exception:
+        _st_conclusion = ''
+    if _st_conclusion:
+        from xml.sax.saxutils import escape as _xml_escape
+        story.append(Spacer(1, 4*mm))
+        story.append(Paragraph("<b>ST / T Conclusion</b>", body_style))
+        story.append(Paragraph(_xml_escape(_st_conclusion).replace('\n', '<br/>'), body_style))
 
     # -------------------------------------------------------------------------
     # PAGE 4: HRV TIME DOMAIN REPORT

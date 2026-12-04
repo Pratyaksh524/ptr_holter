@@ -730,7 +730,8 @@ class PSDCanvas(QWidget):
             xm = plot.left() + plot.width() * (lo + hi) / 2.0 / PSD_MAX_HZ
             p.drawText(int(xm - fm.horizontalAdvance(name) / 2), int(plot.top() + fm.ascent() + 2), name)
         if not ok:
-            p.drawText(plot, Qt.AlignCenter, 'Data invalid: no 5 min segment with enough normal beats')
+            # nothing in the plot (the table's Status says "Data invalid";
+            # the sentence that stood here was not wanted, 2026-12-04)
             p.end()
             return
 
@@ -830,10 +831,49 @@ def _dialog_style() -> str:
             + f"QDialogButtonBox QPushButton:disabled {{ color:#5F708A; }}")
 
 
-def _message(parent, title: str, text: str, icon=QMessageBox.Information):
-    box = QMessageBox(icon, title, text, QMessageBox.Ok, parent)
+def _box_button_css() -> str:
+    """The app's button for a message box: dark panel button, white text,
+    accent border on the default one."""
+    return (f"QPushButton {{ background:{UI_PANEL_ALT}; color:#FFFFFF; border:1px solid {UI_BORDER};"
+            f" border-radius:6px; padding:6px 16px; min-width:64px; font-size:12px; font-weight:bold; }}"
+            f"QPushButton:hover {{ background:#1A2C49; border-color:{UI_ACCENT}; }}"
+            f"QPushButton:pressed {{ background:{UI_BORDER}; }}"
+            f"QPushButton:default {{ border:1px solid {UI_ACCENT}; }}")
+
+
+def style_box_buttons(box: QMessageBox) -> None:
+    """Give a QMessageBox's buttons the app's style on the buttons
+    themselves. The box's own 'QMessageBox QPushButton' rules do not reach
+    them when its parent has a stylesheet -- every tab sets one: checked on
+    Windows 2026-12-04, the OK came out #0B1220 with black text (EDIT EVENT's
+    "Annotation saved", ST TENDENCY's "Confirmed"); without a parent, or
+    with the style on the button, it is white on #13213A. Call it after the
+    buttons are set."""
+    for b in box.buttons():
+        b.setStyleSheet(_box_button_css())
+        b.setCursor(Qt.PointingHandCursor)
+
+
+def themed_message_box(parent, icon, title: str, text: str, buttons=QMessageBox.Ok,
+                       default_button=QMessageBox.NoButton) -> int:
+    """A message box in the app's theme with readable buttons
+    (style_box_buttons); returns the button pressed, as QMessageBox.exec_()
+    and the static QMessageBox.question / information do. The one the tabs
+    use (holter_ui._show_message_box, EDIT EVENT, RECORDINGS, TEMPLATE, ST
+    TENDENCY, HRV, AF ANALYSIS, Record Settings, REPLAY, Full Disclosure):
+    holter_helpers._show_message_box has the same unreadable button but is
+    in the Full Disclosure beats' code fingerprint (holter_widgets imports
+    it), so it is not changed."""
+    box = QMessageBox(icon, title, text, buttons, parent)
+    if default_button != QMessageBox.NoButton:
+        box.setDefaultButton(default_button)
     box.setStyleSheet(_dialog_style())
-    box.exec_()
+    style_box_buttons(box)
+    return box.exec_()
+
+
+def _message(parent, title: str, text: str, icon=QMessageBox.Information):
+    themed_message_box(parent, icon, title, text)
 
 
 def _ask_text(parent, title: str, label: str):

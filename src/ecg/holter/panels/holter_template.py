@@ -40,8 +40,11 @@ from ..holter_helpers import (
     UI_SUCCESS, UI_TEXT, UI_WARNING, _class_matches_filter, _find_latest_completed_session,
     _format_system_time, _get_recording_start_end_times, _metrics_duration_sec,
     _normalize_beat_class, _normalize_patient_info, _resolve_recordings_dir, _sec_to_hms,
-    _show_message_box, _style_active_btn, _style_btn, _style_filter_btn, _table_style, _template_filter_key,
+    _style_active_btn, _style_btn, _style_filter_btn, _table_style, _template_filter_key,
 )
+# the app's message box with readable buttons (holter_helpers' kept the OK
+# black on #0B1220 under this panel's stylesheet)
+from .holter_hrv import themed_message_box as _show_message_box
 
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas
 
@@ -1564,7 +1567,9 @@ class HolterBeatTemplatePanel(QWidget):
         keys = list(keys or self._selected_template_keys)
         if not keys:
             return
-        if QMessageBox.question(self, "Delete templates", f"Delete {len(keys)} selected template(s)?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+        if _show_message_box(self, QMessageBox.Question, "Delete templates",
+                             f"Delete {len(keys)} selected template(s)?",
+                             QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         key_set = set(keys)
         self._template_rows = [row for row in self._template_rows if self._row_key(row) not in key_set]
@@ -1576,32 +1581,11 @@ class HolterBeatTemplatePanel(QWidget):
         self._render_cards()
 
     def _confirm_delete_templates(self, count: int) -> bool:
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Question)
-        box.setWindowTitle("Delete templates")
-        box.setText(f"Delete {count} selected template(s)?")
-        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
-        box.setDefaultButton(QMessageBox.No)
-        box.setStyleSheet(f"""
-            QMessageBox {{ background: {UI_PANEL}; }}
-            QMessageBox QLabel {{ color: {UI_TEXT}; font-size: 12px; background: transparent; }}
-            QMessageBox QPushButton {{
-                background: {UI_PANEL_ALT};
-                color: {UI_TEXT};
-                border: 1px solid {UI_BORDER};
-                border-radius: 6px;
-                padding: 6px 14px;
-                min-width: 64px;
-            }}
-            QMessageBox QPushButton:hover {{
-                background: #1A2C49;
-                border-color: {UI_ACCENT};
-            }}
-            QMessageBox QPushButton:pressed {{
-                background: {UI_PANEL_ALT};
-            }}
-        """)
-        return box.exec_() == QMessageBox.Yes
+        # the app's message box (holter_hrv.themed_message_box): this box's own
+        # 'QMessageBox QPushButton' style did not reach its Yes / No
+        return _show_message_box(self, QMessageBox.Question, "Delete templates",
+                                 f"Delete {count} selected template(s)?",
+                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
     def _merge_selected_templates(self, keys=None):
         keys = list(keys or self._selected_template_keys)
         key_set = set(keys)

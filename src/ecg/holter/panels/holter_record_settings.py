@@ -1132,12 +1132,14 @@ class HolterRecordSettingsPanel(QWidget):
         # Reset HRV params – delegate to the dedicated handler
         self._on_hrv_default_clicked()
 
-        QMessageBox.information(self, "Record Settings", "Settings have been reset to default values.")
+        from .holter_hrv import themed_message_box     # readable OK (the static box took the panel's style)
+        themed_message_box(self, QMessageBox.Information, "Record Settings", "Settings have been reset to default values.")
 
     def _on_apply_clicked(self):
         settings = self.get_settings()
         self.settings_changed.emit(settings)
-        QMessageBox.information(self, "Record Settings", "Record settings successfully applied.")
+        from .holter_hrv import themed_message_box     # readable OK (the static box took the panel's style)
+        themed_message_box(self, QMessageBox.Information, "Record Settings", "Record settings successfully applied.")
 
     def _on_ok_clicked(self):
         self._on_apply_clicked()

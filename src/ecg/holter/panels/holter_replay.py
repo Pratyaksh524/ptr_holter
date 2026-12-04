@@ -803,7 +803,8 @@ class HolterReplayPanel(QWidget):
         )
 
         if not summary and not patient_info:
-            QMessageBox.information(self, "Patient information", "No recording is loaded.")
+            from .holter_hrv import themed_message_box     # readable OK (the static box took the panel's style)
+            themed_message_box(self, QMessageBox.Information, "Patient information", "No recording is loaded.")
             return
 
         session_name = os.path.basename(session_dir) if session_dir else "Current session"

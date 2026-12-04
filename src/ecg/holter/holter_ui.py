@@ -406,41 +406,11 @@ def _table_style():
 
 
 def _show_message_box(parent, icon, title, text, buttons=QMessageBox.Ok, default_button=QMessageBox.NoButton):
-    msg_box = QMessageBox(parent)
-    msg_box.setIcon(icon)
-    msg_box.setWindowTitle(title)
-    msg_box.setText(text)
-    msg_box.setStandardButtons(buttons)
-    msg_box.setDefaultButton(default_button)
-    # Set dark theme style with white text
-    msg_box.setStyleSheet(f"""
-        QMessageBox {{
-            background-color: {UI_PANEL};
-        }}
-        QMessageBox QLabel {{
-            color: {UI_TEXT};
-            background-color: transparent;
-        }}
-        QMessageBox QPushButton {{
-            background-color: {UI_PANEL_ALT};
-            color: #FFFFFF;
-            border: 1px solid {UI_BORDER};
-            border-radius: 5px;
-            padding: 7px 20px;
-            min-width: 70px;
-            font-weight: bold;
-        }}
-        QMessageBox QPushButton:hover {{
-            background-color: #1A2C49;
-            color: #FFFFFF;
-        }}
-        QMessageBox QPushButton:pressed {{
-            background-color: {UI_BORDER};
-            color: #FFFFFF;
-        }}
-    """)
-    return msg_box.exec_()
-    return msg_box.exec_()
+    """The app's message box (panels.holter_hrv.themed_message_box): its own
+    'QMessageBox QPushButton' style did not reach the buttons under a
+    styled parent -- the OK read black on #0B1220 (2026-12-04)."""
+    from .panels.holter_hrv import themed_message_box
+    return themed_message_box(parent, icon, title, text, buttons, default_button)
 
 
 def _sec_to_hms(s: float) -> str:
@@ -855,7 +825,7 @@ class HolterStartDialog(QDialog):
         info['name'] = info.get('patient_name', 'Unknown')
         info['Org.'] = info.get('org', '')
         if not info.get('patient_name'):
-            QMessageBox.warning(self, "Missing Name", "Please enter the patient name.")
+            _show_message_box(self, QMessageBox.Warning, "Missing Name", "Please enter the patient name.")
             return
         dur_text = self._duration.currentText()
         if dur_text == "24 hours": self._result_duration = 24
@@ -2051,6 +2021,10 @@ class HolterMainWindow(QDialog):
         # ST Tendency
         self._st_panel = HolterSTPanel(replay_engine=self._replay_engine)
         self._st_panel.update_from_metrics(self._metrics_list)
+        # a click on a lead's ST / T trend opens that moment in every tab
+        self._st_panel.seek_requested.connect(self._on_seek_requested)
+        # events removed / brought back, I / J / K confirmed: OVERVIEW / REPLAY again
+        self._st_panel.st_events_changed.connect(self._refresh_st_episodes)
         self._tabs.addTab(self._st_panel, _make_icon("ST TENDENCY"), "ST TENDENCY")
 
         # Edit Event
@@ -2481,14 +2455,19 @@ class HolterMainWindow(QDialog):
         arrhythmia marks: ischemia_detection reads the recording itself and
         has nothing to do with the auto arrhythmia detection or its button.
         Uses the cached result; if there is none yet, the calculation runs in
-        the background and the rows ("-" meanwhile) fill in when it is done."""
+        the background and the rows ("-" meanwhile) fill in when it is done.
+        With the doctor's ST TENDENCY changes (events removed, ST at the
+        confirmed I / J / K); that tab calls this again when they change."""
         session_dir = getattr(self, 'session_dir', '') or ''
         ecgh_path = os.path.join(session_dir, 'recording.ecgh') if session_dir else ''
         st_eps, t_eps = None, None
         try:
             from .ischemia_detection import get_cached_ischemia, ischemia_async
+            # with the doctor's ST TENDENCY changes: events removed there,
+            # ST at the confirmed I / J / K (holter_st.apply_st_doctor_changes)
+            from .panels.holter_st import apply_st_doctor_changes
             if ecgh_path and os.path.exists(ecgh_path):
-                cached = get_cached_ischemia(ecgh_path)
+                cached = apply_st_doctor_changes(session_dir, get_cached_ischemia(ecgh_path))
                 if cached is not None:
                     st_eps = cached.get('st', [])
                     t_eps = cached.get('t', []) + cached.get('tall_t', [])
@@ -2500,6 +2479,7 @@ class HolterMainWindow(QDialog):
                     def _done(result, path=ecgh_path):
                         self._ischemia_pending = False
                         if getattr(self, 'session_dir', '') and                                 os.path.join(self.session_dir, 'recording.ecgh') == path:
+                            result = apply_st_doctor_changes(self.session_dir, result) or {}
                             self._st_episodes = result.get('st', [])
                             self._t_episodes = result.get('t', []) + result.get('tall_t', [])
                             self._st_info = result.get('st_info')
@@ -2697,8 +2677,8 @@ class HolterMainWindow(QDialog):
             except Exception as e:
                 print(f"Failed to save patient.json: {e}")
 
-            QMessageBox.information(self, "Recording Complete",
-                                    f"Comprehensive ECG Analysis recording saved to:\n{summary.get('session_dir', '')}")
+            _show_message_box(self, QMessageBox.Information, "Recording Complete",
+                              f"Comprehensive ECG Analysis recording saved to:\n{summary.get('session_dir', '')}")
             # not opened: it waits in the recordings list, "Not analyzed"
             self._show_new_recording_in_list(summary.get('session_dir', ''))
 
@@ -2903,21 +2883,13 @@ class HolterMainWindow(QDialog):
             progress.close()
             if hasattr(self, '_insight_panel'):
                 self._insight_panel.load_pdf(path)
-            msg = QMessageBox(self)
-            msg.setWindowTitle("Report Generated")
-            msg.setText(f"Comprehensive ECG Analysis report saved:\n{path}")
-            msg.setIcon(QMessageBox.Information)
-            msg.setStyleSheet(f"QMessageBox {{ background: {COL_BLACK}; }} QLabel {{ color: {COL_WHITE}; font-size: 12px; }}")
-            msg.exec_()
-            
+            _show_message_box(self, QMessageBox.Information, "Report Generated",
+                              f"Comprehensive ECG Analysis report saved:\n{path}")
+
         def on_error(err_str):
             progress.close()
-            msg = QMessageBox(self)
-            msg.setWindowTitle("Report Error")
-            msg.setText(f"Could not generate report:\n{err_str}")
-            msg.setIcon(QMessageBox.Warning)
-            msg.setStyleSheet(f"QMessageBox {{ background: {COL_BLACK}; }} QLabel {{ color: {COL_WHITE}; font-size: 12px; }}")
-            msg.exec_()
+            _show_message_box(self, QMessageBox.Warning, "Report Error",
+                              f"Could not generate report:\n{err_str}")
             
         self._report_worker.finished.connect(on_finished)
         self._report_worker.error.connect(on_error)

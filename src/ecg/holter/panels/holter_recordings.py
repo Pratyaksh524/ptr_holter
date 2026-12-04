@@ -40,8 +40,11 @@ from ..holter_helpers import (
     UI_SUCCESS, UI_TEXT, UI_WARNING, _class_matches_filter, _find_latest_completed_session,
     _format_system_time, _get_recording_start_end_times, _metrics_duration_sec,
     _normalize_beat_class, _normalize_patient_info, _resolve_recordings_dir, _sec_to_hms,
-    _show_message_box, _style_active_btn, _style_btn, _table_style, _template_filter_key,
+    _style_active_btn, _style_btn, _table_style, _template_filter_key,
 )
+# the app's message box with readable buttons (holter_helpers' kept the OK
+# black on #0B1220 under this panel's stylesheet)
+from .holter_hrv import themed_message_box as _show_message_box
 
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas
 from ..recording_analysis import is_analysed

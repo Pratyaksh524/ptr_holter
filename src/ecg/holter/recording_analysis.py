@@ -167,6 +167,7 @@ _DOCTOR_FILES = (
     'auto_arrhythmia_marking_enabled.json',  # "Auto Arrhythmia Detection" pressed
     'af_tab_removed.json',                   # manual AF removed in AF ANALYSIS (its restore copy)
     'hrv_events.json',                       # HRV Event: periods inserted, rows removed, its Conclusion
+    'st_tendency.json',                      # ST TENDENCY: confirmed I / J / K, ST / T events removed, its Conclusion
     'report_preview.pdf',                    # PREVIEW's last preview, built with the changes
     'report_preview_key.json',
 )
@@ -187,7 +188,9 @@ def doctor_changes(session_dir: str) -> dict:
     """How many of each change the doctor has saved on the recording:
     manual beats / segments, auto segments relabelled / removed, "Auto
     Arrhythmia Detection" on, EDIT EVENT labels, the HRV Event table's
-    edits (rows removed / periods inserted / Conclusion: hrv_events.json).
+    edits (rows removed / periods inserted / Conclusion: hrv_events.json),
+    the ST TENDENCY tab's changes (confirmed I / J / K, events removed,
+    Conclusion: st_tendency.json).
     The Reanalysis popup only asks whether there is any (its wording), it
     does not list them."""
     from .auto_segment_arrthymia_detection import is_auto_marking_enabled
@@ -201,6 +204,7 @@ def doctor_changes(session_dir: str) -> dict:
         'auto_detection_on': bool(is_auto_marking_enabled(session_dir)),
         'edit_event_labels': len(load_annotation_rows(session_dir)),
         'hrv_events': os.path.exists(os.path.join(session_dir, 'hrv_events.json')),
+        'st_tendency': os.path.exists(os.path.join(session_dir, 'st_tendency.json')),
     }
 
 

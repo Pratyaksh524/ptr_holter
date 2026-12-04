@@ -41,8 +41,11 @@ from ..holter_helpers import (
     _format_system_time, _get_recording_start_end_times, _metrics_duration_sec,
     _normalize_beat_class, _normalize_patient_info, _resolve_recordings_dir, _sec_to_hms,
     _style_active_btn, _style_btn, _table_style, _template_filter_key,
-    _card_style, _card_title_style, _show_message_box,
+    _card_style, _card_title_style,
 )
+# the app's message box with readable buttons (holter_helpers' kept the OK
+# black on #0B1220 under this panel's stylesheet)
+from .holter_hrv import themed_message_box as _show_message_box
 from ..session_store import append_annotation
 
 # Visual-only helpers for this panel (palette colours from holter_helpers).
