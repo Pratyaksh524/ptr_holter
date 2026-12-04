@@ -45,6 +45,7 @@ from ..holter_helpers import (
 )
 
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas
+from .holter_lorenz import LEAD_CELL_EXTRA_PX, lead_strip_cell
 
 # 11. HOLTER HISTOGRAM PANEL
 def _rank_btn_style(active: bool) -> str:
@@ -378,8 +379,12 @@ class HolterHistogramPanel(QWidget):
             self._hist_stats[key] = v
         layout.addWidget(stats_frame)
 
-        self._strip = ECGStripCanvas(height=60)
-        layout.addWidget(self._strip)
+        # the Lead II strip (set_replay_frame), in a cell like the LORENZ
+        # tab's lead cells with its lead named on it; the cell keeps the
+        # 60 px the bare strip had
+        self._strip = ECGStripCanvas(height=60 - LEAD_CELL_EXTRA_PX)
+        self._strip_frame = lead_strip_cell(self._strip, "Lead II")
+        layout.addWidget(self._strip_frame)
         self._set_rank_mode("rri")
 
     def _set_rank_mode(self, mode: str):
@@ -539,7 +544,10 @@ class HolterHistogramPanel(QWidget):
 
     def _nn_figures(self):
         """The whole recording's time-domain HRV from its NN intervals
-        (holter_hrv.hrv_figures), once per recording; None without saved beats."""
+        (holter_hrv.hrv_figures, recording_nn), worked out again when the
+        saved beats, the auto segments or the doctor's segment labels change
+        (the NNs leave out the AF / SVT / VT segments' beats); None without
+        saved beats."""
         sd = getattr(self, '_session_dir', '') or ''
         if not sd:
             return None
@@ -549,6 +557,12 @@ class HolterHistogramPanel(QWidget):
             stamp = (path, os.path.getmtime(os.path.join(sd, 'ectopic_beats_cache.json')))
         except OSError:
             return None
+        from ..auto_segment_edits import EDITS_FILENAME
+        for name in ('auto_segments_cache.json', EDITS_FILENAME):
+            try:
+                stamp += (os.path.getmtime(os.path.join(sd, name)),)
+            except OSError:
+                stamp += (None,)
         if cached and cached[0] == stamp:
             return cached[1]
         fig = None
@@ -588,7 +602,11 @@ class HolterHistogramPanel(QWidget):
         N = data.shape[1]
         x = np.linspace(0, N / 500.0, N) if N > 0 else []
         if N > 0:
-            self._strip.set_data(x, data[0].copy())
+            # lead II (the rows are in LEAD_NAMES order: I, II, ...), as on
+            # the LORENZ tab's bottom strip (until 2026-12-04 this strip
+            # showed row 0, lead I, without saying so)
+            ch_idx = 1 if data.shape[0] > 1 else 0
+            self._strip.set_data(x, data[ch_idx].copy())
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:

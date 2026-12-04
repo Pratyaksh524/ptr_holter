@@ -47,6 +47,38 @@ from ..holter_helpers import (
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas, HolterRRTrendCanvas, HRTrendCanvas
 
 
+# What lead_strip_cell adds to its strip's height: 3 px margin + 1 px border,
+# top and bottom. The bottom Lead II strips are made this much shorter, so
+# their cell takes the height the bare strip had and nothing else moves.
+LEAD_CELL_EXTRA_PX = 8
+
+
+def lead_strip_cell(canvas: QWidget, lead_name: str) -> QFrame:
+    """`canvas` (an ECG strip) in one cell of this tab's look: a dark frame
+    with rounded corners, the strip filling it, and `lead_name` as a tag
+    over the strip's top-left corner (clicks go through it to the strip).
+    The 12-lead cells of the LORENZ tab and the bottom Lead II strips of the
+    LORENZ and Histogram tabs are built with it. The cell is
+    LEAD_CELL_EXTRA_PX taller than the strip."""
+    frame = QFrame()
+    frame.setObjectName("lzLeadFrame")
+    frame.setStyleSheet(f"QFrame#lzLeadFrame{{background:{COL_BLACK};border:1px solid {UI_BORDER};"
+                        f"border-radius:6px;}}")
+    frame_layout = QVBoxLayout(frame)
+    frame_layout.setContentsMargins(3, 3, 3, 3)
+    frame_layout.setSpacing(0)
+    frame_layout.addWidget(canvas)
+    tag = QLabel(lead_name, canvas)
+    tag.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+    tag.setStyleSheet(f"color:{COL_GREEN};font-weight:800;font-size:11px;"
+                      f"background:rgba(11,18,32,200);border:1px solid {COL_GREEN_DRK};"
+                      f"border-radius:4px;padding:1px 7px;")
+    tag.adjustSize()
+    tag.move(6, 5)
+    tag.raise_()
+    return frame
+
+
 class FreehandLorenzCanvas(LorenzCanvas):
     """LorenzCanvas whose left-drag selection is a free-hand lasso: the line
     follows the mouse, and on release it closes into that shape -- filled,
@@ -397,15 +429,8 @@ class HolterLorenzPanel(QWidget):
             col = idx % 3   # 0-2 (3 columns)
 
             # One cell per lead: the strip fills the whole cell (its trace
-            # height scales with the canvas height), lead name as a tag on it.
-            lead_frame = QFrame()
-            lead_frame.setObjectName("lzLeadFrame")
-            lead_frame.setStyleSheet(f"QFrame#lzLeadFrame{{background:{COL_BLACK};border:1px solid {UI_BORDER};"
-                                     f"border-radius:6px;}}")
-            lead_frame_layout = QVBoxLayout(lead_frame)
-            lead_frame_layout.setContentsMargins(3, 3, 3, 3)
-            lead_frame_layout.setSpacing(0)
-
+            # height scales with the canvas height), lead name as a tag on it
+            # (lead_strip_cell).
             # ECG strip canvas for this lead - with show_annotations=False to hide N labels and numbers
             strip = ECGStripCanvas(height=60, color=COL_GREEN, pen_width=0.8, lead_name=lead_name, show_vertical_lines=False, show_annotations=False)
             strip.set_gain(1.0)
@@ -413,17 +438,7 @@ class HolterLorenzPanel(QWidget):
             strip.setMaximumHeight(16777215)
             strip.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             self._lead_strips[lead_name] = strip
-            lead_frame_layout.addWidget(strip)
-
-            # Lead label, drawn over the strip's top-left corner
-            lead_label = QLabel(lead_name, strip)
-            lead_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-            lead_label.setStyleSheet(f"color:{COL_GREEN};font-weight:800;font-size:11px;"
-                                     f"background:rgba(11,18,32,200);border:1px solid {COL_GREEN_DRK};"
-                                     f"border-radius:4px;padding:1px 7px;")
-            lead_label.adjustSize()
-            lead_label.move(6, 5)
-            lead_label.raise_()
+            lead_frame = lead_strip_cell(strip, lead_name)
 
             grid_layout.addWidget(lead_frame, row, col)
 
@@ -442,13 +457,16 @@ class HolterLorenzPanel(QWidget):
         
         layout.addWidget(mid_splitter, stretch=2)
 
-        # Bottom Section: ECG Strip
+        # Bottom Section: the Lead II strip (set_replay_frame) in a cell like
+        # the 12-lead cells above, its lead named on it; the cell has the
+        # height the bare strip had (_fit_to_height)
         self.ecg_canvas = ECGStripCanvas()
-        self.ecg_canvas.setFixedHeight(90)
-        layout.addWidget(self.ecg_canvas)
+        self.ecg_canvas.setFixedHeight(90 - LEAD_CELL_EXTRA_PX)
+        self._strip_frame = lead_strip_cell(self.ecg_canvas, "Lead II")
+        layout.addWidget(self._strip_frame)
 
-    # Full heights of the top RR trend and the bottom strip on a tall
-    # screen, and how far they may shrink on a short one.
+    # Full heights of the top RR trend and the bottom strip's cell (strip +
+    # frame) on a tall screen, and how far they may shrink on a short one.
     _RR_TREND_H = (70, 120)
     _BOTTOM_STRIP_H = (56, 90)
 
@@ -461,7 +479,7 @@ class HolterLorenzPanel(QWidget):
         lo, hi = self._RR_TREND_H
         self.rr_trend_canvas.setFixedHeight(int(round(lo + (hi - lo) * spare)))
         lo, hi = self._BOTTOM_STRIP_H
-        self.ecg_canvas.setFixedHeight(int(round(lo + (hi - lo) * spare)))
+        self.ecg_canvas.setFixedHeight(int(round(lo + (hi - lo) * spare)) - LEAD_CELL_EXTRA_PX)
         cont = getattr(self, '_lorenz_container', None)
         if cont is not None:
             self.lorenz_canvas.setMaximumHeight(max(160, min(450, cont.width() - 20)))
@@ -705,7 +723,7 @@ class HolterLorenzPanel(QWidget):
             else:
                 print(f"DEBUG: set_replay_frame - data.shape[0]={data.shape[0]} is less than 12 leads")
         
-        # Always update the bottom ECG strip
+        # Always update the bottom ECG strip (lead II)
         N = data.shape[1]
         x = np.linspace(0, N / 500.0, N) if N > 0 else []
         if N > 0:

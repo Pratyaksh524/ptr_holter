@@ -16,9 +16,12 @@ every 5 min segment's) and its figures -- hrv_frequency.
 The figures are time-domain HRV (Task Force of the ESC / NASPE, 1996) from
 the PVC / PAC detector's beats (ectopic_beats_detector, the beats every
 other tab shows): an NN interval is the RR between two consecutive normal
-('N') beats -- a PVC / PAC / paced beat ends the NN run on both sides, a
-beat with no trusted QRS ('Q': Artifact / Unidentified) too -- kept when
-_NN_MIN_MS <= NN <= _NN_MAX_MS. SDANN / SDNNIDX from the 5 min segments of
+('N') beats of sinus rhythm -- a PVC / PAC / paced beat ends the NN run on
+both sides, a beat with no trusted QRS ('Q': Artifact / Unidentified) too,
+and so does a beat inside an AF / Atrial Flutter / SVT / VT / VFib /
+3rd degree AV block segment (NOT_SINUS_LABELS) -- kept when _NN_MIN_MS <=
+NN <= _NN_MAX_MS and it passes the 20% rule (_drop_sudden_changes: the
+pause of a blocked beat, a missed beat, an ectopic beat called 'N'). SDANN / SDNNIDX from the 5 min segments of
 the period (from its start), TRIIDX from the 1/128 s histogram. Until
 2026-12-04 the tab read the live metrics' 10 s chunk averages and SDANN was
 SDNN x 0.82.
@@ -71,7 +74,9 @@ def _seg_btn_style(active: bool) -> str:
 # (2026-12-04): this tab, the recording summary (replay_engine.get_summary:
 # OVERVIEW, REPLAY, the cards, the report's pages) and the report's first
 # page all call these functions. An NN interval is the RR between two
-# consecutive normal ('N') beats of the PVC / PAC detector (Task Force of the
+# consecutive normal ('N') beats of the PVC / PAC detector in sinus rhythm
+# (not inside a NOT_SINUS_LABELS segment -- recording_nn), edited by the 20%
+# rule (_drop_sudden_changes) (Task Force of the
 # ESC / NASPE, 1996); before, OVERVIEW / REPLAY / the report took every RR of
 # the live recording worker (metrics.jsonl), PVCs included and beats missed:
 # rMSSD 316 ms where the NNs give 116 (2026-11-06 15:18:05, 20 PVCs). Plain
@@ -85,22 +90,110 @@ _SEGMENT_MIN_NN = 10           # a 5 min segment with fewer NNs is left out of b
 _TRI_BIN_MS = 1000.0 / 128.0   # HRV triangular index bin: 1/128 s (Task Force)
 HIST_MAX_SEC = 2.0             # the histogram's axis, 0 - 2.0 s
 
+# Rhythms that are not sinus rhythm. An NN interval is the RR between two
+# beats the sinus node made (Task Force), so a beat inside an auto segment
+# of one of these (the doctor's label changes included, as the Lorenz
+# classes and the beat counts take them) is no NN beat, although the PVC /
+# PAC detector calls it 'N' (it judges each beat's shape and timing, not
+# the rhythm). Seen on "Full test new" (2026-11-28 15:04:51): 1729 of its
+# 2665 NNs were SVT (1526, ~300 ms), AF / Flutter (157) and VT (46) beats
+# (2026-12-04). 3rd degree AV block: the QRS comes from an escape focus, not
+# the sinus node (its steady RR would pass the 20% rule, so its label takes
+# it out). 1st degree AV block, bundle branch blocks and 2nd degree AV block
+# stay in: their beats are conducted from the sinus node, and a 2nd degree
+# block's pause (the blocked beat) goes by the 20% rule -- its label is not
+# used: on MIT-BIH / INCART the detector's 2nd degree segments were on 25
+# records, the cardiologists' notes show a 2nd degree block on one (mit_231;
+# the others bigeminy, trigeminy, SVT, sinus brady, junctional rhythm,
+# PVC / PAC records).
+NOT_SINUS_LABELS = ('Atrial Fibrillation', 'Atrial Flutter', 'Supraventricular Tachycardia (SVT)',
+                    'Ventricular Tachycardia', 'Ventricular Fibrillation', 'Third-degree AV Block')
 
-def nn_intervals(beats: List[dict]) -> Dict[str, np.ndarray]:
+# The 20% rule of clinical HRV editing (_drop_sudden_changes): an NN more
+# than this fraction away from the NN before it is no heart rate variation.
+_NN_CHANGE_MAX = 0.20
+
+
+def _inside_spans(times, spans) -> np.ndarray:
+    """For each of `times` (s): is it inside one of `spans` [(start, end) s,
+    ends included]."""
+    t = np.asarray(times, dtype=float)
+    merged = []
+    for a, b in sorted((float(a), float(b)) for a, b in (spans or []) if b >= a):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    if not merged or t.size == 0:
+        return np.zeros(t.size, dtype=bool)
+    starts = np.array([m[0] for m in merged])
+    ends = np.array([m[1] for m in merged])
+    k = np.searchsorted(starts, t, side='right') - 1
+    return (k >= 0) & (t <= ends[np.clip(k, 0, None)])
+
+
+def _drop_sudden_changes(t, nn, chain):
+    """The 20% rule on the candidate NNs (time order; `chain`: the run of
+    normal beats each belongs to): an NN that differs by more than
+    _NN_CHANGE_MAX from the last kept NN of its run is dropped -- the pause
+    of a blocked beat (Mobitz I: 818 -> 1190 -> 810 ms), a missed beat, an
+    ectopic beat the detector called 'N' (its short-long pair: 800, 500,
+    1100, 800 keeps 800, 800). An NN close to the last dropped one instead is
+    kept as a new steady rate (an abrupt rate step does not lock every NN
+    after it out). A drop ends the run: no successive difference (rMSSD,
+    pNN50) is taken across it. The first NN of a run is kept. Returns the
+    kept (t, nn, run id)."""
+    kept_t, kept_nn, kept_run = [], [], []
+    run = -1
+    last_chain = None
+    ref = dropped = None
+    for ti, x, c in zip(t, nn, chain):
+        if c != last_chain:
+            last_chain, ref, dropped = c, None, None
+            run += 1
+        near_ref = ref is None or abs(x - ref) <= _NN_CHANGE_MAX * ref
+        near_dropped = dropped is not None and abs(x - dropped) <= _NN_CHANGE_MAX * dropped
+        if not (near_ref or near_dropped):
+            dropped = x
+            continue
+        if dropped is not None:          # an NN was dropped since the last kept one
+            run += 1
+            dropped = None
+        ref = x
+        kept_t.append(ti)
+        kept_nn.append(x)
+        kept_run.append(run)
+    return kept_t, kept_nn, kept_run
+
+
+def nn_intervals(beats: List[dict], not_sinus_spans=None) -> Dict[str, np.ndarray]:
     """NN intervals of the detector's beats: {'t': end time (s), 'nn': ms,
     'chain': id of the unbroken run of normal beats the NN belongs to} --
-    successive differences (rMSSD, pNN50) are taken only inside a run."""
+    successive differences (rMSSD, pNN50) are taken only inside a run. A
+    beat inside one of `not_sinus_spans` [(start, end) s: the
+    NOT_SINUS_LABELS segments, recording_nn] is not a normal beat, nor is
+    the first beat after one: a segment can end a beat early -- "Full test
+    new" Atrial Flutter ending 15:22:00 (1029.21 s), its last beat at
+    1029.61 s (RR 400 ms, QRS 112 ms like the flutter's) gave a 568 ms "NN"
+    to the first sinus beat. (When the end is exact this drops one real NN.)
+    Then the 20% rule (_drop_sudden_changes)."""
     pts = sorted((float(b.get('timestamp', 0.0)), str(b.get('label', 'N'))) for b in (beats or []))
-    t_out, nn_out, chain_out = [], [], []
+    in_rhythm = _inside_spans([p[0] for p in pts], not_sinus_spans)
+    if in_rhythm.size > 1:
+        in_rhythm = in_rhythm | np.concatenate(([False], in_rhythm[:-1]))   # + the first beat after a span
+    normal = [lab == 'N' and not r for (_, lab), r in zip(pts, in_rhythm)]
+    cand_t, cand_nn, cand_chain = [], [], []
     chain = 0
-    for (t0, l0), (t1, l1) in zip(pts, pts[1:]):
+    for i in range(1, len(pts)):
+        t0, t1 = pts[i - 1][0], pts[i][0]
         nn = (t1 - t0) * 1000.0
-        if l0 == 'N' and l1 == 'N' and _NN_MIN_MS <= nn <= _NN_MAX_MS:
-            t_out.append(t1)
-            nn_out.append(nn)
-            chain_out.append(chain)
+        if normal[i - 1] and normal[i] and _NN_MIN_MS <= nn <= _NN_MAX_MS:
+            cand_t.append(t1)
+            cand_nn.append(nn)
+            cand_chain.append(chain)
         else:
             chain += 1
+    t_out, nn_out, chain_out = _drop_sudden_changes(cand_t, cand_nn, cand_chain)
     return {'t': np.asarray(t_out, dtype=float), 'nn': np.asarray(nn_out, dtype=float),
             'chain': np.asarray(chain_out, dtype=int)}
 
@@ -255,16 +348,44 @@ def hrv_frequency(nn: Dict[str, np.ndarray], start: float, end: float) -> dict:
     return out
 
 
+def not_sinus_spans(path: str) -> Optional[list]:
+    """[(start, end) s] of the recording's auto segments (with the doctor's
+    label changes, auto_segment_edits) whose rhythm is in NOT_SINUS_LABELS;
+    None when the segments are not saved for the current file and code."""
+    try:
+        from ..auto_segment_arrthymia_detection import get_cached_detection
+        from ..auto_segment_edits import apply_edits_to_segments
+        segments = apply_edits_to_segments(get_cached_detection(path),
+                                           os.path.dirname(os.path.abspath(path)))
+    except Exception:
+        return None
+    if segments is None:
+        return None
+    out = []
+    for s in segments:
+        if str(s.get('label', '')) in NOT_SINUS_LABELS:
+            try:
+                out.append((float(s['start_sec']), float(s['end_sec'])))
+            except (KeyError, TypeError, ValueError):
+                continue
+    return out
+
+
 def recording_nn(path: str) -> Optional[Dict[str, np.ndarray]]:
     """NN intervals of the recording at `path` (its .ecgh) from the saved
-    PVC / PAC beats; None when they are not saved for the current file and
-    code (the recording not analysed, a live recording)."""
+    PVC / PAC beats, the beats of its AF / Flutter / SVT / VT / VFib / 3rd
+    degree AV block segments left out (not_sinus_spans; all beats judged by their label when
+    the segments are not saved); None when the beats are not saved for the
+    current file and code (the recording not analysed, a live recording).
+    Every HRV figure of the software comes from here."""
     try:
         from ..ectopic_beats_detector import get_cached_ectopic_beats
         beats = get_cached_ectopic_beats(path)
     except Exception:
         return None
-    return nn_intervals(beats) if beats else None
+    if not beats:
+        return None
+    return nn_intervals(beats, not_sinus_spans(path))
 
 
 def nn_summary(path: str, duration_sec: float) -> Optional[dict]:
@@ -1245,10 +1366,9 @@ class HolterHRVPanel(QWidget):
             except Exception:
                 pass
             try:
-                from ..ectopic_beats_detector import get_cached_ectopic_beats
-                beats = get_cached_ectopic_beats(path)
-                if beats:
-                    self._nn = nn_intervals(beats)
+                # the same NNs as the summary, report and HISTOGRAM (sinus
+                # rhythm only: recording_nn)
+                self._nn = recording_nn(path)
             except Exception as e:
                 print(f"[HRV] Could not read the beats: {e}")
         self._load_events()

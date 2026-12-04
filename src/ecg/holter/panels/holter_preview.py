@@ -406,12 +406,13 @@ class HolterInsightPanel(QFrame):
         except Exception:
             pass
         # _REPORT_CONTENT_VERSION: a change to what the report shows from the
-        # same files (2026-12-04: HRV from the NN intervals, holter_hrv) builds
-        # every kept preview again once
+        # same files (2026-12-04: HRV from the NN intervals, holter_hrv; then
+        # the clinical beat counts, the NNs of sinus rhythm only, and the
+        # 20% rule) builds every kept preview again once
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'hrv-nn-2026-12-04'
+    _REPORT_CONTENT_VERSION = 'hrv-nn-clinical-2026-12-04'
 
     def _finish_build(self):
         self._building = False
