@@ -409,11 +409,19 @@ class HolterInsightPanel(QFrame):
         # same files (2026-12-04: HRV from the NN intervals, holter_hrv; then
         # the clinical beat counts, the NNs of sinus rhythm only, and the
         # 20% rule; 2026-12-07: "--" for VLF / LF / HF when the frequency
-        # domain is invalid) builds every kept preview again once
+        # domain is invalid, the HRV page's NN histograms, page 2's pauses
+        # from the detector's beats and "Triplets / Quadruplets", page 1's
+        # Longest V / SV run (3+ beats > 100 bpm, its rate and time), and a
+        # VT / SVT run no longer cut by unreadable beats inside its segment,
+        # and cut where it slows to under 100 bpm; the HRV SUMMARY REPORT
+        # page before HRV TIME DOMAIN with the HRV tab's Conclusion, and the
+        # HRV charts' text in the report's own Helvetica) builds
+        # every kept preview again once. (The Conclusion's own changes need
+        # no bump: hrv_events.json is one of the files above.)
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'hrv-fd-invalid-2026-12-07'
+    _REPORT_CONTENT_VERSION = 'hrv-charts-helvetica-2026-12-07'
 
     def _finish_build(self):
         self._building = False

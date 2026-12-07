@@ -6,7 +6,8 @@
          TRIIDX, pNN50, Status; Insert / Reset / Remove under it;
   right: the selected period's NN histogram (0-2.0 s), its figures (NNs,
          Mean NN, TRIIDX, SDNN, SDANN, SDNNIDX, rMSSD, pNN50) and the
-         Conclusion box with Save as template / Quote templates.
+         Conclusion box with Save as template (saves the Conclusion for the
+         report).
 
 HRV-FD (the side button under HRV-TD): Entire (and inserted periods) with
 Mean NN, VLF, LF, HF, LFnu, HFnu, LF/HF, Status ("Data invalid" when no 5 min
@@ -29,8 +30,13 @@ SDNN x 0.82.
 The doctor's inserted periods, removed rows and Conclusion are kept in the
 recording's folder (hrv_events.json) -- a doctor change: Reanalysis moves it
 away with the others (recording_analysis._DOCTOR_FILES), so the recording
-analysed again shows the default rows; the conclusion templates for every
-recording in the app's data folder (hrv_conclusion_templates.json, kept).
+analysed again shows the default rows. The Conclusion is saved as it is
+typed and by Save as template; the report prints it under the charts of its
+HRV SUMMARY REPORT page (load_hrv_conclusion). Until 2026-12-07 Save as
+template asked a name and kept the text as a template for every recording
+(hrv_conclusion_templates.json in the app's data folder) and Quote
+templates put one in; the user took Quote templates out, so Save as
+template saves this recording's Conclusion (that file is no longer read).
 """
 
 from __future__ import annotations
@@ -45,7 +51,7 @@ import numpy as np
 from PyQt5.QtCore import QDateTime, QRectF, QTimer, Qt
 from PyQt5.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import (
-    QDateTimeEdit, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMenu,
+    QDateTimeEdit, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
     QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget, QAbstractItemView,
 )
@@ -813,7 +819,20 @@ class _InsertPeriodDialog(QDialog):
 # The panel
 # ---------------------------------------------------------------------------
 _EVENTS_FILE = 'hrv_events.json'          # in the recording's folder
-_TEMPLATES_FILE = 'hrv_conclusion_templates.json'
+
+
+def load_hrv_conclusion(session_dir: Optional[str]) -> str:
+    """The Conclusion the doctor wrote in the HRV tab for the recording in
+    `session_dir` (its hrv_events.json); '' when there is none. The report's
+    HRV SUMMARY REPORT page prints it."""
+    if not session_dir:
+        return ''
+    try:
+        with open(os.path.join(session_dir, _EVENTS_FILE), 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return str(data.get('conclusion', '') or '').strip() if isinstance(data, dict) else ''
+    except (OSError, ValueError, TypeError):
+        return ''
 
 
 def _dialog_style() -> str:
@@ -903,14 +922,6 @@ def _ask_text(parent, title: str, label: str):
     dlg._edit = edit
     ok = dlg.exec_() == QDialog.Accepted
     return edit.text(), ok
-
-
-def _templates_path() -> str:
-    try:
-        from utils.app_paths import data_file
-        return str(data_file(_TEMPLATES_FILE))
-    except Exception:
-        return os.path.abspath(_TEMPLATES_FILE)
 
 
 class HolterHRVPanel(QWidget):
@@ -1087,13 +1098,14 @@ class HolterHRVPanel(QWidget):
         tbtn = QVBoxLayout()
         tbtn.setSpacing(8)
         tbtn.addStretch(1)
-        self._btn_save_tpl, self._btn_quote_tpl = QPushButton("Save as template"), QPushButton("Quote templates")
-        for b in (self._btn_save_tpl, self._btn_quote_tpl):
-            b.setStyleSheet(_style_btn())
-            b.setCursor(Qt.PointingHandCursor)
-            tbtn.addWidget(b)
+        # Save as template: the Conclusion saved for the report's HRV SUMMARY
+        # REPORT page ("Quote templates" taken out, 2026-12-07)
+        self._btn_save_tpl = QPushButton("Save as template")
+        self._btn_save_tpl.setStyleSheet(_style_btn())
+        self._btn_save_tpl.setCursor(Qt.PointingHandCursor)
+        self._btn_save_tpl.setToolTip("Save the conclusion -- the report prints it on its HRV Summary page")
+        tbtn.addWidget(self._btn_save_tpl)
         self._btn_save_tpl.clicked.connect(self._on_save_template)
-        self._btn_quote_tpl.clicked.connect(self._on_quote_template)
         concl_row.addLayout(tbtn)
         rl.addLayout(concl_row)
         split.addWidget(right)
@@ -1556,48 +1568,26 @@ class HolterHRVPanel(QWidget):
         self._conclusion = self._conclusion_edit.toPlainText()
         self._save_timer.start(600)
 
-    # -- templates (all recordings) -----------------------------------------
-    def _load_templates(self) -> Dict[str, str]:
-        try:
-            with open(_templates_path(), 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
-
+    # -- Conclusion -> the report ---------------------------------------------
     def _on_save_template(self):
-        text = self._conclusion_edit.toPlainText().strip()
-        if not text:
+        """Save as template: the Conclusion saved now (hrv_events.json, as
+        typing saves it after a moment) -- the report prints it on its HRV
+        SUMMARY REPORT page (load_hrv_conclusion)."""
+        text = self._conclusion_edit.toPlainText()
+        if not text.strip():
             _message(self, "Save as template", "Write the conclusion first.")
             return
-        name, ok = _ask_text(self, "Save as template", "Template name:")
-        name = (name or '').strip()
-        if not ok or not name:
+        if not self._session_dir:
+            _message(self, "Save as template", "Open a recording first.")
             return
-        tpl = self._load_templates()
-        tpl[name] = text
-        try:
-            path = _templates_path()
-            tmp = path + '.tmp'
-            with open(tmp, 'w', encoding='utf-8') as f:
-                json.dump(tpl, f, indent=1, ensure_ascii=False)
-            os.replace(tmp, path)
-        except OSError as e:
-            _message(self, "Save as template", f"Could not save the template: {e}", QMessageBox.Warning)
-
-    def _on_quote_template(self):
-        tpl = self._load_templates()
-        menu = QMenu(self)
-        if not tpl:
-            act = menu.addAction("No templates saved yet")
-            act.setEnabled(False)
-        for name in sorted(tpl, key=str.lower):
-            menu.addAction(name).triggered.connect(lambda _=False, t=tpl[name]: self._quote(t))
-        menu.exec_(self._btn_quote_tpl.mapToGlobal(self._btn_quote_tpl.rect().bottomLeft()))
-
-    def _quote(self, text: str):
-        cur = self._conclusion_edit.toPlainText()
-        self._conclusion_edit.setPlainText((cur.rstrip() + "\n" + text) if cur.strip() else text)
+        self._save_timer.stop()
+        self._conclusion = text
+        if self._save_events():
+            _message(self, "Save as template",
+                     "Conclusion saved. The report prints it on the HRV Summary page.")
+        else:
+            _message(self, "Save as template", f"Could not save the conclusion ({_EVENTS_FILE}).",
+                     QMessageBox.Warning)
 
     # -- the recording's own HRV edits ----------------------------------------
     def _events_path(self) -> Optional[str]:
@@ -1620,10 +1610,12 @@ class HolterHRVPanel(QWidget):
         except (OSError, ValueError, TypeError):
             pass
 
-    def _save_events(self):
+    def _save_events(self) -> bool:
+        """Write the recording's HRV edits (hrv_events.json; removed when
+        there are none). True when they are on disk."""
         p = self._events_path()
         if not p:
-            return
+            return False
         if not (self._inserted or self._removed or self._conclusion.strip()
                 or self._fd_inserted or self._fd_removed):
             if os.path.exists(p):
@@ -1631,7 +1623,7 @@ class HolterHRVPanel(QWidget):
                     os.remove(p)
                 except OSError:
                     pass
-            return
+            return True
         try:
             tmp = p + '.tmp'
             with open(tmp, 'w', encoding='utf-8') as f:
@@ -1640,5 +1632,7 @@ class HolterHRVPanel(QWidget):
                            'fd_inserted': self._fd_inserted, 'fd_removed': self._fd_removed},
                           f, indent=1, ensure_ascii=False)
             os.replace(tmp, p)
+            return True
         except OSError as e:
             print(f"[HRV] Could not save {_EVENTS_FILE}: {e}")
+            return False

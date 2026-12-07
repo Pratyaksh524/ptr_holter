@@ -591,6 +591,15 @@ RATE_RUN_BEATS = 5
 # Longest RR's beats). Was: the live 5 s chunks' RRs -- a beat the live pass
 # missed made one, a pause across two chunks was not seen.
 PAUSE_SEC = 2.0
+# Longest V / SV run (report page 1), the clinical Holter's VT / SVT run: at
+# least this many V (or S) beats in a row, faster than this rate. A slower
+# run (an idioventricular rhythm for V) is not one.
+LONGEST_RUN_MIN_BEATS = 3
+LONGEST_RUN_MIN_BPM = 100.0
+# A V (S) stretch slowing to under LONGEST_RUN_MIN_BPM ends its fast run
+# where this many RRs in a row are that slow (fast_run_parts); one slow RR
+# alone -- a beat the detector missed in the run, mostly -- does not.
+LONGEST_RUN_SLOW_RRS = 2
 
 
 def _beat_code(beat: Dict[str, Any]) -> str:
@@ -666,6 +675,89 @@ def pause_list(beat_times: Sequence[float], no_qrs: Sequence[Tuple[float, float]
     for t0, t1 in zip(ts, ts[1:]):
         if t1 - t0 >= PAUSE_SEC and not any(s < t1 and t0 < e for s, e in no_qrs):
             out.append((t0, t1 - t0))
+    return out
+
+
+def bridged_unreadable_beats(beats: Sequence[Dict[str, Any]], segments: Sequence[Dict[str, Any]]) -> set:
+    """ids of the unreadable beats ('Q' after the report's relabelling) that
+    do not end a V / S run: a stretch of them with a V beat on both sides
+    inside one Ventricular Tachycardia segment (an S beat on both sides
+    inside one SVT segment) -- the rhythm went on under the noise, so the
+    run is one episode, as a clinical Holter reports it. Seen: one SVT
+    16:09:08-16:09:55 counted as two PAC runs, 122 + 41 beats, around 5
+    unreadable beats at 16:09:43 (2026-11-04_16-05-39). The beats stay
+    unreadable (in no count); a stretch between two segments, or not inside
+    a VT / SVT segment, still ends the run. `beats` in time order."""
+    from .lorenz_beats import _spans, _VT_LABELS, _SVT_LABELS
+    spans = {'V': _spans(segments, _VT_LABELS), 'S': _spans(segments, _SVT_LABELS)}
+    out = set()
+    i, n = 0, len(beats)
+    while i < n:
+        if beats[i].get('label') != 'Q':
+            i += 1
+            continue
+        j = i
+        while j < n and beats[j].get('label') == 'Q':
+            j += 1
+        # beats[i:j] unreadable, between beats[i - 1] and beats[j]
+        if 0 < i and j < n:
+            code = beats[i - 1].get('label')
+            if code in ('V', 'S') and beats[j].get('label') == code:
+                t0 = float(beats[i - 1].get('timestamp', 0.0) or 0.0)
+                t1 = float(beats[j].get('timestamp', 0.0) or 0.0)
+                if any(a <= t0 and t1 <= b for a, b in spans[code]):
+                    out.update(id(b) for b in beats[i:j])
+        i = j
+    return out
+
+
+def fast_run_parts(run: Sequence[Dict[str, Any]], grid_pos: Dict[int, int]) -> List[Tuple[int, float, float]]:
+    """(beats, s of the first, mean RR s) of each fast part of one stretch
+    of V (or S) beats in a row (`run`, in time order; `grid_pos`: id of a
+    beat -> its index among all the report's beats). The stretch is cut
+    where LONGEST_RUN_SLOW_RRS or more RRs in a row are slower than
+    LONGEST_RUN_MIN_BPM: a clinical VT / SVT run ends where the rhythm
+    slows. Seen: the VT segment 17:59:43-18:00:10 of 2026-10-31_17-55-39,
+    ~12 beats at 125 bpm then ~17 at 80 bpm, 45 beats at 99 bpm as one --
+    no Longest V run at all. One slow RR alone does not cut (cutting there
+    gave 37 -> 16 beats on 2026-10-20 12:55:40, 12 -> 5 on 2026-11-03
+    14:51:32, at one long RR). RRs are between two beats next to each other
+    among all beats only (none across a bridged unreadable stretch, which
+    does not cut either). A part without an RR is left out."""
+    slow_rr = 60.0 / LONGEST_RUN_MIN_BPM
+    pairs = []
+    for x, y in zip(run, run[1:]):
+        rr = None
+        if grid_pos[id(y)] == grid_pos[id(x)] + 1:
+            rr = float(y.get('timestamp', 0.0) or 0.0) - float(x.get('timestamp', 0.0) or 0.0)
+        pairs.append(rr)
+    slow = [rr is not None and rr >= slow_rr for rr in pairs]
+    # a slow RR cuts only inside a row of LONGEST_RUN_SLOW_RRS+ slow ones
+    cut = [False] * len(slow)
+    k = 0
+    while k < len(slow):
+        if not slow[k]:
+            k += 1
+            continue
+        m = k
+        while m < len(slow) and slow[m]:
+            m += 1
+        if m - k >= LONGEST_RUN_SLOW_RRS:
+            for q in range(k, m):
+                cut[q] = True
+        k = m
+    out, part, rrs = [], [run[0]] if run else [], []
+    for y, rr, c in zip(run[1:], pairs, cut):
+        if c:
+            if rrs:
+                out.append((len(part), float(part[0].get('timestamp', 0.0) or 0.0), sum(rrs) / len(rrs)))
+            part, rrs = [y], []
+        else:
+            part.append(y)
+            if rr is not None:
+                rrs.append(rr)
+    if rrs:
+        out.append((len(part), float(part[0].get('timestamp', 0.0) or 0.0), sum(rrs) / len(rrs)))
     return out
 
 
@@ -1283,21 +1375,23 @@ def _fd_invalid(summary: dict) -> bool:
     """True when the NN frequency-domain HRV could not be worked out (no 5 min
     segment with enough normal beats: panels.holter_hrv.hrv_frequency) --
     its VLF / LF / HF / LF/HF are then printed "--", as the HRV-FD table
-    and page 5 say "Data invalid"; before, page 1, page 7 and the text
-    report printed the summary's 0.0 (E52, 2026-12-07). The live worker's
+    and the HRV FREQUENCY DOMAIN page say "Data invalid"; before, page 1,
+    the HEART RATE VARIABILITY SUMMARY page and the text report printed
+    the summary's 0.0 (E52, 2026-12-07). The live worker's
     figures (no 'hrv_source' 'nn') are printed as before."""
     return summary.get('hrv_source') == 'nn' and summary.get('fd_valid') is False
 
 
-def _nn_hrv_period_rows(session_dir, summary: dict) -> Optional[list]:
-    """The HRV tab's HRV Event rows for the report's time-domain table:
-    Entire, D1, D2 ... (calendar days), Hour (each hour from the start) --
-    [type, start 'HH:MM', duration 'HH:MM:SS', NNs, Mean NN, SDNN, SDANN,
-    SDNNIDX, TRIIDX, rMSSD, pNN50] -- from the NN intervals; None without
-    saved beats."""
+def _nn_hrv_periods(session_dir):
+    """(NN intervals, recording start (epoch s), duration (s), periods) of the
+    recording -- periods = [(name, start s, end s)]: Entire, D1, D2 ...
+    (calendar days), Hour (each hour from the start), as the HRV tab's HRV
+    Event rows; None without saved beats. The report's time-domain table
+    (_nn_hrv_period_rows), its NN histograms (_generate_nn_histogram_plots)
+    and the HRV SUMMARY page's charts (_generate_hrv_summary_plots) use it."""
     try:
         from datetime import datetime as _dt
-        from .panels.holter_hrv import hrv_figures, recording_nn
+        from .panels.holter_hrv import recording_nn
         from .file_format import ECGHFileReader
         path = os.path.join(session_dir, 'recording.ecgh')
         nn = recording_nn(path)
@@ -1307,7 +1401,7 @@ def _nn_hrv_period_rows(session_dir, summary: dict) -> Optional[list]:
         t0, dur = float(_r.start_time or 0.0), float(_r.duration_sec)
         _r.close()
     except Exception as e:
-        print(f"[Report] NN HRV rows not computed: {e}")
+        print(f"[Report] NN HRV periods not computed: {e}")
         return None
     periods = [('Entire', 0.0, dur)]
     if t0 > 0:
@@ -1321,6 +1415,21 @@ def _nn_hrv_period_rows(session_dir, summary: dict) -> Optional[list]:
     while h * 3600.0 < dur:
         periods.append(('Hour', h * 3600.0, min(dur, (h + 1) * 3600.0)))
         h += 1
+    return nn, t0, dur, periods
+
+
+def _nn_hrv_period_rows(session_dir, summary: dict) -> Optional[list]:
+    """The HRV tab's HRV Event rows for the report's time-domain table:
+    Entire, D1, D2 ... (calendar days), Hour (each hour from the start) --
+    [type, start 'HH:MM', duration 'HH:MM:SS', NNs, Mean NN, SDNN, SDANN,
+    SDNNIDX, TRIIDX, rMSSD, pNN50] -- from the NN intervals; None without
+    saved beats."""
+    from datetime import datetime as _dt
+    from .panels.holter_hrv import hrv_figures
+    got = _nn_hrv_periods(session_dir)
+    if got is None:
+        return None
+    nn, t0, dur, periods = got
 
     def f(v, nd=0, unit=''):
         return '--' if v is None else f"{v:.{nd}f}{unit}"
@@ -1531,7 +1640,24 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                     _b['label'] = _c
                 elif _c in ('X', 'U', 'Other') and _b.get('label') != 'P':
                     _b['label'] = 'Q'
-        label_beat_sequences(_grid_beats)
+        # The beats the V / S patterns (runs, couplets ...) are read from:
+        # all of them, less an unreadable stretch inside one VT / SVT
+        # segment between two beats of its kind (bridged_unreadable_beats)
+        # -- the run goes on through it, one episode. Those beats keep 'Q'
+        # (no count) and the pattern fields every other 'Q' beat gets.
+        _seq_beats = _grid_beats
+        if _grid_beats_from_detector:
+            _bridged = bridged_unreadable_beats(_grid_beats, _grid_segments)
+            if _bridged:
+                _seq_beats = [_b for _b in _grid_beats if id(_b) not in _bridged]
+                for _b in _grid_beats:
+                    if id(_b) in _bridged:
+                        _b['short_code'] = 'Q'
+                        _b['rhythm_pattern'] = _b.get('rhythm_pattern', 'Normal')
+        label_beat_sequences(_seq_beats)
+        # index of each beat in _grid_beats: two beats of a run next to each
+        # other there have an RR of the run (none across a bridged stretch)
+        _grid_pos = {id(_b): _k for _k, _b in enumerate(_grid_beats)}
 
         # The whole-recording detector is the same beat source used by Full
         # Disclosure, so use its count as the report denominator -- without
@@ -1548,10 +1674,11 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         _ve_patterns = dict(_pattern_keys)
         _sve_patterns = dict(_pattern_keys)
         _ve_total = _sve_total = 0
-        _ve_run_lengths = []
-        _sve_run_lengths = []
+        _ve_runs = []        # (beats, first beat s, mean RR s) of every fast part of a 3+ V stretch
+        _sve_runs = []       # the same of the S stretches
         _prev_code = None
-        for _b in _grid_beats:
+        # _seq_beats: a bridged unreadable stretch does not end an episode
+        for _i, _b in enumerate(_seq_beats):
             code = _b.get('short_code', '')
             first_of_episode = code != _prev_code
             _prev_code = code
@@ -1562,11 +1689,20 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                 _ve_total += 1
             else:
                 _sve_total += 1
+            # every LONGEST_RUN_MIN_BEATS+ stretch (triplet, quadruplet, run)
+            # for the Longest V / SV run below: its beats are this one and
+            # the run_length - 1 after it (label_beat_sequences ran on this
+            # same list), cut where it slows to under LONGEST_RUN_MIN_BPM
+            # (fast_run_parts; its RRs only between two beats next to each
+            # other in _grid_beats, not across a bridged unreadable stretch)
+            _n = int(_b.get('run_length', 0) or 0)
+            if first_of_episode and _n >= LONGEST_RUN_MIN_BEATS:
+                (_ve_runs if code == 'V' else _sve_runs).extend(
+                    fast_run_parts(_seq_beats[_i:_i + _n], _grid_pos))
             pl = str(_b.get('rhythm_pattern', '') or '').lower()
             if 'run' in pl:
                 if first_of_episode:
                     bucket['run'] += 1
-                    (_ve_run_lengths if code == 'V' else _sve_run_lengths).append(int(_b.get('run_length', 0) or 0))
             elif 'quadrigeminy' in pl or 'trigeminy' in pl:
                 bucket['trigeminy'] += 1
             elif 'bigeminy' in pl:
@@ -1580,11 +1716,37 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             else:
                 bucket['single'] += 1
 
-        _longest_ve_run = max(_ve_run_lengths) if _ve_run_lengths else 0
+        # Longest V / SV run, as a clinical Holter reports its longest VT /
+        # SVT run: LONGEST_RUN_MIN_BEATS+ V (S) beats in a row faster than
+        # LONGEST_RUN_MIN_BPM -- triplets and quadruplets too, a slower
+        # stretch not (for V an idioventricular rhythm) -- with its beats,
+        # rate and the time it started (the VE / SVE boxes). A stretch that
+        # slows to under LONGEST_RUN_MIN_BPM is cut there (fast_run_parts):
+        # its fast part is the run. The longest by beats, the first of equal
+        # ones; the rate 60 / the mean of the run's own RRs in s (the
+        # coupling RR into its first beat left out; with no bridged stretch
+        # 60 x (beats - 1) / (last beat - first beat)). A run through a
+        # bridged unreadable stretch (bridged_unreadable_beats) is one, its
+        # readable beats counted. Was the longest 5+ "PVC / PAC Run" at any
+        # rate, its beat count only: a 160 bpm PVC triplet gave 0
+        # (2026-11-02 10:58:29); then the whole stretch's mean rate, so the
+        # VT 17:59:43 of 2026-10-31_17-55-39 (12 beats at 125 bpm, then 80
+        # bpm: 45 at 99) gave none. The run counts ("PVC run" / "PAC run",
+        # 5+) are as before, but for the bridged stretches.
+        def _longest_run(runs):
+            best = None
+            for _n, _t0, _mean_rr in runs:
+                _bpm = (60.0 / _mean_rr) if _mean_rr > 0 else 0.0
+                if (_n >= LONGEST_RUN_MIN_BEATS and _bpm > LONGEST_RUN_MIN_BPM
+                        and (best is None or _n > best[0])):
+                    best = (_n, _bpm, _t0)
+            return best
+
+        _longest_ve = _longest_run(_ve_runs)        # (beats, bpm, first beat s) or None
+        _longest_sve = _longest_run(_sve_runs)
         # R-on-T PVCs (ectopic_beats_detector.mark_r_on_t), for the VE box,
         # the Brief Summary and the R-on-T section after the QT page
         _r_on_t_beats = [b for b in _ectopic_raw if b.get('r_on_t')]
-        _longest_sve_run = max(_sve_run_lengths) if _sve_run_lengths else 0
 
         # Paced beats (the PVC / PAC detector's, with their 'pace'): count,
         # kinds and the pacing rate -- paced_stats (above), which OVERVIEW /
@@ -1695,6 +1857,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         # detector could not run.
         _longest_rr_ms, _longest_rr_t = 0.0, 0.0
         _report_pauses = int(summary.get('pauses', 0) or 0)   # the live tally only without the detector
+        _report_pause_list = None     # [(s, RR s)] below; the hourly table (page 2) counts the same pauses
         if _grid_beats_from_detector and len(_grid_beats) >= 2:
             # Unidentified / VFib stretches from the detection the beats came
             # from, not only when "Auto Arrhythmia Detection" was clicked
@@ -1712,9 +1875,11 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             _longest_rr_ms, _longest_rr_t = longest_rr(
                 [float(_b.get('timestamp', 0.0) or 0.0) for _b in _grid_beats], _no_qrs)
             # pauses >= 2.0 s from the same beats (pause_list; OVERVIEW /
-            # REPLAY show the same); was the live 5 s chunks' tally
-            _report_pauses = len(pause_list(
-                [float(_b.get('timestamp', 0.0) or 0.0) for _b in _grid_beats], _no_qrs))
+            # REPLAY show the same, and the hourly table on page 2 puts each
+            # in the hour of its first beat); was the live 5 s chunks' tally
+            _report_pause_list = pause_list(
+                [float(_b.get('timestamp', 0.0) or 0.0) for _b in _grid_beats], _no_qrs)
+            _report_pauses = len(_report_pause_list)
         # Heart Rate panel (and the hourly table on page 2): the HR the Full
         # Disclosure strip prints -- its own beats over the whole recording
         # (_full_disclosure_beat_times), 60000 / RR under every beat pair.
@@ -1811,6 +1976,16 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             lines = "<br/>".join(f"<b>{k}:</b> {v}" for k, v in rows)
             return [Paragraph(title, grid_title_style), Paragraph(lines, grid_body_style)]
 
+        def _longest_run_text(longest):
+            # "49 beats, 158 bpm @ 11-28 15:08:13" (the time as Max / Min HR
+            # above); "0" when there is no V / SV run (_longest_run). One row
+            # at the largest numbers too ("9999 beats, 300 bpm @ ..." 79 mm
+            # of 83).
+            if not longest:
+                return "0"
+            _n, _bpm, _t0 = longest
+            return f"{_n} beats, {_bpm:.0f} bpm @ {_grid_wallclock(_t0)}"
+
         if _report_hr:
             _hr_rows = [
                 ("Avg", f"{_report_hr['avg']:.0f}"),
@@ -1839,11 +2014,17 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             # one line, not two: with two rows the panel grew enough to push
             # page 1's last Clinical Impression line onto page 2
             ("Triplet / Quadruplet", f"{_ve_patterns['triplet']} / {_ve_patterns['quadruplet']}"),
-            ("Bigeminy", str(_ve_patterns['bigeminy'])),
-            ("Trigeminy", str(_ve_patterns['trigeminy'])),
-            # run count and longest run on one row, so the R-on-T row
-            # keeps the box at its height (page 1 still fits)
-            ("PVC run / Longest", f"{_ve_patterns['run']} / {_longest_ve_run}"),
+            # Bigeminy and Trigeminy on one line (as Triplet / Quadruplet),
+            # so the run count and the longest run can have a row each and
+            # the box keeps its 8 lines: the longest run's beats, rate and
+            # time do not fit one row with the count. Was "PVC run / Longest:
+            # 5 / 49" on one row; with one line more the signature box went
+            # to page 2 (2026-11-04 16:05:39, 2-line arrhythmia list)
+            ("Bigeminy / Trigeminy", f"{_ve_patterns['bigeminy']} / {_ve_patterns['trigeminy']}"),
+            ("PVC run", str(_ve_patterns['run'])),
+            # the clinical longest VT run (3+ V beats > 100 bpm), not the
+            # longest of the 5+ "PVC run"s above -- _longest_run
+            ("Longest V run", _longest_run_text(_longest_ve)),
             ("R-on-T PVC", str(len(_r_on_t_beats))),
             ("Total VE", str(_ve_total)),
         ])
@@ -1853,10 +2034,9 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             # one line, not two: with two rows the panel grew enough to push
             # page 1's last Clinical Impression line onto page 2
             ("Triplet / Quadruplet", f"{_sve_patterns['triplet']} / {_sve_patterns['quadruplet']}"),
-            ("Bigeminy", str(_sve_patterns['bigeminy'])),
-            ("Trigeminy", str(_sve_patterns['trigeminy'])),
+            ("Bigeminy / Trigeminy", f"{_sve_patterns['bigeminy']} / {_sve_patterns['trigeminy']}"),   # as the VE box
             ("PAC run", str(_sve_patterns['run'])),
-            ("Longest PAC run", str(_longest_sve_run)),
+            ("Longest SV run", _longest_run_text(_longest_sve)),     # 3+ S beats > 100 bpm
             ("Total SVE", str(_sve_total)),
         ])
         hrv_panel = _grid_panel("Heart Rate Variability", [
@@ -2108,16 +2288,18 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
 
     def _snapshot_row(name, patterns, total):
         # Same counts as page 1's VE / SVE and Rhythm panels: Couplets,
-        # Triplets and Runs are episodes; Single, Bigeminy and Trigeminy
-        # (Quadrigeminy included) are ectopic beats.
+        # Triplets, Quadruplets and Runs are episodes; Single, Bigeminy and
+        # Trigeminy (Quadrigeminy included) are ectopic beats. Triplets and
+        # Quadruplets share a column, "triplets / quadruplets" (page 1's
+        # "Triplet / Quadruplet"); quadruplets were not shown here before.
         return [name, *_row_hr('V' if name == 'VE' else 'S'),
                 str(patterns.get('single', 0)), str(patterns.get('couplet', 0)),
-                str(patterns.get('triplet', 0)), str(patterns.get('run', 0)),
+                f"{patterns.get('triplet', 0)} / {patterns.get('quadruplet', 0)}", str(patterns.get('run', 0)),
                 str(patterns.get('bigeminy', 0)), str(patterns.get('trigeminy', 0)),
                 str(total), _snapshot_pct(total, _report_total_beats)]
 
     overview_data = [
-        ['Rhythm', 'Min HR', 'Avg HR', 'Max HR', 'Single', 'Couplets', 'Triplets', 'Runs',
+        ['Rhythm', 'Min HR', 'Avg HR', 'Max HR', 'Single', 'Couplets', 'Triplets /\nQuadruplets', 'Runs',
          'Bigeminy', 'Trigeminy', 'Total', '%'],
         _snapshot_row('VE', _snapshot_ve, _snapshot_ve_total),
         _snapshot_row('SVE', _snapshot_sve, _snapshot_sve_total),
@@ -2127,11 +2309,11 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
          str(int(locals().get('_report_pauses', summary.get('pauses', 0)) or 0)), ''],
     ]
     # widths from the header text at 7.2 pt bold + padding ("Trigeminy" 12.1 mm,
-    # "Pause (>2.0s)" 16.3 mm in the first column)
+    # "Quadruplets" 15.0 mm, "Pause (>2.0s)" 16.3 mm in the first column)
     overview_table = Table(
         overview_data,
         colWidths=[21*mm, 12.5*mm, 12.5*mm, 12.5*mm, 12*mm, 14.5*mm,
-                   13*mm, 11*mm, 15*mm, 15.5*mm, 11.5*mm, 12*mm],
+                   18*mm, 11*mm, 15*mm, 15.5*mm, 11.5*mm, 12*mm],
         repeatRows=1,
     )
     overview_table.setStyle(TableStyle([
@@ -2159,7 +2341,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     # failed and a .txt report was written instead.
     _hour_count_keys = ['beats', 've', 'sve'] + [
         _p + _k for _p in ('ve_', 'sve_')
-        for _k in ('single', 'couplet', 'triplet', 'run', 'bigeminy', 'trigeminy')]
+        for _k in ('single', 'couplet', 'triplet', 'quadruplet', 'run', 'bigeminy', 'trigeminy')]
 
     def _new_hour_row():
         _r = {_k: 0 for _k in _hour_count_keys}
@@ -2194,7 +2376,9 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             for _key in _hour_count_keys:
                 _row[_key] = 0
         _prev_detector_code = None
-        for _b in _grid_beats:
+        # as page 1: a bridged unreadable stretch (all 'Q', in no count)
+        # does not end an episode (bridged_unreadable_beats)
+        for _b in locals().get('_seq_beats', _grid_beats):
             try:
                 _ts = float(_b.get('timestamp', 0.0) or 0.0)
             except (TypeError, ValueError):
@@ -2222,9 +2406,28 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                     if _first_episode: _row[_prefix + 'couplet'] += 1
                 elif 'triplet' in _pattern:
                     if _first_episode: _row[_prefix + 'triplet'] += 1
+                elif 'quadruplet' in _pattern:
+                    # once per episode, as page 1; each of its 4 beats went
+                    # to Single before (2026-11-04 16:06:13: 4 PACs, SVE
+                    # Single 4 here, Quadruplet 1 on page 1)
+                    if _first_episode: _row[_prefix + 'quadruplet'] += 1
                 else:
                     _row[_prefix + 'single'] += 1
             _prev_detector_code = _code
+
+    # Pauses: page 1's (the detector's beats, RR >= 2.0 s, Unidentified /
+    # VFib left out), each in the hour of its first beat -- the column adds
+    # up to page 1's count. Was the live 5 s chunks' tally: an RR across two
+    # chunks, a chunk with under 3 RRs or a long RR dropped as an outlier
+    # (clean_rr) counted none, and RR > 2000 ms left 2.00 s out (2026-11-28
+    # 15:04:51: 1 in this column, 31 on page 1). The live tally stays only
+    # when the detector could not run (as page 1's).
+    if locals().get('_report_pause_list') is not None:
+        for _row in _hourly_stats.values():
+            _row['pauses'] = 0
+        for _pause_s, _pause_rr in _report_pause_list:
+            _row = _hourly_stats.setdefault(int(_pause_s // 3600), _new_hour_row())
+            _row['pauses'] += 1
 
     _detail_rows = [[
         'Hourly\ntime', 'Beats',
@@ -2232,8 +2435,8 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         'SVE premature', '', '', '', '', '', '', '', 'Pause\n(>2.0s)'
     ], [
         '', '',
-        'Single', 'Couplets', 'Triplets', 'Runs', 'Bigeminy', 'Trigeminy', 'Total', '%',
-        'Single', 'Couplets', 'Triplets', 'Runs', 'Bigeminy', 'Trigeminy', 'Total', '%', ''
+        'Single', 'Couplets', 'Triplets /\nQuadruplets', 'Runs', 'Bigeminy', 'Trigeminy', 'Total', '%',
+        'Single', 'Couplets', 'Triplets /\nQuadruplets', 'Runs', 'Bigeminy', 'Trigeminy', 'Total', '%', ''
     ]]
     _detail_hours = max(1, int(np.ceil(float(summary.get('duration_sec', 0) or 0) / 3600.0)))
     # One row per hour of the recording: row k starts k hours after the
@@ -2282,10 +2485,12 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         _detail_rows.append([
             _hour_label(_hour),
             str(_row.get('beats', 0)),
-            str(_row.get('ve_single', 0)), str(_row.get('ve_couplet', 0)), str(_row.get('ve_triplet', 0)), str(_row.get('ve_run', 0)),
+            str(_row.get('ve_single', 0)), str(_row.get('ve_couplet', 0)),
+            f"{_row.get('ve_triplet', 0)} / {_row.get('ve_quadruplet', 0)}", str(_row.get('ve_run', 0)),
             str(_row.get('ve_bigeminy', 0)), str(_row.get('ve_trigeminy', 0)), str(_ve_count),
             _snapshot_pct(_ve_count, _row.get('beats', 0)),
-            str(_row.get('sve_single', 0)), str(_row.get('sve_couplet', 0)), str(_row.get('sve_triplet', 0)), str(_row.get('sve_run', 0)),
+            str(_row.get('sve_single', 0)), str(_row.get('sve_couplet', 0)),
+            f"{_row.get('sve_triplet', 0)} / {_row.get('sve_quadruplet', 0)}", str(_row.get('sve_run', 0)),
             str(_row.get('sve_bigeminy', 0)), str(_row.get('sve_trigeminy', 0)), str(_sve_count),
             _snapshot_pct(_sve_count, _row.get('beats', 0)),
             str(_row.get('pauses', 0)),
@@ -2295,16 +2500,19 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     # grid reads clearly instead of looking cramped.
     _detail_table = Table(
         _detail_rows,
-        # The whole 180 mm frame: each column is its widest text (header in
-        # 6.2 pt bold, value in 7 pt; the time column's "13:01:08 -" of a
-        # last, partial hour) plus the 1.5 pt side padding, and the 10.8 mm
-        # left over shared equally -- every text has ~0.8 mm clear on each
-        # side. Was 173 mm with "Couplets", "Triplets", "Bigeminy",
-        # "Trigeminy" wider than their columns ("BigeminyTrigeminy" ran
-        # together). 19 columns at a bigger font do not fit a portrait page.
-        colWidths=[12.7*mm, 8.5*mm,
-                   8.2*mm, 11.0*mm, 9.5*mm, 7.1*mm, 11.5*mm, 12.1*mm, 7.1*mm, 8.6*mm,
-                   8.2*mm, 11.0*mm, 9.5*mm, 7.1*mm, 11.5*mm, 12.1*mm, 7.1*mm, 8.6*mm, 8.6*mm],
+        # The 180 mm frame: each column is its widest text (header in 6.2 pt
+        # bold, value in 7 pt; the time column's "13:01:08 -" of a last,
+        # partial hour; "Quadruplets" of the "Triplets / Quadruplets"
+        # header, 12.9 mm) plus the 1.5 pt side padding, the 0.6 mm left
+        # over in the time column -- every text has the padding, ~0.5 mm,
+        # clear on each side. With the Triplets column 9.5 mm ("Triplets"
+        # alone) the other columns had ~0.8 mm. Was 173 mm with "Couplets",
+        # "Triplets", "Bigeminy", "Trigeminy" wider than their columns
+        # ("BigeminyTrigeminy" ran together). 19 columns at a bigger font do
+        # not fit a portrait page.
+        colWidths=[12.8*mm, 7.95*mm,
+                   7.65*mm, 10.45*mm, 13.95*mm, 6.55*mm, 10.9*mm, 11.5*mm, 6.55*mm, 8.05*mm,
+                   7.65*mm, 10.45*mm, 13.95*mm, 6.55*mm, 10.9*mm, 11.5*mm, 6.55*mm, 8.05*mm, 8.05*mm],
         repeatRows=2,
     )
     _detail_table.setStyle(TableStyle([
@@ -2496,7 +2704,47 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         story.append(Paragraph(_xml_escape(_st_conclusion).replace('\n', '<br/>'), body_style))
 
     # -------------------------------------------------------------------------
-    # PAGE 4: HRV TIME DOMAIN REPORT
+    # PAGE 4: HRV SUMMARY REPORT -- a clinical Holter's HRV summary page: the
+    # HRV tab's HRV-TD and HRV-FD charts of the Entire row, the Lorenz plot
+    # and the RR histogram (_generate_hrv_summary_plots), and under them the
+    # Conclusion the doctor wrote in the HRV tab (holter_hrv.hrv_events.json)
+    # -------------------------------------------------------------------------
+    story.append(PageBreak())
+    story.append(Paragraph("HRV SUMMARY REPORT", title_style))
+    story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=4*mm))
+    _hrv_sum_charts = _generate_hrv_summary_plots(session_dir) if summary.get('hrv_source') == 'nn' else None
+    if _hrv_sum_charts:
+        _cells = list(_hrv_sum_charts)
+        _sum_table = Table([_cells[0:2], _cells[2:4]], colWidths=[87.5*mm, 87.5*mm])
+        _sum_table.setStyle(TableStyle([('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                                        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                                        ('GRID', (0, 0), (-1, -1), 0.6, BORDER),
+                                        ('TOPPADDING', (0, 0), (-1, -1), 1),
+                                        ('BOTTOMPADDING', (0, 0), (-1, -1), 1)]))
+        story.append(_sum_table)
+    else:
+        story.append(Paragraph("The HRV summary charts need the recording's analysed beats "
+                               "(this recording is not analysed yet).", body_style))
+    try:
+        from .panels.holter_hrv import load_hrv_conclusion
+        _hrv_conclusion = load_hrv_conclusion(session_dir)
+    except Exception:
+        _hrv_conclusion = ''
+    from xml.sax.saxutils import escape as _xml_escape
+    story.append(Spacer(1, 3*mm))
+    story.append(Paragraph("<b>Conclusion:</b>", body_style))
+    _concl_p = Paragraph(_xml_escape(_hrv_conclusion).replace('\n', '<br/>'), body_style)
+    _concl_h = _concl_p.wrap(175*mm - 8*mm, 1000*mm)[1]
+    _concl_table = Table([[_concl_p]], colWidths=[175*mm], rowHeights=[max(26*mm, _concl_h + 6*mm)])
+    _concl_table.setStyle(TableStyle([('BOX', (0, 0), (-1, -1), 0.6, BORDER),
+                                      ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                                      ('LEFTPADDING', (0, 0), (-1, -1), 4*mm),
+                                      ('RIGHTPADDING', (0, 0), (-1, -1), 4*mm),
+                                      ('TOPPADDING', (0, 0), (-1, -1), 3*mm)]))
+    story.append(_concl_table)
+
+    # -------------------------------------------------------------------------
+    # PAGE 5: HRV TIME DOMAIN REPORT
     # -------------------------------------------------------------------------
     story.append(PageBreak())
     story.append(Paragraph("HRV TIME DOMAIN REPORT", title_style))
@@ -2513,9 +2761,26 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     # Keep the report tables readable: the full ISO timestamp is too long
     # for the compact "Start at" column used by the reference layout.
     _hrv_start_display = str(st_time_str).split()[-1] if st_time_str else '--'
-    _hrv_plot_path = _generate_hrv_rr_plot(session_dir, _report_metrics)
-    if _hrv_plot_path and os.path.exists(_hrv_plot_path):
-        story.append(Image(_hrv_plot_path, width=78*mm, height=52*mm))
+    # the NN histogram of each day (clinical Holter / HRV tab), two side by
+    # side; the live worker's RR chart only without saved beats
+    _nn_hists = _generate_nn_histogram_plots(session_dir) if summary.get('hrv_source') == 'nn' else None
+    if _nn_hists:
+        _cells = [ch for _, ch in _nn_hists]
+        _grid = [_cells[i:i + 2] for i in range(0, len(_cells), 2)]
+        if _grid:
+            if len(_grid[-1]) == 1 and len(_cells) > 1:
+                _grid[-1].append('')
+            _hist_table = Table(_grid, colWidths=[68*mm] * len(_grid[0]))
+            _hist_table.setStyle(TableStyle([('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                                             ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                                             ('BOX', (0, 0), (-1, -1), 0, colors.white),
+                                             ('TOPPADDING', (0, 0), (-1, -1), 0),
+                                             ('BOTTOMPADDING', (0, 0), (-1, -1), 2)]))
+            story.append(_hist_table)
+    else:
+        _hrv_plot_path = _generate_hrv_rr_plot(session_dir, _report_metrics)
+        if _hrv_plot_path and os.path.exists(_hrv_plot_path):
+            story.append(Image(_hrv_plot_path, width=78*mm, height=52*mm))
     _nn_rows = _nn_hrv_period_rows(session_dir, summary) if summary.get('hrv_source') == 'nn' else None
     _hrv_time_rows = [[
         'Type', 'Start at', 'Duration', 'NNs', 'Mean NN\nms', 'SDNN\nms',
@@ -2557,7 +2822,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     story.append(_hrv_time_table)
 
     # -------------------------------------------------------------------------
-    # PAGE 5: HRV FREQUENCY DOMAIN REPORT
+    # PAGE 6: HRV FREQUENCY DOMAIN REPORT
     # -------------------------------------------------------------------------
     story.append(PageBreak())
     story.append(Paragraph("HRV FREQUENCY DOMAIN REPORT", title_style))
@@ -2610,7 +2875,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     ]))
     story.append(_hrv_freq_table)
 
-    # Numerical summary is intentionally a separate page (page 6).
+    # Numerical summary is intentionally a separate page (page 7).
     story.append(PageBreak())
     
     # =========================================================================
@@ -3113,10 +3378,473 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     return output_path
 
 
-#    Helper functions                                                             
+#    Helper functions
+
+def _generate_nn_histogram_plots(session_dir: str) -> Optional[list]:
+    """The HRV TIME DOMAIN page's NN histograms, as a clinical Holter prints
+    them (and the HRV tab draws them, panels.holter_hrv.NNHistogramCanvas):
+    one per calendar day of the recording (D1, D2 ... of _nn_hrv_periods),
+    from the NN intervals of that day (holter_hrv.recording_nn: normal beats
+    of sinus rhythm, 20% rule), 0 - 2.0 s on fixed 1/128 s bins (the bins
+    TRIIDX is counted on, hrv_figures 'hist'), the period's date and clock
+    time as the title, and under it NNs / Mean NN / TRIIDX / SDNN / SDANN /
+    SDNNIDX / rMSSD / pNN50 of that day. [(name, chart)] -- _HrvChart, drawn
+    by the report in its own Helvetica, made on every report (the chart
+    always matches the numbers); None without saved beats -- the page then
+    keeps the live worker's chart (_generate_hrv_rr_plot).
+    Was _generate_hrv_rr_plot for every recording: every RR of the live 5 s
+    chunks (PVC, SVT, AF ... -- 2735 RR on "Full test new", its tallest bar
+    1527 SVT beats at 0.25-0.33 s, where there is no NN), 30 automatic bins,
+    "D1" with no date, and an image kept until metrics.jsonl changed (still
+    the 2026-11-28 one after the HRV changes of 2026-12-04)."""
+    got = _nn_hrv_periods(session_dir)
+    if got is None:
+        return None
+    nn, t0, dur, periods = got
+    try:
+        from .panels.holter_hrv import hrv_figures
+    except Exception as exc:
+        print(f"[HolterReport] NN histogram unavailable: {exc}")
+        return None
+    days = [p for p in periods if p[0].startswith('D')] or [p for p in periods if p[0] == 'Entire']
+    out = []
+    for name, a, b in days:
+        try:
+            out.append((name, _nn_histogram_chart(hrv_figures(nn, a, b), name, _hrv_period_span(t0, a, b))))
+        except Exception as exc:
+            print(f"[HolterReport] NN histogram {name} error: {exc}")
+    return out or None
+
+
+def _hrv_period_span(t0: float, a: float, b: float) -> str:
+    """A period's title line on the HRV charts: its start and end date and
+    clock time ("11-28 15:04~11-28 15:35"), the time from the recording's
+    start without a start time."""
+    from datetime import datetime as _dt
+    if t0 > 0:
+        return (f"{_dt.fromtimestamp(t0 + a).strftime('%m-%d %H:%M')}~"
+                f"{_dt.fromtimestamp(t0 + b).strftime('%m-%d %H:%M')}")
+    return f"{_grid_hms_static(a)}~{_grid_hms_static(b)}"
+
+
+# ---------------------------------------------------------------------------
+# HRV charts -- the HRV SUMMARY page's four and the HRV TIME DOMAIN page's day
+# histograms -- drawn by the report itself (_HrvChart, a reportlab
+# flowable), so every word on them is the report's own Helvetica, the same
+# as the ST Event list (2026-12-07, the user: "Helvetica hi rakho, same"):
+# the title Helvetica-Bold 10 pt teal (the pages' h2 headings, "ST Event
+# list"), the figures' labels Helvetica-Bold 7.5 pt and their values
+# Helvetica 7.5 pt black (the ST Event list's header and rows), the period,
+# tick labels, axis names and the key Helvetica 7.5 pt black. Bars, the
+# spectrum, lines and frame are drawn as lines too; only the Lorenz plot's
+# points (tens of thousands) are a picture, with no text in it. Before (the
+# same day): a matplotlib PNG each -- serif, then Arial; a picture cannot
+# use the PDF's Helvetica.
+# ---------------------------------------------------------------------------
+try:
+    from reportlab.platypus.flowables import Flowable as _Flowable
+except Exception:                  # no reportlab: the text report, no charts
+    _Flowable = object
+
+_HRV_TD_PAGE_MM = (64.0, 73.0)     # the HRV TIME DOMAIN page's day histograms, as printed
+_HRV_SUMMARY_MM = (84.0, 96.0)     # the HRV SUMMARY page's four charts, as printed
+_HRV_FONT, _HRV_FONT_BOLD = 'Helvetica', 'Helvetica-Bold'
+_HRV_FS = 7.5                      # the ST Event list's text size
+_HRV_TITLE_FS = 10.0               # h2_style ("ST Event list")
+_HRV_TITLE_COLOR = '#197C86'       # the report's TEAL
+_HRV_TOP_PT = 28.0                 # the title and the period above the plot
+_HRV_ROW_PT = 10.0                 # one line of figures
+_HRV_MARGIN_PT = 4.0
+_HRV_RR_AXIS_MS = (200.0, 3000.0)  # the Lorenz / RR histogram axes, ms (holter_hrv's NN range)
+
+
+def _hrv_ticks(top: float, integer: bool = True) -> list:
+    """[(value, label)] of an axis from 0 to `top`: at most 6 round values
+    (matplotlib's MaxNLocator, the steps the charts had)."""
+    from matplotlib.ticker import MaxNLocator
+    vals = MaxNLocator(5, integer=integer).tick_values(0.0, float(top))
+    out = []
+    for v in vals:
+        if -1e-9 <= v <= top * (1 + 1e-9):
+            out.append((float(v), str(int(round(v))) if integer else f"{v:g}"))
+    return out
+
+
+class _HrvChart(_Flowable):
+    """One HRV chart, drawn on the report's page in its Helvetica (see the
+    note above): the title and the period on top, the plot (frame, ticks
+    outward, tick labels, axis names), and the figures under it -- columns
+    of (label, value), "Label: value" with the label bold. The plot's
+    content is set on the object before it is drawn: bars, a filled curve,
+    dashed band edges with their names, grey lines, points (a picture),
+    a note in the middle."""
+
+    def __init__(self, size_mm, title: str, span: str, figures=None, legend=None):
+        super().__init__()
+        self.width, self.height = size_mm[0] * 72.0 / 25.4, size_mm[1] * 72.0 / 25.4
+        self.title, self.span = title, span
+        self.figures = [list(c) for c in (figures or [])]
+        self.legend = legend               # [(colour, text)]: the key under the plot
+        self.xlim, self.ylim = (0.0, 1.0), (0.0, 1.0)
+        self.xticks, self.yticks = [], []  # [(value, label)]
+        self.xlabel, self.xlabel_right, self.ylabel = None, False, None
+        self.square = False
+        self.bars = None                   # (lefts, width, heights)
+        self.curve = None                  # (xs, ys): filled grey, black line
+        self.vlines = []                   # (x, name of the band to its left or None)
+        self.bands = []                    # (x centre, name): written at the plot's top
+        self.lines = []                    # ((x0, y0), (x1, y1)) grey
+        self.points = None                 # [(xs, ys, colour)]: drawn as a picture
+        self.note = None                   # text in the middle of the plot
+
+    def wrap(self, avail_w, avail_h):
+        return self.width, self.height
+
+    # -- layout ---------------------------------------------------------------
+    @staticmethod
+    def _sw(text, bold=False, size=_HRV_FS):
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+        return stringWidth(str(text), _HRV_FONT_BOLD if bold else _HRV_FONT, size)
+
+    def _figure_columns(self):
+        """(columns, x of each column): the given columns in equal shares of
+        the width when they fit, else spread by their width (>= 6 pt apart),
+        else the same figures in two columns -- the text stays 7.5 pt."""
+        avail = self.width - 2 * _HRV_MARGIN_PT
+
+        def width(col):
+            return max((self._sw(f"{l}:", True) + 2.5 + self._sw(v) for l, v in col), default=0.0)
+
+        tries = [self.figures]
+        flat = [it for c in self.figures for it in c]
+        if len(self.figures) > 2 and flat:
+            half = (len(flat) + 1) // 2
+            tries.append([flat[:half], flat[half:]])
+        for cols in tries:
+            ws = [width(c) for c in cols]
+            share = avail / len(cols)
+            if all(w <= share - 4.0 for w in ws):
+                return cols, [_HRV_MARGIN_PT + k * share for k in range(len(cols))]
+            gap = (avail - sum(ws)) / max(1, len(cols) - 1)
+            if gap >= 6.0 or cols is tries[-1]:
+                xs, x = [], _HRV_MARGIN_PT
+                for w in ws:
+                    xs.append(x)
+                    x += w + max(gap, 6.0)
+                return cols, xs
+        return [], []
+
+    def _layout(self):
+        cols, col_x = self._figure_columns() if self.figures else ([], [])
+        n_rows = max((len(c) for c in cols), default=0) + (1 if self.legend else 0)
+        bottom = _HRV_MARGIN_PT + n_rows * _HRV_ROW_PT + 3.0 + 4.0 + _HRV_FS + (_HRV_FS + 2.0 if self.xlabel else 0.0)
+        y_lab_w = max((self._sw(t) for _, t in self.yticks), default=0.0)
+        left = _HRV_MARGIN_PT + (_HRV_FS + 3.0 if self.ylabel else 0.0) + y_lab_w + 4.0
+        right = self.width - 10.0
+        top = self.height - _HRV_TOP_PT
+        if self.square:
+            side = min(right - left, top - bottom)
+            left += (right - left - side) / 2.0
+            right, bottom = left + side, top - side
+        return (left, bottom, right, top), cols, col_x, n_rows
+
+    # -- drawing --------------------------------------------------------------
+    def draw(self):
+        from reportlab.lib import colors
+        c = self.canv
+        black = colors.black
+        (x0, y0, x1, y1), cols, col_x, n_rows = self._layout()
+        (xa, xb), (ya, yb) = self.xlim, self.ylim
+
+        def px(x):
+            return x0 + (float(x) - xa) / (xb - xa) * (x1 - x0)
+
+        def py(y):
+            return y0 + (float(y) - ya) / (yb - ya) * (y1 - y0)
+
+        # title and period
+        c.setFillColor(colors.HexColor(_HRV_TITLE_COLOR))
+        c.setFont(_HRV_FONT_BOLD, _HRV_TITLE_FS)
+        c.drawCentredString(self.width / 2.0, self.height - 10.0, self.title)
+        c.setFillColor(black)
+        c.setFont(_HRV_FONT, _HRV_FS)
+        if self.span:
+            c.drawCentredString(self.width / 2.0, self.height - 21.0, self.span)
+
+        # the plot's content, clipped to the plot
+        c.saveState()
+        clip = c.beginPath()
+        clip.rect(x0, y0, x1 - x0, y1 - y0)
+        c.clipPath(clip, stroke=0, fill=0)
+        if self.points:
+            self._draw_points(c, x0, y0, x1, y1)
+        if self.bars is not None:
+            lefts, w, heights = self.bars
+            c.setFillColor(black)
+            for lx, h in zip(lefts, heights):
+                if h > 0:
+                    c.rect(px(lx), y0, max(0.3, px(lx + w) - px(lx)), py(h) - y0, stroke=0, fill=1)
+        if self.curve is not None:
+            xs, ys = self.curve
+            if len(xs):
+                path = c.beginPath()
+                path.moveTo(px(xs[0]), y0)
+                for x, y in zip(xs, ys):
+                    path.lineTo(px(x), py(y))
+                path.lineTo(px(xs[-1]), y0)
+                path.close()
+                c.setFillColor(colors.HexColor('#B0B0B0'))
+                c.drawPath(path, stroke=0, fill=1)
+                line = c.beginPath()
+                line.moveTo(px(xs[0]), py(ys[0]))
+                for x, y in zip(xs[1:], ys[1:]):
+                    line.lineTo(px(x), py(y))
+                c.setStrokeColor(black)
+                c.setLineWidth(0.7)
+                c.drawPath(line, stroke=1, fill=0)
+        c.setStrokeColor(colors.HexColor('#707070'))
+        c.setLineWidth(0.5)
+        for (ax_, ay_), (bx_, by_) in self.lines:
+            c.line(px(ax_), py(ay_), px(bx_), py(by_))
+        c.setDash(3, 2)
+        for x in self.vlines:
+            c.line(px(x), y0, px(x), y1)
+        c.setDash()
+        c.restoreState()
+        c.setFillColor(black)
+        c.setFont(_HRV_FONT, _HRV_FS)
+        for xm, name in self.bands:
+            # inside the frame (VLF's band is narrower than its name)
+            c.drawCentredString(max(px(xm), x0 + self._sw(name) / 2.0 + 1.5), y1 - _HRV_FS - 1.5, name)
+        if self.note:
+            c.drawCentredString((x0 + x1) / 2.0, (y0 + y1) / 2.0, self.note)
+
+        # frame, ticks, tick labels, axis names
+        c.setStrokeColor(black)
+        c.setLineWidth(0.7)
+        c.rect(x0, y0, x1 - x0, y1 - y0, stroke=1, fill=0)
+        lab_y = y0 - 4.0 - 0.72 * _HRV_FS
+        for v, t in self.xticks:
+            x = px(v)
+            c.line(x, y0, x, y0 - 2.0)
+            c.drawCentredString(x, lab_y, t)
+        for v, t in self.yticks:
+            y = py(v)
+            c.line(x0, y, x0 - 2.0, y)
+            c.drawRightString(x0 - 4.0, y - 0.36 * _HRV_FS, t)
+        if self.xlabel:
+            ly = lab_y - _HRV_FS - 2.0
+            if self.xlabel_right:
+                c.drawRightString(x1, ly, self.xlabel)
+            else:
+                c.drawCentredString((x0 + x1) / 2.0, ly, self.xlabel)
+        if self.ylabel:
+            y_lab_w = max((self._sw(t) for _, t in self.yticks), default=0.0)
+            c.saveState()
+            c.translate(x0 - 4.0 - y_lab_w - 3.0, (y0 + y1) / 2.0)
+            c.rotate(90)
+            c.drawCentredString(0.0, 0.0, self.ylabel)
+            c.restoreState()
+
+        # the key and the figures under the plot
+        row_y = [_HRV_MARGIN_PT + (n_rows - r - 1) * _HRV_ROW_PT + 2.5 for r in range(n_rows)]
+        if self.legend:
+            items = [(col, txt, self._sw(txt)) for col, txt in self.legend]
+            total = sum(w + 6.0 for _, _, w in items) + 10.0 * (len(items) - 1)
+            x = (self.width - total) / 2.0
+            y = row_y[-1]
+            for col, txt, w in items:
+                c.setFillColor(colors.HexColor(col))
+                c.circle(x + 1.8, y + 0.36 * _HRV_FS, 1.8, stroke=0, fill=1)
+                c.setFillColor(black)
+                c.drawString(x + 6.0, y, txt)
+                x += w + 6.0 + 10.0
+        for x, col in zip(col_x, cols):
+            for r, (label, value) in enumerate(col):
+                c.setFont(_HRV_FONT_BOLD, _HRV_FS)
+                lab = f"{label}:"
+                c.drawString(x, row_y[r], lab)
+                c.setFont(_HRV_FONT, _HRV_FS)
+                c.drawString(x + self._sw(lab, True) + 2.5, row_y[r], str(value))
+
+    def _draw_points(self, c, x0, y0, x1, y1):
+        """The points as one picture of the plot's size (300 dpi, white
+        ground): tens of thousands of beats as lines would make the PDF
+        heavy. matplotlib draws them, nothing else."""
+        import io
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        from reportlab.lib.utils import ImageReader
+        fig = plt.figure(figsize=((x1 - x0) / 72.0, (y1 - y0) / 72.0), dpi=300)
+        ax = fig.add_axes([0, 0, 1, 1])
+        ax.set_axis_off()
+        ax.set_xlim(*self.xlim)
+        ax.set_ylim(*self.ylim)
+        for xs, ys, col in self.points:
+            if len(xs):
+                ax.scatter(xs, ys, s=1.6, color=col, linewidths=0)
+        buf = io.BytesIO()
+        fig.savefig(buf, format='png', dpi=300, facecolor='white')
+        plt.close(fig)
+        buf.seek(0)
+        c.drawImage(ImageReader(buf), x0, y0, width=x1 - x0, height=y1 - y0)
+
+
+def _nn_histogram_chart(fig_v: dict, title: str, span: str, size_mm=_HRV_TD_PAGE_MM) -> _HrvChart:
+    """One NN histogram (the HRV tab's NNHistogramCanvas): the NN intervals
+    of the period (hrv_figures `fig_v`), 0 - 2.0 s on fixed 1/128 s bins (the
+    bins TRIIDX is counted on, 'hist'), `title` and `span` above it, NNs /
+    Mean NN / TRIIDX / SDNN / SDANN / SDNNIDX / rMSSD / pNN50 under it
+    (TRIIDX to 2 decimals, as the table and the HRV tab). The HRV TIME
+    DOMAIN page's day histograms and the HRV SUMMARY page's HRV-TD Entire."""
+    from .panels.holter_hrv import HIST_MAX_SEC, _TRI_BIN_MS
+    hist = np.asarray(fig_v['hist'], dtype=float)
+
+    def v(key, nd=0, unit='ms'):
+        x = fig_v.get(key)
+        return '--' if x is None else f"{x:.{nd}f}{unit}"
+    ch = _HrvChart(size_mm, title, span, figures=[
+        [('NNs', fig_v['nns']), ('Mean NN', v('mean_nn')), ('TRIIDX', v('triidx', 2, ''))],
+        [('SDNN', v('sdnn')), ('SDANN', v('sdann')), ('SDNNIDX', v('sdnnidx'))],
+        [('rMSSD', v('rmssd')), ('pNN50', v('pnn50', 2, '%'))]])
+    bin_s = _TRI_BIN_MS / 1000.0
+    top = float(hist.max()) if hist.size and hist.max() > 0 else 1.0
+    if hist.size and hist.max() > 0:
+        ch.bars = (np.arange(hist.size) * bin_s, bin_s, hist)
+    ch.xlim, ch.ylim = (0.0, HIST_MAX_SEC), (0.0, top * 1.15)
+    ch.xticks = [(x, f"{x:.1f}") for x in (0.0, 0.4, 0.8, 1.2, 1.6, 2.0)]
+    ch.yticks = _hrv_ticks(top * 1.15)
+    if fig_v['nns'] == 0:
+        ch.note = 'No normal beats in this period'
+    return ch
+
+
+def _psd_chart(fd: dict, title: str, span: str, size_mm=_HRV_SUMMARY_MM) -> _HrvChart:
+    """The power spectrum of the period (the HRV tab's HRV-FD PSDCanvas):
+    hrv_frequency's `fd` -- the 5 min segments' spectra averaged, ms^2/Hz
+    over 0 - 0.5 Hz, the VLF / LF / HF band edges dashed (0.04, 0.15,
+    0.40 Hz) -- and its figures as the HRV-FD tab shows them (Analysis Dur,
+    RRs, Mean NN, Total Power, VLF, LF, HF, LF/HF, LFnu, HFnu). No segment
+    qualifying ('valid' False: the "Data invalid" of the HRV-FD table): the
+    empty axes and "--", as the tab."""
+    from .panels.holter_hrv import PSD_MAX_HZ
+    ok = bool(fd and fd.get('valid'))
+
+    def v(key, nd=1, unit='ms\u00b2'):
+        x = fd.get(key) if ok else None
+        return '--' if x is None else f"{x:.{nd}f}{unit}"
+    ch = _HrvChart(size_mm, title, span, figures=[
+        [('Analysis Dur', _grid_hms_static(fd['analysed_sec']) if fd else '--'),
+         ('RRs', fd['nns'] if ok else '--'), ('Mean NN', v('mean_nn', 0, 'ms')), ('Total Power', v('tp'))],
+        [('VLF', v('vlf')), ('LF', v('lf')), ('HF', v('hf'))],
+        [('LF/HF', v('lf_hf', 2, '')), ('LFnu', v('lfnu', 1, '')), ('HFnu', v('hfnu', 1, ''))]])
+    top = 10.0
+    if ok:
+        freqs, psd = np.asarray(fd['freqs'], dtype=float), np.asarray(fd['psd'], dtype=float)
+        m = freqs <= PSD_MAX_HZ
+        if m.any():
+            ch.curve = (freqs[m], psd[m])
+            top = max(float(psd[m].max()), 1e-9)
+    ch.xlim, ch.ylim = (0.0, PSD_MAX_HZ), (0.0, top * 1.12)
+    ch.xticks = [(x, f"{x:.1f}") for x in (0.0, 0.1, 0.2, 0.3, 0.4, 0.5)]
+    ch.yticks = _hrv_ticks(top * 1.12, integer=False)
+    ch.xlabel, ch.xlabel_right, ch.ylabel = 'Hz', True, 'ms\u00b2/Hz'
+    ch.vlines = [0.04, 0.15, 0.40]
+    ch.bands = [(0.02, 'VLF'), (0.095, 'LF'), (0.275, 'HF')]
+    return ch
+
+
+def _lorenz_chart(points, title: str, span: str, size_mm=_HRV_SUMMARY_MM) -> _HrvChart:
+    """The Lorenz plot (the LORENZ tab's points, lorenz_beats.lorenz_points):
+    each beat n at x = RR(n), y = RR(n+1), 0 - 3000 ms, square; normal beats
+    ('N') black, every other class (V, S, AF, P, X, U) grey on top; the
+    identity line and the lines of equal RR(n) + RR(n+1) every 1000 ms; the
+    key under it. `points` None: the beats are not saved."""
+    hi = _HRV_RR_AXIS_MS[1]
+    ch = _HrvChart(size_mm, title, span,
+                   legend=[('#000000', 'N beats'), ('#8C8C8C', 'Other beats (V, S, AF, P, X, U)')])
+    ch.square = True
+    ch.xlim = ch.ylim = (0.0, hi)
+    ch.xticks = ch.yticks = [(t, str(t)) for t in (0, 500, 1000, 1500, 2000, 2500, 3000)]
+    ch.xlabel, ch.ylabel = 'RR(n) ms', 'RR(n+1) ms'
+    ch.lines = [((0.0, 0.0), (hi, hi))] + [((max(0.0, s - hi), min(hi, s)), (min(hi, s), max(0.0, s - hi)))
+                                          for s in range(1000, int(2 * hi) + 1, 1000)]
+    if points:
+        xs = np.asarray([p[1] for p in points], dtype=float)
+        ys = np.asarray([p[2] for p in points], dtype=float)
+        normal = np.asarray([p[3] == 'N' for p in points], dtype=bool)
+        ch.points = [(xs[normal], ys[normal], '#000000'), (xs[~normal], ys[~normal], '#8C8C8C')]
+    else:
+        ch.note = 'No saved beats'
+    return ch
+
+
+def _rr_histogram_chart(points, title: str, span: str, size_mm=_HRV_SUMMARY_MM) -> _HrvChart:
+    """The RR histogram: RR(n) of every Lorenz point (the same beats, every
+    class), 200 - 3000 ms on 1/128 s bins (as the NN histogram), the count
+    of RRs and their mean under it. `points` None: the beats are not saved."""
+    from .panels.holter_hrv import _TRI_BIN_MS
+    lo, hi = _HRV_RR_AXIS_MS
+    rr = np.asarray([p[1] for p in points or []], dtype=float)
+    ch = _HrvChart(size_mm, title, span, figures=[
+        [('RRs', rr.size)], [('Mean RR', f"{rr.mean():.0f}ms" if rr.size else '--')], []])
+    top = 1.0
+    if rr.size:
+        edges = np.arange(lo, hi + _TRI_BIN_MS, _TRI_BIN_MS)
+        counts, edges = np.histogram(rr, bins=edges)
+        if counts.max() > 0:
+            ch.bars = (edges[:-1], _TRI_BIN_MS, counts)
+            top = float(counts.max())
+    else:
+        ch.note = 'No saved beats'
+    ch.xlim, ch.ylim = (lo, hi), (0.0, top * 1.15)
+    ch.xticks = [(t, str(t)) for t in (200, 600, 1000, 1400, 1800, 2200, 2600, 3000)]
+    ch.yticks = _hrv_ticks(top * 1.15)
+    ch.xlabel, ch.xlabel_right = 'ms', True
+    return ch
+
+
+def _generate_hrv_summary_plots(session_dir: str) -> Optional[list]:
+    """The HRV SUMMARY page's four charts, as a clinical Holter's HRV summary:
+    HRV-TD Entire (the HRV tab's NN histogram and figures of its Entire row,
+    0 s to the recording's end -- the same numbers as the HRV TIME DOMAIN
+    table's Entire row), HRV-FD Entire (the HRV-FD tab's spectrum and
+    figures of its Entire row), the Lorenz plot and the RR histogram (the
+    LORENZ tab's points: the PVC / PAC detector's beats with the doctor's
+    segment labels). [_HrvChart] in that order, made on every report; None
+    without saved beats (the page then says so)."""
+    got = _nn_hrv_periods(session_dir)
+    if got is None:
+        return None
+    nn, t0, dur, _periods = got
+    try:
+        from .panels.holter_hrv import hrv_figures, hrv_frequency
+        from .lorenz_beats import lorenz_points
+    except Exception as exc:
+        print(f"[HolterReport] HRV summary unavailable: {exc}")
+        return None
+    span = _hrv_period_span(t0, 0.0, dur)
+    try:
+        points = lorenz_points(session_dir)
+    except Exception as exc:
+        print(f"[HolterReport] HRV summary Lorenz points: {exc}")
+        points = None
+    try:
+        return [_nn_histogram_chart(hrv_figures(nn, 0.0, dur), 'HRV-TD Entire', span, _HRV_SUMMARY_MM),
+                _psd_chart(hrv_frequency(nn, 0.0, dur), 'HRV-FD Entire', span),
+                _lorenz_chart(points, 'Lorenz Plot', span),
+                _rr_histogram_chart(points, 'RR Histogram', span)]
+    except Exception as exc:
+        print(f"[HolterReport] HRV summary chart error: {exc}")
+        return None
+
 
 def _generate_hrv_rr_plot(session_dir: str, metrics: list) -> str:
-    """Create the compact RR-interval distribution used on the HRV page."""
+    """The HRV page's chart for a recording without saved beats (live, not
+    analysed -- its table then shows the live worker's figures too): every
+    RR of the live 5 s chunks, 30 bins. Analysed recordings get
+    _generate_nn_histogram_plots."""
     try:
         import matplotlib
         matplotlib.use('Agg')
