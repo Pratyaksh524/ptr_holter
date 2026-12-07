@@ -1279,6 +1279,16 @@ def _with_nn_hrv(session_dir, summary: dict) -> dict:
     return summary
 
 
+def _fd_invalid(summary: dict) -> bool:
+    """True when the NN frequency-domain HRV could not be worked out (no 5 min
+    segment with enough normal beats: panels.holter_hrv.hrv_frequency) --
+    its VLF / LF / HF / LF/HF are then printed "--", as the HRV-FD table
+    and page 5 say "Data invalid"; before, page 1, page 7 and the text
+    report printed the summary's 0.0 (E52, 2026-12-07). The live worker's
+    figures (no 'hrv_source' 'nn') are printed as before."""
+    return summary.get('hrv_source') == 'nn' and summary.get('fd_valid') is False
+
+
 def _nn_hrv_period_rows(session_dir, summary: dict) -> Optional[list]:
     """The HRV tab's HRV Event rows for the report's time-domain table:
     Entire, D1, D2 ... (calendar days), Hour (each hour from the start) --
@@ -1856,10 +1866,14 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             ("Triangular Index", f"{_hrv.get('triangular_index', 0):.2f}" if _hrv else "-"),
             # the NN band powers in ms^2 (1 decimal); the live worker's are
             # seconds^2 (e.g. LF 0.022: 3 decimals, 1 showed them as 0.0)
-            ("VLF (ms\u00b2)" if _nn_units else "VLF", f"{_hrv.get('vlf', 0):{'.1f' if _nn_units else '.3f'}}" if _hrv else "-"),
-            ("LF (ms\u00b2)" if _nn_units else "LF", f"{_hrv.get('lf', 0):{'.1f' if _nn_units else '.3f'}}" if _hrv else "-"),
-            ("HF (ms\u00b2)" if _nn_units else "HF", f"{_hrv.get('hf', 0):{'.1f' if _nn_units else '.3f'}}" if _hrv else "-"),
-            ("LF/HF", f"{_hrv.get('lf_hf_ratio', 0):.3f}" if _hrv else "-"),
+            # "--" when the frequency domain could not be worked out (_fd_invalid)
+            ("VLF (ms\u00b2)" if _nn_units else "VLF", "--" if _fd_invalid(summary) else
+             f"{_hrv.get('vlf', 0):{'.1f' if _nn_units else '.3f'}}" if _hrv else "-"),
+            ("LF (ms\u00b2)" if _nn_units else "LF", "--" if _fd_invalid(summary) else
+             f"{_hrv.get('lf', 0):{'.1f' if _nn_units else '.3f'}}" if _hrv else "-"),
+            ("HF (ms\u00b2)" if _nn_units else "HF", "--" if _fd_invalid(summary) else
+             f"{_hrv.get('hf', 0):{'.1f' if _nn_units else '.3f'}}" if _hrv else "-"),
+            ("LF/HF", "--" if _fd_invalid(summary) else f"{_hrv.get('lf_hf_ratio', 0):.3f}" if _hrv else "-"),
         ])
         # four rows, as before (one more would push page 1's last Clinical
         # Impression line onto page 2): Total with the Paced %, the paced
@@ -2743,8 +2757,11 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     lf = summary.get('lf_power', 0)
     hf = summary.get('hf_power', 0)
     lf_hf = summary.get('lf_hf_ratio', 0)
-    # NN band powers in ms^2 (1 decimal), the live worker's in s^2 (3)
+    # NN band powers in ms^2 (1 decimal), the live worker's in s^2 (3);
+    # "--" when the frequency domain could not be worked out (_fd_invalid)
     _pf2, _pu2 = ('.1f', ' ms\u00b2') if summary.get('hrv_source') == 'nn' else ('.3f', '')
+    _fd_none = _fd_invalid(summary)
+    _fd_txt = lambda v: '--' if _fd_none else f"{v:{_pf2}}{_pu2}"
 
     def hrv_status(sdnn):
         if sdnn > 100: return 'Normal', GREEN
@@ -2759,10 +2776,10 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         ['rMSSD',  f"{rmssd:.1f} ms", '>42 ms',   'Normal' if rmssd > 42 else 'Low'],
         ['pNN50',  f"{pnn50:.2f}%",   '>20%',     'Normal' if pnn50 > 20 else 'Low'],
         ['TriIdx', f"{triidx:.2f}",   'Higher is better', '--'],
-        ['VLF',    f"{vlf:{_pf2}}{_pu2}", '0.0033-0.04 Hz',   '--'],
-        ['LF',     f"{lf:{_pf2}}{_pu2}",  '0.04-0.15 Hz',     '--'],
-        ['HF',     f"{hf:{_pf2}}{_pu2}",  '0.15-0.40 Hz',     '--'],
-        ['LF/HF',  f"{lf_hf:.3f}",    'Balance marker',   '--'],
+        ['VLF',    _fd_txt(vlf), '0.0033-0.04 Hz',   '--'],
+        ['LF',     _fd_txt(lf),  '0.04-0.15 Hz',     '--'],
+        ['HF',     _fd_txt(hf),  '0.15-0.40 Hz',     '--'],
+        ['LF/HF',  '--' if _fd_none else f"{lf_hf:.3f}",    'Balance marker',   '--'],
     ]
     hrv_table = Table(hrv_data, colWidths=[40*mm, 35*mm, 35*mm, 30*mm])
     hrv_table.setStyle(TableStyle([
@@ -3224,6 +3241,8 @@ def _generate_text_report(session_dir, patient_info, summary, output_path) -> st
     summary = _with_nn_hrv(session_dir, summary)
     _pw = 'ms2' if summary.get('hrv_source') == 'nn' else 's2'
     _pf = '.1f' if summary.get('hrv_source') == 'nn' else '.3f'
+    # "--" when the frequency domain could not be worked out (_fd_invalid)
+    _fdv = lambda key: '--' if _fd_invalid(summary) else f"{summary.get(key, 0):{_pf}} {_pw}"
     lines = [
         "=" * 60,
         "COMPREHENSIVE ECG ANALYSIS REPORT",
@@ -3244,10 +3263,10 @@ def _generate_text_report(session_dir, patient_info, summary, output_path) -> st
         f"  rMSSD: {summary.get('rmssd',0):.1f} ms",
         f"  pNN50: {summary.get('pnn50',0):.2f}%",
         f"  TriIdx: {summary.get('triidx',0):.2f}",
-        f"  VLF: {summary.get('vlf_power',0):{_pf}} {_pw}",
-        f"  LF: {summary.get('lf_power',0):{_pf}} {_pw}",
-        f"  HF: {summary.get('hf_power',0):{_pf}} {_pw}",
-        f"  LF/HF: {summary.get('lf_hf_ratio',0):.3f}",
+        f"  VLF: {_fdv('vlf_power')}",
+        f"  LF: {_fdv('lf_power')}",
+        f"  HF: {_fdv('hf_power')}",
+        f"  LF/HF: {'--' if _fd_invalid(summary) else format(summary.get('lf_hf_ratio', 0), '.3f')}",
         "",
         "ARRHYTHMIAS",
     ]

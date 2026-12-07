@@ -408,11 +408,12 @@ class HolterInsightPanel(QFrame):
         # _REPORT_CONTENT_VERSION: a change to what the report shows from the
         # same files (2026-12-04: HRV from the NN intervals, holter_hrv; then
         # the clinical beat counts, the NNs of sinus rhythm only, and the
-        # 20% rule) builds every kept preview again once
+        # 20% rule; 2026-12-07: "--" for VLF / LF / HF when the frequency
+        # domain is invalid) builds every kept preview again once
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'hrv-nn-clinical-2026-12-04'
+    _REPORT_CONTENT_VERSION = 'hrv-fd-invalid-2026-12-07'
 
     def _finish_build(self):
         self._building = False
