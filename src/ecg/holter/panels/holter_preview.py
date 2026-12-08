@@ -421,14 +421,14 @@ class HolterInsightPanel(QFrame):
         # no QT in Atrial Flutter frames, there and in the interval
         # statistics, the button clicked or not; 2026-12-08: no QT REPORT
         # QT on a frame whose signal can't be read, its hourly HR from every
-        # readable frame)
+        # readable frame, its boxes' "Leads: Average" for "Channel: Average")
         # builds every kept preview again once.
         # (The Conclusion's own changes need no bump: hrv_events.json is one
         # of the files above; so is qt_dispersion_cache.json.)
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'qt-unreadable-hourly-hr-2026-12-08'
+    _REPORT_CONTENT_VERSION = 'qt-leads-title-2026-12-08'
 
     def _finish_build(self):
         self._building = False

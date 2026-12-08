@@ -14,7 +14,7 @@ that screen: the QT, QTc, QTd and QTcd histograms, each with the share of
 frames over the limits (QT / QTc: ICH E14's 450 / 480 / 500 ms; QTd / QTcd:
 50 / 65 / 100 ms) and its mean, max and min with their time (a click shows
 that frame); under them the trends of the whole recording (heart rate, QT,
-QTc, QTd, QTcd). Chosen at the top: the channel (the mean of the measured
+QTc, QTd, QTcd). Chosen at the top: the leads (the mean of the measured
 leads, or one lead), the heart rate band of the frames in the histograms and
 figures, the QTc formula. Right: the chosen frame's 12 median beats with the
 QRS onset and each lead's T end, so the measurement can be checked; the
@@ -1380,23 +1380,27 @@ class _QtProgressDialog(_TrendProgressDialog):
     page with no saved measurement, gone by itself when the measuring ends
     -- no OK to click, the page then shows the result. ST TENDENCY's
     progress popup (holter_st._TrendProgressDialog: the app's dark style,
-    the bar with "N of M frames of 10 s (x%)", the seconds gone). Its
-    button (or Esc) only hides it: the measuring can't be stopped and goes
-    on, the page's status line keeps its percent."""
+    the bar with "N of M frames of 10 s (x%)", the seconds gone). It only
+    informs (the user, 2026-12-08: no "Run in background" button): no
+    button, Esc does nothing -- it closes when the measuring ends."""
 
     def __init__(self, parent):
         super().__init__(parent, "Every 10 s frame of the recording: the median beats of the 12 leads and "
                                  "each lead's QT (T end by the tangent method). Measured once, then kept "
                                  "for the recording.")
         self._title.setText("Measuring the QT of the 12 leads")
-        self._btn.setText("Run in background")
-        self.cancelled.connect(self.close)
+        self._btn.hide()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            return                      # only information: it closes by itself
+        super().keyPressEvent(event)
 
 
 class _QtDispersionPage(QWidget):
     """QT / QTc / QT dispersion of the recording (qt_dispersion): the four
     histograms with their figures, the trends over the recording, a frame's
-    12 median beats with the T ends. Channel (the average of the measured
+    12 median beats with the T ends. Leads (the average of the measured
     leads or one lead), heart-rate band and QTc formula are chosen at the
     top; the band picks the frames of the histograms and figures (the
     trends show every frame). A frame in Atrial Flutter has no QT
@@ -1444,7 +1448,7 @@ class _QtDispersionPage(QWidget):
         from ..qt_dispersion import FORMULAS
         self._formula_combo.addItems(list(FORMULAS))
         for label, combo, tip in (
-                ("Analysis channel", self._ch_combo, "Average: the mean QT of the measured leads; or one lead"),
+                ("Analysis leads", self._ch_combo, "Average: the mean QT of the measured leads; or one lead"),
                 ("Analysis HR", self._hr_combo, "The frames of the histograms and figures, by their heart rate"),
                 ("QTc formula", self._formula_combo, "Bazett QT/RR^0.5, Fridericia QT/RR^(1/3), "
                                                      "Framingham QT+154(1-RR), Hodges QT+1.75(HR-60)")):

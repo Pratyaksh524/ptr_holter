@@ -3439,36 +3439,17 @@ class HolterFullDisclosureDialog(QDialog):
         # Other options
         add_strip_action = QAction("Add/Print Strip(space)", self)
         menu.addAction(add_strip_action)
-        
-        interval_action = QAction("Interval reanalysis", self)
-        menu.addAction(interval_action)
-        
-        add_afib_action = QAction("Add AFib Evt.", self)
-        menu.addAction(add_afib_action)
-        
-        add_af_action = QAction("Add AF Evt.", self)
-        menu.addAction(add_af_action)
+        # (Interval reanalysis, Add AFib / AF Evt., Set as starting / ending,
+        # equal interval bulkinsert beats: taken out 2026-12-08, the user --
+        # none of them did anything)
         
         menu.addSeparator()
         
-        amplitude_action = QAction("Amplitude Ruler", self)
+        amplitude_action = QAction("Measuring Ruler", self)     # was "Amplitude Ruler" (2026-12-08, the user)
         menu.addAction(amplitude_action)
         
         parallel_action = QAction("Parallel Ruler", self)
         menu.addAction(parallel_action)
-        
-        menu.addSeparator()
-        
-        set_start_action = QAction("Set as starting", self)
-        menu.addAction(set_start_action)
-        
-        set_end_action = QAction("Set as ending", self)
-        menu.addAction(set_end_action)
-        
-        menu.addSeparator()
-        
-        equal_interval_action = QAction("equal interval bulkinsert beats", self)
-        menu.addAction(equal_interval_action)
         
         menu.addSeparator()
         

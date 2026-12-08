@@ -3197,7 +3197,8 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     #    beats) -- the QT, QTc, QTd and QTcd histograms with the page's
     #    figures, then an hourly table (HR, QT, QTc, QTd, QTcd min / average /
     #    max) and its total. The average of the measured leads, Bazett, every
-    #    heart rate: the page's defaults (the boxes' titles name the channel
+    #    heart rate: the page's defaults (the boxes' titles name the leads --
+    #    "Leads: Average", was "Channel: Average" until 2026-12-08, the user --
     #    and the formula; no method note under the title -- the user took it
     #    out, the same day). A frame in Atrial Flutter has no QT (2026-12-08),
     #    nor one whose signal can't be read (qt_dispersion.WHY_UNREADABLE), as
@@ -3229,8 +3230,8 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                 return '@' + _format_system_time(session_dir, float(_sec))
 
             for _key, _label, _spec, _title in (
-                    ('qt', 'QT', QT_HIST, 'QT (Channel: Average)'),
-                    ('qtc', 'QTc', QT_HIST, 'QTc (Channel: Average, Bazett)'),
+                    ('qt', 'QT', QT_HIST, 'QT (Leads: Average)'),
+                    ('qtc', 'QTc', QT_HIST, 'QTc (Leads: Average, Bazett)'),
                     ('qtd', 'QTd', QTD_HIST, 'QTd'),
                     ('qtcd', 'QTcd', QTD_HIST, 'QTcd (Bazett)')):
                 _vals = [(float(v[_key]), float(f[0])) for f, v in _qt_frames if v.get(_key) is not None]

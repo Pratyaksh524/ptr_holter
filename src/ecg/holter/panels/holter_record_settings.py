@@ -441,32 +441,8 @@ class HolterRecordSettingsPanel(QWidget):
             self._invert_checks[lead].toggled.connect(self._on_individual_invert_toggled)
 
         layout.addWidget(group_gain)
-
-        # 2. Full disclosure settings Group
-        group_fd = QGroupBox("Full disclosure settings")
-        group_fd.setStyleSheet(self._group_style())
-        grid_fd = QGridLayout(group_fd)
-        grid_fd.setContentsMargins(14, 16, 14, 14)
-        grid_fd.setHorizontalSpacing(14)
-        grid_fd.setVerticalSpacing(10)
-
-        lbl_width = QLabel("Strip line width")
-        lbl_width.setStyleSheet(f"color: {UI_TEXT}; font-size: 12px;")
-        grid_fd.addWidget(lbl_width, 0, 0)
-
-        self._combo_width = QComboBox()
-        self._combo_width.addItems(["10", "14", "20", "30"])
-        self._combo_width.setCurrentText("14")
-        self._combo_width.setFixedWidth(80)
-        self._combo_width.setStyleSheet(_rs_input_style())
-        grid_fd.addWidget(self._combo_width, 0, 1)
-
-        lbl_sec = QLabel("s")
-        lbl_sec.setStyleSheet(f"color: {UI_MUTED}; font-size: 12px;")
-        grid_fd.addWidget(lbl_sec, 0, 2)
-        grid_fd.setColumnStretch(3, 1)
-
-        layout.addWidget(group_fd)
+        # (the "Full disclosure settings" group -- Strip line width 10 / 14 /
+        # 20 / 30 s -- taken out 2026-12-08, the user; nothing read its value)
         layout.addStretch(1)
 
         scroll.setWidget(container)
@@ -1002,24 +978,16 @@ class HolterRecordSettingsPanel(QWidget):
         td_card_lay.addLayout(td_body)
         layout.addWidget(td_card)
 
-        # Default button (bottom right, matching reference)
-        btn_default_row = QHBoxLayout()
-        btn_default_row.addStretch(1)
-        btn_hrv_default = QPushButton("Default")
-        btn_hrv_default.setStyleSheet(_style_btn())
-        btn_hrv_default.setCursor(Qt.PointingHandCursor)
-        btn_hrv_default.setFixedWidth(100)
-        btn_hrv_default.setFixedHeight(30)
-        btn_hrv_default.clicked.connect(self._on_hrv_default_clicked)
-        btn_default_row.addWidget(btn_hrv_default)
-        layout.addLayout(btn_default_row)
-
+        # (its own Default button taken out 2026-12-08, the user: the
+        # page's Reset resets these too, _on_hrv_default_clicked)
         layout.addStretch(1)
         scroll.setWidget(container)
         return scroll
 
     def _on_hrv_default_clicked(self):
-        """Reset HRV settings to defaults."""
+        """Reset HRV settings to defaults -- from the page's Reset
+        (_on_reset_clicked); the HRV page's own Default button was taken out
+        2026-12-08 (the user)."""
         self._combo_hrv_mode.setCurrentText("AR")
         self._spin_fd_min_rri.setValue(300)
         self._spin_fd_max_rri.setValue(3000)
@@ -1074,7 +1042,6 @@ class HolterRecordSettingsPanel(QWidget):
         return {
             "lead_gains": lead_gains,
             "lead_inverts": lead_inverts,
-            "strip_width_sec": int(self._combo_width.currentText()),
             "pause_sec": self._spin_pause.value(),
             "atrial_prematurity_pct": self._spin_atrial_prem.value(),
             "atrial_tach_hr_bpm": self._spin_atrial_tach_hr.value(),
@@ -1109,8 +1076,6 @@ class HolterRecordSettingsPanel(QWidget):
         # the "All leads" invert too: left ticked, every lead stayed inverted
         # after "Settings have been reset to default values"
         self._invert_checks["All"].setChecked(False)
-
-        self._combo_width.setCurrentText("14")
 
         # Reset arrhythmia params
         self._spin_pause.setValue(2.0)
