@@ -23,7 +23,10 @@ a clinical Holter counts (2026-12-04, the user's choice):
          15:04:51, 1520 of them in the total as N too)
   U      unidentified: a complex whose QRS could not be read (detector 'Q')
          or any beat inside an auto "Unidentified" segment (muscle noise,
-         a test signal, a lead off) -- the Unidentified label has these
+         a test signal, a lead off) -- the Unidentified label has these.
+         The detector calls a beat there 'N' when its shape is the
+         dominant beat's (since 2026-12-08, for the HRV NN run); here it
+         is still U
   V      a PVC (detector 'V') or a beat of an auto Ventricular Tachycardia
          -- every beat of a VT run is a ventricular beat
   S      a PAC (detector 'S') or a beat of an auto SVT segment -- every beat

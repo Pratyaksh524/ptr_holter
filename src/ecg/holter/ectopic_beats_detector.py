@@ -68,12 +68,16 @@ V V V V as a run instead of N N V N N V (trigeminy).
     auto Ventricular Tachycardia segment (the old ones are kept when
     nothing else is there).
   - Beats inside an auto segment where no QRS can be trusted (Ventricular
-    Fibrillation, Asystole, Artifact, Unidentified -- not a mains 50 / 60 Hz
-    Artifact, see _blocks_qrs), with fewer than
+    Fibrillation, Asystole, Artifact -- not a mains 50 / 60 Hz Artifact,
+    see _blocks_qrs), with fewer than
     MIN_SHAPE_LEADS usable leads, or (when not V) with no QRS bounds get
     'Q' (not classified), and so does a spike: narrower than MIN_QRS_MS,
     unlike the dominant beat, splitting one normal cycle in two (an
     artifact, not a beat). Everything else not V is 'N'.
+  - Beats inside an auto Unidentified segment (NORMAL_ONLY_SEGMENTS) are
+    judged one by one but can only be 'N' -- QRS bounds measured and the
+    shape like the dominant beat (>= SHAPE_SAME_CORR) -- else 'Q'; never
+    V / S, and nothing is learnt from them (template, normal RR, P wave).
   - A narrow R peak < POST_V_MIN_RR_MS after a V is that PVC's T wave: it
     is not returned, and the next beat's RR is measured from the V (when
     the repeat test turns that V back to N, it is returned as 'Q').
@@ -176,6 +180,24 @@ NORMAL_RR_MIN_FRACTION = 0.88    # RRs used for the running normal RR
 NORMAL_RR_MAX_FRACTION = 1.30
 
 NO_QRS_SEGMENTS = ('Ventricular Fibrillation', 'Asystole', 'Artifact', 'Unidentified')
+# Of those, the segments whose beats are still compared with the dominant
+# beat one by one, and called 'N' when the QRS is measured and its shape is
+# like the dominant beat's (>= SHAPE_SAME_CORR), else 'Q' -- never V / S
+# (2026-12-08, the user). Unidentified is muscle / motion noise over a beat
+# that is often still readable: on a human recording (2026-10-29_16-36-56)
+# all 625 of its beats were 'Q', the NN run broke at each, and no 5 min HRV
+# frequency piece had enough NNs. Calling them N only when they look like
+# the dominant beat: 306 of 625 back as N, nothing changed outside the
+# segments but 2 beats at their edges, the HRV frequency figures valid
+# there (2 pieces). INCART (55 records with Unidentified, cardiologist
+# beats): 15028 beats there correctly N, 92 PVCs (of 1882) called N, PVC
+# Se / +P unchanged (70.0% / 99.6%), 7 labels changed outside the segments;
+# MIT-BIH (15 records): 281 correctly N, no PVC called N. Letting the full
+# PVC / PAC test run there instead gave 193 false PVCs on INCART (41
+# before) and 424 PVCs called N: noise is no place to call a beat ectopic.
+# Their beats still restart the template after the segment and are never
+# learnt from (blocked()).
+NORMAL_ONLY_SEGMENTS = ('Unidentified',)
 # Where no PVC is looked for. Flutter is atrial-rate bound and regular, so a
 # beat is never "premature" in it: after a rate step (100 -> 150 bpm,
 # 2026-11-16_12-09-16 at 12:11:41) every beat is premature against the running
@@ -243,8 +265,9 @@ def _cache_key(path: Optional[str]) -> Optional[str]:
 
 def _blocks_qrs(seg) -> bool:
     """True when auto segment `seg` is one whose beats get 'Q' (no QRS
-    trusted): a NO_QRS_SEGMENTS label -- except a mains (50 / 60 Hz)
-    Artifact. That one only marks interference at one frequency; this
+    trusted; in a NORMAL_ONLY_SEGMENTS one 'N' or 'Q', see _detect_uncached)
+    and are never learnt from: a NO_QRS_SEGMENTS label -- except a mains
+    (50 / 60 Hz) Artifact. That one only marks interference at one frequency; this
     module's filters (the preprocessing's 50 Hz notch + a 60 Hz notch) take
     it out and the QRS under it reads as usual. Blocking it hid every PVC /
     PAC under the interference: a recording with 50 / 60 Hz switched on
@@ -1648,6 +1671,15 @@ def _detect_uncached(reader, segments) -> List[Dict[str, Any]]:
     def blocked(ts):
         return any(s <= ts < e for s, e in no_qrs)
 
+    # Beats only recovered as N (NORMAL_ONLY_SEGMENTS): blocked() too, so
+    # they are never learnt from and the template restarts after them.
+    normal_only = [(float(x['start_sec']), float(x['end_sec'])) for x in (segments or [])
+                   if str(x.get('label', '')) in NORMAL_ONLY_SEGMENTS
+                   and x.get('start_sec') is not None and x.get('end_sec') is not None]
+
+    def in_normal_only(ts):
+        return any(s_ <= ts < e_ for s_, e_ in normal_only)
+
     def start(k0):
         """Template and normal RR learnt from the beats from feats[k0] on,
         up to the next restart point: the medoid of the first
@@ -1767,7 +1799,7 @@ def _detect_uncached(reader, segments) -> List[Dict[str, Any]]:
         corrs.append(None)
         pcorrs.append(None)
         nrrs.append(None)
-        if blocked(ts) or template is None:
+        if (blocked(ts) and not in_normal_only(ts)) or template is None:
             beat['label'] = 'Q'
             prev_label = 'Q'
             last_judged = None
@@ -1785,6 +1817,20 @@ def _detect_uncached(reader, segments) -> List[Dict[str, Any]]:
             beat['label'] = 'Q'
             prev_label = 'Q'
             pending = []
+            continue
+        # Inside Unidentified (NORMAL_ONLY_SEGMENTS): N when the QRS was
+        # measured and the shape is the dominant beat's, else Q -- no PVC
+        # test, no template / normal RR update, no V run carried over.
+        if in_normal_only(ts):
+            if qrs is not None and corr >= SHAPE_SAME_CORR:
+                beat['label'] = 'N'
+                prev_label = 'N'
+            else:
+                beat['label'] = 'Q'
+                prev_label = 'Q'
+                last_judged = None
+            pending = []
+            run = []
             continue
         normal_rr = float(np.median(ref_rr)) if len(ref_rr) >= 2 else None
         nrrs[-1] = normal_rr
@@ -2072,4 +2118,9 @@ def _detect_uncached(reader, segments) -> List[Dict[str, Any]]:
         if b.pop('_not_beat', False) and result and result[-1]['label'] == 'V':
             continue
         result.append(b)
+    # No ectopic beat is called inside Unidentified (NORMAL_ONLY_SEGMENTS):
+    # an S the PAC pass gave one of its N beats is 'Q'.
+    for b in result:
+        if b['label'] in ('V', 'S') and in_normal_only(b['timestamp']):
+            b['label'] = 'Q'
     return result

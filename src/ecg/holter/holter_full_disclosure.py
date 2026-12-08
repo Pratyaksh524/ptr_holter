@@ -3445,10 +3445,16 @@ class HolterFullDisclosureDialog(QDialog):
         
         menu.addSeparator()
         
-        amplitude_action = QAction("Measuring Ruler", self)     # was "Amplitude Ruler" (2026-12-08, the user)
+        # The two rulers do what the bottom bar's "Measuring Ruler" /
+        # "Parallel Ruler" buttons do (2026-12-08, the user): the same
+        # _set_tool_mode -- the button lights up, picking the active one
+        # again turns it off.
+        amplitude_action = QAction("Measuring Ruler", self)
+        amplitude_action.triggered.connect(lambda _=False: self._set_tool_mode(TOOL_RULER, self.btn_ruler))
         menu.addAction(amplitude_action)
         
         parallel_action = QAction("Parallel Ruler", self)
+        parallel_action.triggered.connect(lambda _=False: self._set_tool_mode(TOOL_CALIPER, self.btn_caliper))
         menu.addAction(parallel_action)
         
         menu.addSeparator()

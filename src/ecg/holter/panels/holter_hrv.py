@@ -18,7 +18,9 @@ The figures are time-domain HRV (Task Force of the ESC / NASPE, 1996) from
 the PVC / PAC detector's beats (ectopic_beats_detector, the beats every
 other tab shows): an NN interval is the RR between two consecutive normal
 ('N') beats of sinus rhythm -- a PVC / PAC / paced beat ends the NN run on
-both sides, a beat with no trusted QRS ('Q': Artifact / Unidentified) too,
+both sides, a beat with no trusted QRS ('Q': Artifact; inside Unidentified
+a beat unlike the dominant beat -- one like it is 'N' there since
+2026-12-08 and counts) too,
 and so does a beat inside an AF / Atrial Flutter / SVT / VT / VFib /
 3rd degree AV block segment (NOT_SINUS_LABELS) -- kept when _NN_MIN_MS <=
 NN <= _NN_MAX_MS and it passes the 20% rule (_drop_sudden_changes: the
