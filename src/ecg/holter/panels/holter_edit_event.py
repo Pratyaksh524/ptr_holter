@@ -108,7 +108,7 @@ class HolterEditEventPanel(QWidget):
         left_layout.setContentsMargins(10, 10, 10, 10)
         left_layout.setSpacing(8)
         ev_head = QHBoxLayout()
-        ev_title = QLabel("Event List")
+        ev_title = QLabel("Edit PAC/PVC Events")
         ev_title.setStyleSheet(_card_title_style())
         ev_head.addWidget(ev_title)
         ev_head.addStretch(1)
@@ -136,7 +136,7 @@ class HolterEditEventPanel(QWidget):
         ev_head.addWidget(self._ev_count_badge)
         left_layout.addLayout(ev_head)
 
-        cols = ["Event name", "Start Time", "Chan.", "Print Len.", "Source", "Conf."]
+        cols = ["Event name", "Start Time", "Chan.", "Source"]      # Print Len. / Conf. removed 2026-12-07 (user)
         self._ev_table = QTableWidget(0, len(cols))
         self._ev_table.setHorizontalHeaderLabels(cols)
         # Event name takes the spare width; the short columns fit their text.
@@ -331,12 +331,8 @@ class HolterEditEventPanel(QWidget):
                 selection-background-color:#1E3A5F; selection-color:{UI_TEXT}; outline:none;
             }}
         """)
-        self._annot_conf = QDoubleSpinBox()
-        self._annot_conf.setRange(0.0, 1.0)
-        self._annot_conf.setSingleStep(0.05)
-        self._annot_conf.setDecimals(2)
-        self._annot_conf.setValue(0.0)
-        self._annot_conf.setStyleSheet(f"QDoubleSpinBox{{{_EE_INPUT_CSS}}} QDoubleSpinBox:focus{{border:1px solid {UI_ACCENT};}}")
+        # (the Confidence box was removed 2026-12-07, the user: the list's
+        # confidence was always 1.00 and nothing read the value)
         self._annot_editor = QTextEdit()
         self._annot_editor.setPlaceholderText("Optional note or reviewer context")
         self._annot_editor.setFixedHeight(64)
@@ -349,7 +345,7 @@ class HolterEditEventPanel(QWidget):
         # Fields in two columns: (label, field) pairs side by side.
         for i, (text, field) in enumerate([
             ("Beat ID:", self._annot_event_id), ("Auto label:", self._annot_auto),
-            ("Clinician label:", self._annot_clin), ("Confidence:", self._annot_conf),
+            ("Clinician label:", self._annot_clin),
         ]):
             r, c = divmod(i, 2)
             annot_lbl = QLabel(text)
@@ -360,7 +356,7 @@ class HolterEditEventPanel(QWidget):
         annot_layout.setColumnStretch(1, 1)
         annot_layout.setColumnStretch(3, 1)
         # Fields may narrow on a small screen instead of widening the card.
-        for field in (self._annot_event_id, self._annot_auto, self._annot_clin, self._annot_conf):
+        for field in (self._annot_event_id, self._annot_auto, self._annot_clin):
             field.setMinimumWidth(70)
             field.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._annot_editor.setMinimumWidth(100)
@@ -406,7 +402,7 @@ class HolterEditEventPanel(QWidget):
             source = str(ev.get("source", "analysis"))
             conf = float(ev.get("confidence", 0.0) or 0.0)
             t_str = _format_system_time(self._session_dir, ev['timestamp'])
-            for j, val in enumerate([ev['label'], t_str, "12", "7s", source, f"{conf:.2f}"]):
+            for j, val in enumerate([ev['label'], t_str, "12", source]):
                 item = QTableWidgetItem(val)
                 # name and time in full colour; the per-row constants muted
                 item.setForeground(QColor(UI_TEXT if j < 2 else UI_MUTED))
@@ -450,7 +446,6 @@ class HolterEditEventPanel(QWidget):
                 # kept the previous event's choice (it went into that annotation)
                 clin = self._annot_clin.findText(str(payload.get("clinician_label", "")))
                 self._annot_clin.setCurrentIndex(clin if clin >= 0 else 0)
-                self._annot_conf.setValue(float(payload.get("confidence", 0.0) or 0.0))
                 t_sec = float(payload.get('timestamp', 0.0) or 0.0)
                 self._annot_editor.setPlainText(
                     f"Source: {payload.get('source', '')}\n"
@@ -565,7 +560,6 @@ class HolterEditEventPanel(QWidget):
             "beat_id": beat_id,
             "auto_label": self._annot_auto.text().strip(),
             "clinician_label": self._annot_clin.currentText().strip() or self._annot_auto.text().strip(),
-            "confidence": float(self._annot_conf.value()),
             "edited_by": "clinician",
             "timestamp": float(self._selected_payload.get("timestamp", self._events[0].get("timestamp", 0.0) if self._events else 0.0)),
             "note": self._annot_editor.toPlainText().strip(),

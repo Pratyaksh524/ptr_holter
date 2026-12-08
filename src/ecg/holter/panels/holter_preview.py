@@ -414,14 +414,17 @@ class HolterInsightPanel(QFrame):
         # Longest V / SV run (3+ beats > 100 bpm, its rate and time), and a
         # VT / SVT run no longer cut by unreadable beats inside its segment,
         # and cut where it slows to under 100 bpm; the HRV SUMMARY REPORT
-        # page before HRV TIME DOMAIN with the HRV tab's Conclusion, and the
-        # HRV charts' text in the report's own Helvetica) builds
-        # every kept preview again once. (The Conclusion's own changes need
-        # no bump: hrv_events.json is one of the files above.)
+        # page before HRV TIME DOMAIN with the HRV tab's Conclusion, the
+        # HRV charts' text in the report's own Helvetica, the QT REPORT
+        # page before Full Disclosure, then its QTs read with the Full
+        # Disclosure strip's mains notches and its method note taken out)
+        # builds every kept preview again once.
+        # (The Conclusion's own changes need no bump: hrv_events.json is one
+        # of the files above; so is qt_dispersion_cache.json.)
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'hrv-charts-helvetica-2026-12-07'
+    _REPORT_CONTENT_VERSION = 'qt-report-no-note-2026-12-07'
 
     def _finish_build(self):
         self._building = False

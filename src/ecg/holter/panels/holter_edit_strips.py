@@ -128,7 +128,9 @@ class HolterEditStripsPanel(QWidget):
         self._type_filter.currentIndexChanged.connect(lambda _i: self._apply_type_filter())
         left_layout.addWidget(self._type_filter)
 
-        cols = ["Event name", "Start Time", "Chan.", "Print Len."]
+        # Print Len. removed, Segment Length (s) and Source added 2026-12-07
+        # (user); the rows are the segments (holter_ui._build_segment_events)
+        cols = ["Event name", "Start Time", "Chan.", "Segment Length", "Source"]
         self._ev_table = QTableWidget(0, len(cols))
         self._ev_table.setHorizontalHeaderLabels(cols)
         # the name takes the spare width (was cut to "Sinus ..."); the short
@@ -705,7 +707,8 @@ class HolterEditStripsPanel(QWidget):
         self._ev_table.setRowCount(len(filtered_events))
         for i, ev in enumerate(filtered_events):
             t_str = _format_system_time(self._session_dir, ev['timestamp'])
-            for j, val in enumerate([ev['label'], t_str, "12", "7s"]):
+            length = f"{float(ev.get('length_sec', 0.0) or 0.0):.1f} s"
+            for j, val in enumerate([ev['label'], t_str, "12", length, str(ev.get('source', 'Auto'))]):
                 item = QTableWidgetItem(val)
                 # name and time in full colour; the per-row constants muted
                 item.setForeground(QColor(UI_TEXT if j < 2 else UI_MUTED))

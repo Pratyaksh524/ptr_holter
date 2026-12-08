@@ -167,6 +167,7 @@ _DOCTOR_FILES = (
     'auto_arrhythmia_marking_enabled.json',  # "Auto Arrhythmia Detection" pressed
     'af_tab_removed.json',                   # manual AF removed in AF ANALYSIS (its restore copy)
     'hrv_events.json',                       # HRV Event: periods inserted, rows removed, its Conclusion
+    'sleep_apnea_events.json',               # UTILITIES Sleep Apnea: events deleted / cleared, its Conclusion
     'st_tendency.json',                      # ST TENDENCY: confirmed I / J / K, ST / T events removed, its Conclusion
     'report_preview.pdf',                    # PREVIEW's last preview, built with the changes
     'report_preview_key.json',

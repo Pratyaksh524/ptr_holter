@@ -21,7 +21,8 @@ Screens:
  14. HolterEditEventPanel     - Edit events with strip thumbnails
  15. HolterEditStripsPanel    - Edit strips (max HR, min HR, sinus max/min thumbnails)
  16. HolterReportTablePanel   - Hour-by-hour report table
- 17. HolterMainWindow         - Orchestrates all panels in tabbed layout
+ 17. HolterUtilitiesPanel     - UTILITIES tab, right of HRV: QT Dispersion (to come) / Sleep Apnea screening
+ 18. HolterMainWindow         - Orchestrates all panels in tabbed layout
 """
 
 import os
@@ -411,6 +412,10 @@ def _show_message_box(parent, icon, title, text, buttons=QMessageBox.Ok, default
     styled parent -- the OK read black on #0B1220 (2026-12-04)."""
     from .panels.holter_hrv import themed_message_box
     return themed_message_box(parent, icon, title, text, buttons, default_button)
+
+
+# EDIT SEGMENTS' segment strip length, seconds (the user's default, 2026-12-07)
+_SEGMENT_STRIP_SEC = 7.0
 
 
 def _sec_to_hms(s: float) -> str:
@@ -1122,6 +1127,7 @@ from .panels.holter_report_table import HolterReportTablePanel
 from .panels.holter_recordings import HolterRecordManagementPanel
 from .panels.holter_preview import HolterInsightPanel
 from .panels.holter_hrv import HolterHRVPanel
+from .panels.holter_utilities import HolterUtilitiesPanel
 from .panels.holter_record_settings import HolterRecordSettingsPanel
 
 # -----------------------------------------------------------------------------
@@ -1509,9 +1515,9 @@ class HolterMainWindow(QDialog):
         elif key in {'tend. chart', 'st tendency'}:
             self._focus_tab('ST TENDENCY')
         elif key in {'edit event', 'pace spike', 'add event'}:
-            self._focus_tab('EDIT EVENT')
+            self._focus_tab('EDIT PAC/PVC EVENTS')
         elif key == 'edit strips':
-            self._focus_tab('EDIT STRIPS')
+            self._focus_tab('EDIT SEGMENTS')
         elif key == 'report table':
             self._focus_tab('REPORT TABLE')
         elif key == 'hrv':
@@ -1900,6 +1906,13 @@ class HolterMainWindow(QDialog):
                 path.cubicTo(21, 10, 18, 14, 12, 19)
                 painter.drawPath(path)
 
+            elif tab_type == "UTILITIES":
+                # Toolbox icon
+                painter.setPen(QPen(QColor('#5C6BC0'), 1.8))
+                painter.drawRect(4, 9, 16, 11)
+                painter.drawRect(9, 5, 6, 4)
+                painter.drawLine(4, 13, 20, 13)
+
             elif tab_type == "RECORD SETTINGS":
                 # Gear icon
                 painter.setPen(QPen(QColor('#78909C'), 1.8))
@@ -2016,7 +2029,7 @@ class HolterMainWindow(QDialog):
         self._events_panel.set_session_dir(self.session_dir)
         self._events_panel.load_events(events, self._summary)
         self._events_panel.seek_requested.connect(self._on_seek_requested)
-        self._tabs.addTab(self._events_panel, _make_icon("EVENTS"), "EVENTS")
+        self._tabs.addTab(self._events_panel, _make_icon("EVENTS"), "PAC/PVC EVENTS")       # tab text renamed 2026-12-07 (user); the icon / focus key stays EVENTS
 
         # ST Tendency
         self._st_panel = HolterSTPanel(replay_engine=self._replay_engine)
@@ -2032,14 +2045,14 @@ class HolterMainWindow(QDialog):
         self._edit_event_panel.set_session_dir(self.session_dir)
         self._edit_event_panel.load_events(events, self._summary)
         self._edit_event_panel.seek_requested.connect(self._on_seek_requested)
-        self._tabs.addTab(self._edit_event_panel, _make_icon("EDIT EVENT"), "EDIT EVENT")
+        self._tabs.addTab(self._edit_event_panel, _make_icon("EDIT EVENT"), "EDIT PAC/PVC EVENTS")       # tab text renamed 2026-12-07 (user); the icon / focus key stays EDIT EVENT
 
         # Edit Strips
         self._edit_strips_panel = HolterEditStripsPanel()
         self._edit_strips_panel.set_session_dir(self.session_dir)
         self._edit_strips_panel.seek_requested.connect(self._on_seek_requested)
-        self._edit_strips_panel.load_events(events, self._summary, self._metrics_list)
-        self._tabs.addTab(self._edit_strips_panel, _make_icon("EDIT STRIPS"), "EDIT STRIPS")
+        self._edit_strips_panel.load_events(self._build_segment_events(), self._summary, self._metrics_list)
+        self._tabs.addTab(self._edit_strips_panel, _make_icon("EDIT STRIPS"), "EDIT SEGMENTS")       # tab text renamed 2026-12-07 (user); the icon key stays EDIT STRIPS
 
         # Report Table
         self._report_table_panel = HolterReportTablePanel()
@@ -2055,6 +2068,11 @@ class HolterMainWindow(QDialog):
         self._hrv_panel = HolterHRVPanel()
         self._hrv_panel.update_hrv(self._metrics_list, self._summary, session_dir=self.session_dir)
         self._tabs.addTab(self._hrv_panel, _make_icon("HRV"), "HRV")
+
+        # Utilities (right of HRV): QT Dispersion (page to come) / Sleep Apnea side buttons
+        self._utilities_panel = HolterUtilitiesPanel()
+        self._utilities_panel.set_session(self.session_dir, (self._summary or {}).get('duration_sec', 0))
+        self._tabs.addTab(self._utilities_panel, _make_icon("UTILITIES"), "UTILITIES")
 
         # Record settings
         session_name = os.path.basename(os.path.normpath(self.session_dir)) if self.session_dir else 'Current session'
@@ -2335,7 +2353,56 @@ class HolterMainWindow(QDialog):
         if hasattr(self, '_edit_event_panel'):
             self._edit_event_panel.load_events(events, self._summary)
         if hasattr(self, '_edit_strips_panel'):
-            self._edit_strips_panel.load_events(events, self._summary, self._metrics_list)
+            self._edit_strips_panel.load_events(self._build_segment_events(), self._summary, self._metrics_list)
+
+    def _build_segment_events(self) -> list:
+        """EDIT SEGMENTS' list (2026-12-07, the user: segments, not the PVC /
+        PAC events): the auto and manual segment rows of the report's Event
+        Timeline (report_generator._build_timeline_events) -- auto segments
+        only after "Auto Arrhythmia Detection" was pressed (as Full
+        Disclosure; the doctor's label changes applied, deleted ones left
+        out), Asystole (not gated by that button) and manual segments. Its
+        Normal Sinus Rhythm rows and manual beat rows are left out (the
+        user, 2026-12-07: only auto and manual marked segments). A start
+        row and its end row become one row. Each row: 'timestamp' /
+        'start_sec', 'end_sec' (the segment's end), 'length_sec' (the
+        segment strip length, _SEGMENT_STRIP_SEC = 7 s by default, the
+        user's choice), 'label', 'source' 'Auto' | 'Manual'; sorted by
+        start."""
+        sd = self.session_dir
+        if not sd:
+            return []
+        try:
+            from .report_generator import _build_timeline_events
+            timeline = _build_timeline_events(sd, metrics=self._metrics_list or None)
+        except Exception as e:
+            print(f"[HolterUI] Could not build the segment list: {e}")
+            return []
+        kinds = (("Auto segment marked (", "Auto segment marked end (", 'Auto'),
+                 ("Segment manual marked (", "Segment manual marked end (", 'Manual'))
+        rows, ends = [], []
+        for ev in timeline:
+            lbl = str(ev.get('label', ''))
+            t = float(ev.get('timestamp', 0.0) or 0.0)
+            for start_pfx, end_pfx, source in kinds:
+                if lbl.startswith(end_pfx):
+                    ends.append((t, lbl[len(end_pfx):-1], source))
+                    break
+                if lbl.startswith(start_pfx):
+                    rows.append({'timestamp': t, 'start_sec': t, 'end_sec': t,
+                                 'label': lbl[len(start_pfx):-1], 'source': source})
+                    break
+        # each start takes the first unused end row of its label and source after it
+        used = set()
+        for r in rows:
+            for k, (t, name, source) in enumerate(ends):
+                if k not in used and name == r['label'] and source == r['source'] and t >= r['start_sec']:
+                    used.add(k)
+                    r['end_sec'] = t
+                    break
+        for r in rows:
+            r['length_sec'] = _SEGMENT_STRIP_SEC
+        return sorted(rows, key=lambda r: (r['start_sec'], r['source']))
 
     def _build_linked_events(self) -> list:
         events = []
@@ -2571,6 +2638,8 @@ class HolterMainWindow(QDialog):
         if hasattr(self, '_record_settings_panel'):
             self._record_settings_panel.set_recording_info(
                 self.session_dir, (self._summary or {}).get('duration_sec', 0))
+        if hasattr(self, '_utilities_panel'):
+            self._utilities_panel.set_session(self.session_dir, (self._summary or {}).get('duration_sec', 0))
         events = self._build_linked_events()
         if hasattr(self, '_events_panel'):
             self._events_panel.set_session_dir(self.session_dir)
@@ -2587,7 +2656,7 @@ class HolterMainWindow(QDialog):
             self._edit_event_panel.load_events(events, self._summary)
         if hasattr(self, '_edit_strips_panel'):
             self._edit_strips_panel.set_session_dir(self.session_dir)
-            self._edit_strips_panel.load_events(events, self._summary, self._metrics_list)
+            self._edit_strips_panel.load_events(self._build_segment_events(), self._summary, self._metrics_list)
         if hasattr(self, '_wave_panel'):
             self._wave_panel.set_live_source(self._live_source)
         if hasattr(self, '_record_mgmt_panel'):

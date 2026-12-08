@@ -249,6 +249,25 @@ def _load_ischemia(session_dir: str) -> Dict[str, List[Dict[str, object]]]:
         return {'st': [], 't': []}
 
 
+def _load_qt_dispersion(session_dir: str):
+    """The QT of each lead on every 10 s frame (ecg.holter.qt_dispersion,
+    the UTILITIES > QT Dispersion page's measurement), for the QT REPORT
+    page: the cached result, else measured now (as _load_ischemia; ~6-7 min
+    for 14 h the first time). None when there is no recording or it fails."""
+    ecgh_path = os.path.join(session_dir, 'recording.ecgh')
+    if not os.path.exists(ecgh_path):
+        return None
+    try:
+        from .qt_dispersion import compute_qt_dispersion, get_cached_qt_dispersion
+        result = get_cached_qt_dispersion(ecgh_path)
+        if result is None:
+            result = compute_qt_dispersion(ecgh_path)
+        return result
+    except Exception as exc:
+        print(f"[HolterReport] Could not load the QT dispersion: {exc}")
+        return None
+
+
 def _load_st_episodes(session_dir: str) -> List[Dict[str, object]]:
     """ST Elevation / ST Depression episodes, for the ST ANALYSIS page."""
     episodes = _load_ischemia(session_dir).get('st', [])
@@ -3172,6 +3191,103 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         except Exception as _ront_e:
             print(f"[HolterReport] R-on-T section skipped: {_ront_e}")
 
+    #    QT REPORT (2026-12-07, the user: before Full Disclosure, as a clinical
+    #    Holter's QT report): the UTILITIES > QT Dispersion page's measurement
+    #    (qt_dispersion: the QT of each lead on every 10 s frame's 12 median
+    #    beats) -- the QT, QTc, QTd and QTcd histograms with the page's
+    #    figures, then an hourly table (HR, QT, QTc, QTd, QTcd min / average /
+    #    max) and its total. The average of the measured leads, Bazett, every
+    #    heart rate: the page's defaults (the boxes' titles name the channel
+    #    and the formula; no method note under the title -- the user took it
+    #    out, the same day).
+    try:
+        _qt_result = _load_qt_dispersion(session_dir)
+        if _qt_result is not None:
+            from .qt_dispersion import QT_HIST, QTD_HIST, frame_values, hist_counts, share_rows
+            story.append(PageBreak())
+            story.append(Paragraph("QT REPORT", title_style))
+            story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=2*mm))
+            story.append(Spacer(1, 2*mm))
+            _qt_frames = [(f, frame_values(f, None, 'Bazett')) for f in (_qt_result.get('frames') or [])]
+            _qt_frames = [(f, v) for f, v in _qt_frames if v is not None]
+
+            def _qt_when(_sec):
+                """'@D1 HH:MM:SS': the recording's day number and the system time."""
+                if _hour_start:
+                    _d0 = datetime.fromtimestamp(_hour_start).date()
+                    _d = datetime.fromtimestamp(_hour_start + float(_sec))
+                    return f"@D{(_d.date() - _d0).days + 1} {_d.strftime('%H:%M:%S')}"
+                return '@' + _format_system_time(session_dir, float(_sec))
+
+            for _key, _label, _spec, _title in (
+                    ('qt', 'QT', QT_HIST, 'QT (Channel: Average)'),
+                    ('qtc', 'QTc', QT_HIST, 'QTc (Channel: Average, Bazett)'),
+                    ('qtd', 'QTd', QTD_HIST, 'QTd'),
+                    ('qtcd', 'QTcd', QTD_HIST, 'QTcd (Bazett)')):
+                _vals = [(float(v[_key]), float(f[0])) for f, v in _qt_frames if v.get(_key) is not None]
+                if _vals:
+                    _x = [v for v, _t in _vals]
+                    _hi_v, _hi_t = max(_vals)
+                    _lo_v, _lo_t = min(_vals)
+                    _lines = [f"{_t}:  {_p:.2f}%" for _t, _p in share_rows(_x, _key)]
+                    _lines += [f"Mean {_label}:  {sum(_x) / len(_x):.0f} ms",
+                               f"Max {_label}:  {_hi_v:.0f} ms {_qt_when(_hi_t)}",
+                               f"Min {_label}:  {_lo_v:.0f} ms {_qt_when(_lo_t)}"]
+                    _note = None
+                else:
+                    _lines, _note = [f"No {_label} measured"], f"No {_label} measured"
+                story.append(_QtHistRow(hist_counts([v for v, _t in _vals], _spec), _spec, _title,
+                                        _lines, _note))
+                story.append(Spacer(1, 1.5*mm))
+
+            # the hourly table: one row per hour of the recording (as the
+            # hourly statistics sheet), the frames with a QT in that hour
+            _qt_hours = {}
+            for f, v in _qt_frames:
+                _qt_hours.setdefault(int(float(f[0]) // 3600), []).append(v)
+
+            def _qt_cells(_vs):
+                _out = []
+                for _k in ('hr', 'qt', 'qtc', 'qtd', 'qtcd'):
+                    _x = [float(v[_k]) for v in _vs if v.get(_k) is not None]
+                    _out += ([f"{min(_x):.0f}", f"{sum(_x) / len(_x):.0f}", f"{max(_x):.0f}"]
+                             if _x else ['--', '--', '--'])
+                return _out
+
+            _qt_rows = [['Start time', 'HR (bpm)', '', '', 'QT (ms)', '', '', 'QTc (ms)', '', '',
+                         'QTd (ms)', '', '', 'QTcd (ms)', '', ''],
+                        [''] + ['Min', 'Avg', 'Max'] * 5]
+            for _h in range(_detail_hours):
+                _vs = _qt_hours.get(_h)
+                _qt_rows.append([_hour_label(_h)] + (_qt_cells(_vs) if _vs else [''] * 15))
+            _qt_rows.append(['Total'] + (_qt_cells([v for _f, v in _qt_frames]) if _qt_frames else ['--'] * 15))
+            _qt_table = Table(_qt_rows, colWidths=[24*mm] + [10.4*mm] * 15, repeatRows=2)
+            _qt_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 1), GRAY),
+                ('TEXTCOLOR', (0, 0), (-1, 1), DARK),
+                ('FONTNAME', (0, 0), (-1, 1), 'Helvetica-Bold'),
+                ('FONTSIZE', (0, 0), (-1, 1), 6.8),
+                ('FONTSIZE', (0, 2), (-1, -1), 7.0),
+                ('SPAN', (0, 0), (0, 1)),
+                ('SPAN', (1, 0), (3, 0)), ('SPAN', (4, 0), (6, 0)), ('SPAN', (7, 0), (9, 0)),
+                ('SPAN', (10, 0), (12, 0)), ('SPAN', (13, 0), (15, 0)),
+                ('GRID', (0, 0), (-1, -1), 0.4, BORDER),
+                ('LINEAFTER', (0, 0), (0, -1), 0.8, DARK),
+                ('LINEAFTER', (3, 0), (3, -1), 0.8, DARK), ('LINEAFTER', (6, 0), (6, -1), 0.8, DARK),
+                ('LINEAFTER', (9, 0), (9, -1), 0.8, DARK), ('LINEAFTER', (12, 0), (12, -1), 0.8, DARK),
+                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('ROWBACKGROUNDS', (0, 2), (-1, -2), [colors.white, GRAY]),
+                ('BACKGROUND', (0, -1), (-1, -1), GRAY),
+                ('FONTNAME', (0, -1), (-1, -1), 'Helvetica-Bold'),
+                ('LINEABOVE', (0, -1), (-1, -1), 0.8, DARK),
+                ('PADDING', (0, 0), (-1, -1), 2.0),
+            ]))
+            story.append(Spacer(1, 2*mm))
+            story.append(_qt_table)
+    except Exception as _qt_e:
+        print(f"[HolterReport] QT REPORT page skipped: {_qt_e}")
+
     #    FULL DISCLOSURE ECG STRIPS                                              
     # User requested: "all waves should be attached to the report for how many time it has run all 12 lead data should go with time stamp"
     ecgh_path = os.path.join(session_dir, 'recording.ecgh')
@@ -3962,6 +4078,98 @@ def _auto_conclusion(summary: dict, filtered_arrhy_counts: Optional[dict] = None
         lines.append(f"Arrhythmias detected: {arrhy_list}.")
 
     return " ".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# QT REPORT page (2026-12-07, the user, after a clinical Holter's QT report):
+# one row per histogram -- the bars on the left, its figures in a box on the
+# right -- drawn in the report's Helvetica, as the HRV charts above.
+# ---------------------------------------------------------------------------
+_QT_ROW_MM = (180.0, 33.0)          # one histogram row, as printed
+_QT_BOX_MM = 58.0                   # its figures box
+_QT_FS = 6.8
+
+
+class _QtHistRow(_Flowable):
+    """One QT REPORT histogram (bars per bin of a qt_dispersion QT_HIST /
+    QTD_HIST spec, the count over each bar, the bin edges under it with "lo-"
+    / "hi+" at the ends, a round count axis whose top tick sits below the
+    frame's top, so the count over a bar reaching it stays inside) and,
+    right of it, a box with its title and its figures (lines of text)."""
+
+    def __init__(self, counts, spec, box_title: str, lines, note=None):
+        super().__init__()
+        self.width, self.height = _QT_ROW_MM[0] * 72.0 / 25.4, _QT_ROW_MM[1] * 72.0 / 25.4
+        self.counts, self.spec = list(counts), spec
+        self.box_title, self.lines, self.note = box_title, list(lines), note
+
+    def wrap(self, avail_w, avail_h):
+        return self.width, self.height
+
+    def draw(self):
+        from reportlab.lib import colors
+        c = self.canv
+        w, h = self.width, self.height
+        box_w = _QT_BOX_MM * 72.0 / 25.4
+        x0, x1 = 26.0, w - box_w - 14.0
+        y0, y1 = 13.0, h - 5.0
+        y_top = y1 - 9.0                # the top tick; the frame's top (y1) above it
+        lo, step, n = self.spec
+        top = max(self.counts) if self.counts else 0
+        unit = next((u for u in (1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000)
+                     if top <= 4 * u), 25000)
+        y_max = 4.0 * unit
+        c.saveState()
+        c.setFont('Helvetica', _QT_FS)
+        c.setLineWidth(0.3)
+        for k in range(5):
+            y = y0 + k / 4.0 * (y_top - y0)
+            c.setStrokeColor(colors.HexColor('#C9D3DC'))
+            c.setDash(2, 2)
+            c.line(x0, y, x1, y)
+            c.setDash()
+            c.setFillColor(colors.black)
+            c.drawRightString(x0 - 3.0, y - 2.3, str(int(k * unit)))
+        bar_w = (x1 - x0) / float(n)
+        for i, cnt in enumerate(self.counts):
+            if cnt <= 0:
+                continue
+            bh = cnt / y_max * (y_top - y0)
+            c.setFillColor(colors.HexColor('#6E6E6E'))
+            c.setStrokeColor(colors.black)
+            c.setLineWidth(0.4)
+            c.rect(x0 + i * bar_w + 1.5, y0, bar_w - 3.0, bh, stroke=1, fill=1)
+            c.setFillColor(colors.black)
+            c.drawCentredString(x0 + (i + 0.5) * bar_w, y0 + bh + 1.8, str(int(cnt)))
+        c.setStrokeColor(colors.black)
+        c.setLineWidth(0.6)
+        c.rect(x0, y0, x1 - x0, y1 - y0, stroke=1, fill=0)
+        c.setFillColor(colors.black)
+        for k in range(n + 1):
+            v = lo + k * step
+            label = f"{v:.0f}-" if k == 0 else f"{v:.0f}+" if k == n else f"{v:.0f}"
+            x = x0 + k * bar_w
+            c.line(x, y0, x, y0 - 2.0)
+            c.drawCentredString(x, y0 - 9.0, label)
+        if self.note:
+            c.setFillColor(colors.HexColor('#607080'))
+            c.drawCentredString((x0 + x1) / 2.0, (y0 + y1) / 2.0, self.note)
+        # the figures box
+        bx = w - box_w
+        c.setStrokeColor(colors.black)
+        c.setLineWidth(0.6)
+        c.roundRect(bx, 1.0, box_w, h - 2.0, 4.0, stroke=1, fill=0)
+        c.setFillColor(colors.black)
+        c.setFont('Helvetica-Bold', 7.2)
+        c.drawCentredString(bx + box_w / 2.0, h - 11.0, self.box_title)
+        c.setFont('Helvetica', _QT_FS)
+        if self.lines:
+            step_y = min(10.5, (h - 22.0) / float(len(self.lines)))
+            y = h - 22.0
+            for line in self.lines:
+                c.drawString(bx + 8.0, y, line)
+                y -= step_y
+        c.restoreState()
 
 
 def _generate_text_report(session_dir, patient_info, summary, output_path) -> str:
