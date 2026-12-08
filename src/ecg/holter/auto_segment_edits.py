@@ -18,6 +18,11 @@ detector's own segments -- a relabel does not re-run beat detection.
 
 This module is not imported by the detectors, so it is not part of their
 cache fingerprint: changing it does not throw saved analyses away.
+
+rhythm_spans gives the segments of a rhythm (auto with these changes, less
+the deleted ones, plus manual) whether or not "Auto Arrhythmia Detection"
+has been clicked -- for a rule that follows the rhythm, not the marks (no QT
+in Atrial Flutter: the Full Disclosure top bar, the report, QT Dispersion).
 """
 
 import json
@@ -198,3 +203,90 @@ def edited_segments_for(path: Optional[str]):
     if not path:
         return None
     return apply_edits_to_segments(get_cached_detection(path), os.path.dirname(os.path.abspath(path)))
+
+
+# rhythm_spans: (session_dir, names) -> (the files' state, the spans)
+_spans_memo: Dict[tuple, tuple] = {}
+
+
+def _deleted_match(start: float, end: float, label: str, deleted: List[Dict[str, Any]]) -> bool:
+    """An auto segment the doctor deleted (deleted_auto_segments.json) -- the
+    report's and Full Disclosure's own test: > 0.5 s of overlap or both ends
+    within 1 s, and one label inside the other."""
+    lbl = label.strip().lower()
+    for ds in deleted:
+        try:
+            ds_start = float(ds.get('start_sec', 0.0) or 0.0)
+            ds_end = float(ds.get('end_sec', ds_start) or ds_start)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        ds_lbl = str(ds.get('label', '')).strip().lower()
+        overlap = max(0.0, min(end, ds_end) - max(start, ds_start))
+        if overlap > 0.5 or (abs(start - ds_start) < 1.0 and abs(end - ds_end) < 1.0):
+            if ds_lbl in lbl or lbl in ds_lbl:
+                return True
+    return False
+
+
+def rhythm_spans(session_dir: Optional[str], names) -> List[tuple]:
+    """[(start s, end s, label)] of the recording's rhythm segments whose
+    label holds one of `names` (lower case, as pqrst_measure's rhythm
+    lists): the saved auto segments with the doctor's label changes, less
+    the ones the doctor deleted, plus the manual segments -- whether or not
+    "Auto Arrhythmia Detection" has been clicked: the button only shows the
+    marks, the rhythm is there either way (2026-12-08, the user: no QT in
+    Atrial Flutter, pqrst_measure.NO_QT_RHYTHMS). Kept until one of the
+    files changes (Full Disclosure asks on every scroll)."""
+    if not session_dir:
+        return []
+    names = tuple(str(n).lower() for n in names)
+    files = [os.path.join(session_dir, f) for f in (
+        'recording.ecgh', 'auto_segments_cache.json', EDITS_FILENAME, 'deleted_auto_segments.json',
+        'manual_segments.json')]
+    state = []
+    for f in files:
+        try:
+            st = os.stat(f)
+            state.append((st.st_size, st.st_mtime_ns))
+        except OSError:
+            state.append(None)
+    state = tuple(state)
+    key = (os.path.abspath(session_dir), names)
+    got = _spans_memo.get(key)
+    if got is not None and got[0] == state:
+        return list(got[1])
+    has = lambda label: any(n in label.lower() for n in names)
+    out = []
+    try:
+        deleted = []
+        try:
+            with open(files[3], 'r', encoding='utf-8') as f:
+                deleted = [d for d in json.load(f) if isinstance(d, dict)]
+        except (OSError, ValueError, TypeError):
+            pass
+        for seg in edited_segments_for(files[0]) or []:
+            try:
+                start, end = float(seg['start_sec']), float(seg['end_sec'])
+            except (KeyError, TypeError, ValueError):
+                continue
+            label = str(seg.get('label', '') or '')
+            if has(label) and not _deleted_match(start, end, label, deleted):
+                out.append((start, end, label))
+        try:
+            with open(files[4], 'r', encoding='utf-8') as f:
+                manual = json.load(f)
+        except (OSError, ValueError):
+            manual = []
+        for seg in manual if isinstance(manual, list) else []:
+            try:
+                start, end = float(seg['start_sec']), float(seg['end_sec'])
+            except (KeyError, TypeError, ValueError):
+                continue
+            label = str(seg.get('label', '') or '')
+            if has(label):
+                out.append((start, end, label))
+    except Exception as e:
+        print(f"[Auto segment edits] Could not read the rhythm segments: {e}")
+    out.sort()
+    _spans_memo[key] = (state, out)
+    return list(out)

@@ -40,7 +40,10 @@ over _SA_RR_OUTLIER from the median of its neighbours -- a missed / double
 beat -- left out), smoothed 5 s, less its 3 min running median: a surge
 peak of >= _SA_SURGE_BPM with, 10 - 90 s before it, a trough >= _SA_DIP_BPM
 below the peak is one cycle; the event runs from where the rate fell under
-the baseline to the surge. A cycle counts only where the rate's variation
+the baseline to the surge -- the fall after the surge before it, even when
+the cycle was counted on a deeper trough before that surge (2026-12-08: in a
+run, 30 - 50 s a cycle, such a start lay before the event before's surge and
+the rows overlapped). A cycle counts only where the rate's variation
 is cyclic at apnea's pace: in the 5 min around it, >= _SA_BAND_SHARE of the
 power from 0.01 - 0.4 Hz lies in 0.01 - 0.04 Hz (cycles of 25 - 100 s;
 sa_band_share), and only a run of >= _SA_MIN_RUN cycles 20 - 150 s apart
@@ -54,9 +57,14 @@ sensitivity 0.64 / specificity 0.85; per record, the index (events per
 analysed hour) >= 15 on 15 of the 20 apnea records (the 5 missed: 0 - 13
 / h, a blunted rate response) and under 15 on all 10 control records
 (max 11.2); Hayano's own figures are 0.83 / 0.88. Looser constants (dip 8,
-run 3, no band share) put 5 controls over 15 / h. The doctor's Delete /
-Clear and the Conclusion are saved in the recording's folder
-(sleep_apnea_events.json); Reanalyse brings the deleted events back.
+run 3, no band share) put 5 controls over 15 / h. Against the database's
+polysomnography AHI (its additional-information.txt; 2026-12-08): r 0.72,
+the index >= 15 on 17 of the 21 records with AHI >= 15 and under 15 on 13
+of the 14 under (b01: AHI 0.2, index 16.4); not counting the cycles whose
+trough lay before the surge before them matched it worse. The doctor's
+Delete (by the event's surge) / Clear and the Conclusion are saved in the
+recording's folder (sleep_apnea_events.json); Reanalyse brings the deleted
+events back.
 """
 
 from __future__ import annotations
@@ -224,7 +232,10 @@ def sa_band_share(res: np.ndarray) -> np.ndarray:
 def sa_detect_events(hr: np.ndarray) -> List[dict]:
     """The sleep apnea cycles in the 1 Hz heart rate `hr` (sa_hr_series;
     NaN = not analysable): [{'start', 'end' (s), 'min_hr', 'max_hr' (bpm),
-    'dip' (bpm)}], sorted. See the module docstring for the rule."""
+    'dip' (bpm)}], sorted. 'end' is the surge; 'start', 'min_hr' and
+    'max_hr' are of the dip after the surge before it, 'dip' is the one the
+    cycle was counted on (its trough can lie before that surge). See the
+    module docstring for the rule."""
     from scipy.ndimage import median_filter, uniform_filter1d
     from scipy.signal import find_peaks
     hr = np.asarray(hr, dtype=float)
@@ -240,7 +251,7 @@ def sa_detect_events(hr: np.ndarray) -> List[dict]:
     cum_missing = np.concatenate(([0], np.cumsum(missing)))
     cycles = []
     lo_before, hi_before = _SA_TROUGH_BEFORE_SEC
-    for p in peaks:
+    for i, p in enumerate(peaks):
         a, b = max(0, p - hi_before), p - lo_before
         if b <= a:
             continue
@@ -248,7 +259,8 @@ def sa_detect_events(hr: np.ndarray) -> List[dict]:
         dip = float(res[p] - res[tt])
         if dip < _SA_DIP_BPM or res[tt] > 0.0:
             continue
-        # the fall under the baseline before the trough
+        # the fall under the baseline before the trough (the cycle's length
+        # and missing-seconds checks)
         under = np.where(res[a:tt] >= 0.0)[0]
         start = a + int(under[-1]) + 1 if under.size else a
         start = max(start, p - int(_SA_EVENT_SEC[1]))
@@ -259,8 +271,28 @@ def sa_detect_events(hr: np.ndarray) -> List[dict]:
             continue
         if share[min(share.size - 1, p // 60)] < _SA_BAND_SHARE:
             continue
-        seg = hr[start:p + 1]
-        cycles.append({'start': float(start), 'end': float(p), 'peak': int(p),
+        # What the event shows: the fall under the baseline after the surge
+        # before it. In a run the surges come every 30 - 50 s, so the 90 s
+        # searched above can reach back past that surge to the cycle
+        # before's deeper trough; the cycle still counts (on the Apnea-ECG
+        # records, not counting such cycles matched the polysomnography AHI
+        # worse; 3 in 4 have a dip of their own that passes too), but that
+        # trough no longer sets its start -- the start lay before the event
+        # before's surge and the two rows overlapped (2026-12-08). A surge
+        # within ~10 s of the one before (the same arousal's second hump)
+        # has no dip of its own and shows from just after that one.
+        a2 = max(a, int(peaks[i - 1]) + 1) if i else a
+        if b > a2:
+            tt2 = a2 + int(np.argmin(res[a2:b + 1]))
+            under = np.where(res[a2:tt2] >= 0.0)[0]
+            shown = a2 + int(under[-1]) + 1 if under.size else a2
+        else:
+            shown = a2
+        shown = max(shown, start)
+        seg = hr[shown:p + 1]
+        if np.isnan(seg).all():
+            seg = hr[start:p + 1]
+        cycles.append({'start': float(shown), 'end': float(p), 'peak': int(p),
                        'min_hr': float(np.nanmin(seg)), 'max_hr': float(np.nanmax(seg)), 'dip': dip})
     # runs of cycles 20 - 150 s apart
     out: List[dict] = []
@@ -335,15 +367,20 @@ _SA_EVENTS_FILE = 'sleep_apnea_events.json'     # in the recording's folder: the
 
 
 def load_sleep_apnea_edits(session_dir: Optional[str]) -> dict:
-    """{'deleted': [event start s], 'cleared': bool, 'conclusion': str} of
-    the recording; empty defaults when there is no file."""
-    out = {'deleted': [], 'cleared': False, 'conclusion': ''}
+    """{'deleted': [event start s], 'deleted_surge': [event surge ('end')
+    s], 'cleared': bool, 'conclusion': str} of the recording; empty
+    defaults when there is no file. A Delete is saved by the event's surge
+    (2026-12-08: the start of an event whose trough lay before the surge
+    before it moved, the surge never does); 'deleted' are the older saves'
+    starts, still honoured."""
+    out = {'deleted': [], 'deleted_surge': [], 'cleared': False, 'conclusion': ''}
     if not session_dir:
         return out
     try:
         with open(os.path.join(session_dir, _SA_EVENTS_FILE), 'r', encoding='utf-8') as f:
             d = json.load(f)
         out['deleted'] = [float(x) for x in d.get('deleted', [])]
+        out['deleted_surge'] = [float(x) for x in d.get('deleted_surge', [])]
         out['cleared'] = bool(d.get('cleared', False))
         out['conclusion'] = str(d.get('conclusion', '') or '')
     except Exception:
@@ -354,7 +391,8 @@ def load_sleep_apnea_edits(session_dir: Optional[str]) -> dict:
 def save_sleep_apnea_edits(session_dir: str, edits: dict) -> bool:
     """Write the edits (removed when there are none). True when on disk."""
     p = os.path.join(session_dir, _SA_EVENTS_FILE)
-    if not (edits.get('deleted') or edits.get('cleared') or (edits.get('conclusion') or '').strip()):
+    if not (edits.get('deleted') or edits.get('deleted_surge') or edits.get('cleared')
+            or (edits.get('conclusion') or '').strip()):
         if os.path.exists(p):
             try:
                 os.remove(p)
@@ -364,7 +402,9 @@ def save_sleep_apnea_edits(session_dir: str, edits: dict) -> bool:
     try:
         tmp = p + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump({'deleted': list(edits.get('deleted', [])), 'cleared': bool(edits.get('cleared', False)),
+            json.dump({'deleted': list(edits.get('deleted', [])),
+                       'deleted_surge': list(edits.get('deleted_surge', [])),
+                       'cleared': bool(edits.get('cleared', False)),
                        'conclusion': edits.get('conclusion', '')}, f, indent=1, ensure_ascii=False)
         os.replace(tmp, p)
         return True
@@ -895,12 +935,15 @@ class _SleepApneaPage(QWidget):
         self._set_conclusion_text()
 
     def _apply_edits(self):
-        """self._events: the screening's events less the doctor's deletes."""
+        """self._events: the screening's events less the doctor's deletes
+        (by the surge; an older save's by the start)."""
         if self._screen is None or self._edits.get('cleared'):
             self._events = []
             return
         deleted = set(round(x, 3) for x in self._edits.get('deleted', []))
-        self._events = [e for e in self._screen['events'] if round(e['start'], 3) not in deleted]
+        deleted_surge = set(round(x, 3) for x in self._edits.get('deleted_surge', []))
+        self._events = [e for e in self._screen['events']
+                        if round(e['end'], 3) not in deleted_surge and round(e['start'], 3) not in deleted]
 
     def _fill_table(self):
         self._table.blockSignals(True)
@@ -947,7 +990,7 @@ class _SleepApneaPage(QWidget):
     def _on_reanalyse(self):
         if not self._session_dir:
             return
-        self._edits['deleted'], self._edits['cleared'] = [], False
+        self._edits['deleted'], self._edits['deleted_surge'], self._edits['cleared'] = [], [], False
         save_sleep_apnea_edits(self._session_dir, self._edits)
         self.set_session(self._session_dir, self._duration)
 
@@ -955,7 +998,7 @@ class _SleepApneaPage(QWidget):
         row = self._table.currentRow()
         if row < 0 or row >= len(self._events):
             return
-        self._edits.setdefault('deleted', []).append(float(self._events[row]['start']))
+        self._edits.setdefault('deleted_surge', []).append(float(self._events[row]['end']))
         save_sleep_apnea_edits(self._session_dir, self._edits)
         self._apply_edits()
         self._fill_table()
@@ -1336,13 +1379,15 @@ class _QtDispersionPage(QWidget):
     12 median beats with the T ends. Channel (the average of the measured
     leads or one lead), heart-rate band and QTc formula are chosen at the
     top; the band picks the frames of the histograms and figures (the
-    trends show every frame)."""
+    trends show every frame). A frame in Atrial Flutter has no QT
+    (_apply_rhythms)."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._session_dir = ""
         self._duration = 0.0
-        self._result: Optional[dict] = None
+        self._result: Optional[dict] = None     # _raw with the Atrial Flutter frames left without QT
+        self._raw: Optional[dict] = None        # qt_dispersion's result as measured (cached)
         self._pending = False           # the recording's QT is to be measured when the page is shown
         self._loading_path = ""
         self._selected: Optional[float] = None
@@ -1447,8 +1492,8 @@ class _QtDispersionPage(QWidget):
         self._beat = _QtBeatCanvas()
         rl.addWidget(self._beat, 1)
         note = QLabel("Blue: QRS onset (all leads). Yellow: the lead's T end (tangent). One scale for all "
-                      "leads. '--': not measured (T wave under 0.15 mV, a noisy lead, or its T peak far from "
-                      "the other leads').")
+                      "leads. '--': not measured (T wave under 0.15 mV, a noisy lead, its T peak far from "
+                      "the other leads', or Atrial Flutter).")
         note.setWordWrap(True)
         note.setStyleSheet(f"color:{UI_MUTED};font-size:10px;background:transparent;border:none;")
         rl.addWidget(note)
@@ -1464,6 +1509,7 @@ class _QtDispersionPage(QWidget):
         self._session_dir = session_dir or ""
         self._duration = float(duration_sec or 0.0)
         self._result = None
+        self._raw = None
         self._selected = None
         self._beat.set_beat(None, "Click the trend to see a frame's median beats")
         self._beat_info.setText("")
@@ -1477,9 +1523,27 @@ class _QtDispersionPage(QWidget):
         super().showEvent(event)
         if self._pending:
             self._load()
+        elif self._raw is not None and self._apply_rhythms():
+            self._refresh()             # a Flutter segment added / changed / deleted meanwhile
 
     def _path(self) -> str:
         return os.path.join(self._session_dir, 'recording.ecgh') if self._session_dir else ""
+
+    def _apply_rhythms(self) -> bool:
+        """self._result: the measured frames with those in an Atrial Flutter
+        segment (auto or manual, the button clicked or not) left without QT
+        -- the F waves hide the T end (qt_dispersion.rhythm_frames,
+        pqrst_measure.NO_QT_RHYTHMS; 2026-12-08). True when that changed
+        the frames shown."""
+        from ..qt_dispersion import rhythm_frames
+        from ..pqrst_measure import NO_QT_RHYTHMS
+        from ..auto_segment_edits import rhythm_spans
+        if self._raw is None:
+            return False
+        frames = rhythm_frames(self._raw.get('frames') or [], rhythm_spans(self._session_dir, NO_QT_RHYTHMS))
+        old = (self._result or {}).get('frames')
+        self._result = dict(self._raw, frames=frames)
+        return old != frames
 
     def _load(self):
         path = self._path()
@@ -1500,7 +1564,8 @@ class _QtDispersionPage(QWidget):
     def _on_done(self, path: str, result: dict):
         if path != self._path():
             return                      # another recording was opened meanwhile
-        self._result = result
+        self._raw = result
+        self._apply_rhythms()
         names = list(result.get('leads') or [])
         self._ch_combo.blockSignals(True)
         current = self._ch_combo.currentText()
@@ -1629,8 +1694,14 @@ class _QtDispersionPage(QWidget):
         self._selected = float(f[0])
         self._trend.set_cursor((float(f[0]) + float(f[1])) / 2.0)
         try:
-            from ..qt_dispersion import frame_beat
+            from ..qt_dispersion import WHY_RHYTHM, frame_beat
             beat = frame_beat(self._path(), float(f[0]), float(f[1]))
+            if beat is not None and str(f[6]).startswith(WHY_RHYTHM):
+                # an Atrial Flutter frame: the beats, no T end / QT (on an F wave)
+                n = len(beat.get('qt') or [])
+                beat['qt'] = [None] * n
+                if beat.get('t_end') is not None:
+                    beat['t_end'] = [None] * len(beat['t_end'])
         except Exception as e:
             print(f"[QT Dispersion] Could not read the frame: {e}")
             beat = None
@@ -1655,7 +1726,10 @@ class _QtDispersionPage(QWidget):
         n = sum(q is not None for q in f[5])
         if v is not None:
             lines.append(f"QT {v['qt']:.0f} ms (mean of {n} leads) &nbsp; QTc {v['qtc']:.0f} ms ({formula})")
-        if v is not None and v['qtd'] is not None:
+        from ..qt_dispersion import WHY_RHYTHM
+        if str(f[6]).startswith(WHY_RHYTHM):
+            lines.append(f"<span style='color:{UI_MUTED}'>{f[6]}: the F waves hide the T end</span>")
+        elif v is not None and v['qtd'] is not None:
             lines.append(f"QTd {v['qtd']:.0f} ms &nbsp; QTcd {v['qtcd']:.0f} ms")
         else:
             from ..qt_dispersion import MIN_LEADS

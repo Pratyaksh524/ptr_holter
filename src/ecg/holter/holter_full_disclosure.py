@@ -4765,12 +4765,15 @@ class HolterFullDisclosureDialog(QDialog):
         (pqrst_measure.measure_beats), shown only where they can be read for
         the frame's rhythm (pqrst_measure.summarize): '--' for a value that
         is not measurable -- no P in AFib / Flutter / VFib / VT / SVT /
-        Third-degree AV Block, no QRS / QT in VFib, fewer than 75% of the
+        Third-degree AV Block, no QRS / QT in VFib, no QT in Atrial Flutter
+        (the F waves hide the T end), fewer than 75% of the
         beats measured or their spread too wide, a noisy frame or one with
         no heart signal (the same waveform on every lead; QRS is still
         shown there in a Ventricular Tachycardia segment) -- and the PR
         range in Mobitz I. Rhythms are the auto-marked segments in the frame
-        (only once "Auto Arrhythmia Detection" has been clicked). PVC beats
+        (only once "Auto Arrhythmia Detection" has been clicked), and its
+        Atrial Flutter segments, auto or manual, also before the click
+        (auto_segment_edits.rhythm_spans; 2026-12-08). PVC beats
         (ectopic_beats_detector 'V') are left out when >= 2 other beats
         remain, so the values are the dominant beats'. Called on every
         scroll / window change. Display only."""
@@ -4826,6 +4829,21 @@ class HolterFullDisclosureDialog(QDialog):
                         continue
                     if event_start <= end_sec and event_end >= start_sec:
                         rhythms.append(str(event.get('label', event.get('type', '')) or ''))
+            # Atrial Flutter decides the QT (pqrst_measure.NO_QT_RHYTHMS: the
+            # F waves hide the T end -- QT 560 ms read at 15:20:01 of
+            # 2026-11-28_15-04-51) and the PR whether or not the button has
+            # been clicked: it only shows the marks. Auto (the doctor's
+            # changes, less the deleted) and manual segments.
+            try:
+                from .auto_segment_edits import rhythm_spans
+                from .pqrst_measure import NO_QT_RHYTHMS
+                ecgh = getattr(self._engine, 'ecgh_path', None) or getattr(reader, 'path', None)
+                if ecgh:
+                    for s, e, lbl in rhythm_spans(os.path.dirname(os.path.abspath(ecgh)), NO_QT_RHYTHMS):
+                        if s <= end_sec and e >= start_sec:
+                            rhythms.append(lbl)
+            except Exception as e:
+                print(f"[Full Disclosure] Flutter segments for PR/QRS/QT: {e}")
 
             values = summarize(beats, rhythms, status, narrow_qrs_non_ecg=True)
 

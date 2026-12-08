@@ -3199,7 +3199,8 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     #    max) and its total. The average of the measured leads, Bazett, every
     #    heart rate: the page's defaults (the boxes' titles name the channel
     #    and the formula; no method note under the title -- the user took it
-    #    out, the same day).
+    #    out, the same day). A frame in Atrial Flutter has no QT (2026-12-08),
+    #    as on the page.
     try:
         _qt_result = _load_qt_dispersion(session_dir)
         if _qt_result is not None:
@@ -3208,7 +3209,14 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             story.append(Paragraph("QT REPORT", title_style))
             story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=2*mm))
             story.append(Spacer(1, 2*mm))
-            _qt_frames = [(f, frame_values(f, None, 'Bazett')) for f in (_qt_result.get('frames') or [])]
+            # no QT in an Atrial Flutter frame (qt_dispersion.rhythm_frames;
+            # its segments auto or manual, whether or not "Auto Arrhythmia
+            # Detection" was clicked)
+            from .qt_dispersion import rhythm_frames
+            from .pqrst_measure import NO_QT_RHYTHMS
+            from .auto_segment_edits import rhythm_spans
+            _qt_all = rhythm_frames(_qt_result.get('frames') or [], rhythm_spans(session_dir, NO_QT_RHYTHMS))
+            _qt_frames = [(f, frame_values(f, None, 'Bazett')) for f in _qt_all]
             _qt_frames = [(f, v) for f, v in _qt_frames if v is not None]
 
             def _qt_when(_sec):
@@ -4046,17 +4054,24 @@ def _compute_interval_stats(session_dir: str, auto_segment_events=None) -> dict:
     """PR / QRS / QT / QTc values for the interval statistics, measured beat
     by beat on the recording itself (pqrst_measure.interval_stats): one
     value per 10 s frame where it can be read for that frame's rhythm --
-    no PR in AFib / VFib / Third-degree AV Block ..., nothing in a noisy or
-    Unidentified frame. Was: the live pipeline's metrics.jsonl values,
-    which carried e.g. a PR in Atrial Fibrillation and a QT past the next
-    beat at >= 120 bpm."""
+    no PR in AFib / VFib / Third-degree AV Block ..., no QT in Atrial
+    Flutter, nothing in a noisy or Unidentified frame. The Atrial Flutter
+    segments (auto or manual) count whether or not "Auto Arrhythmia
+    Detection" was clicked -- `auto_segment_events` only holds the auto
+    ones after the click (auto_segment_edits.rhythm_spans; 2026-12-08: QT
+    560 ms on a Flutter frame, its T end on an F wave). Was: the live
+    pipeline's metrics.jsonl values, which carried e.g. a PR in Atrial
+    Fibrillation and a QT past the next beat at >= 120 bpm."""
     stats = {'pr_ms': [], 'qrs_ms': [], 'qt_ms': [], 'qtc_ms': []}
     ecgh_path = os.path.join(session_dir, 'recording.ecgh')
     if not os.path.exists(ecgh_path):
         return stats
     try:
-        from .pqrst_measure import interval_stats
-        return interval_stats(ecgh_path, auto_segment_events or [])
+        from .pqrst_measure import NO_QT_RHYTHMS, interval_stats
+        from .auto_segment_edits import rhythm_spans
+        segments = list(auto_segment_events or []) + [
+            {'label': lbl, 'start_sec': s, 'end_sec': e} for s, e, lbl in rhythm_spans(session_dir, NO_QT_RHYTHMS)]
+        return interval_stats(ecgh_path, segments)
     except Exception as e:
         print(f"[HolterReport] Interval statistics error: {e}")
         return stats

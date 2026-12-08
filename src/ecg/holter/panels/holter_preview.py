@@ -417,14 +417,16 @@ class HolterInsightPanel(QFrame):
         # page before HRV TIME DOMAIN with the HRV tab's Conclusion, the
         # HRV charts' text in the report's own Helvetica, the QT REPORT
         # page before Full Disclosure, then its QTs read with the Full
-        # Disclosure strip's mains notches and its method note taken out)
+        # Disclosure strip's mains notches and its method note taken out;
+        # no QT in Atrial Flutter frames, there and in the interval
+        # statistics, the button clicked or not)
         # builds every kept preview again once.
         # (The Conclusion's own changes need no bump: hrv_events.json is one
         # of the files above; so is qt_dispersion_cache.json.)
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'qt-report-no-note-2026-12-07'
+    _REPORT_CONTENT_VERSION = 'flutter-no-qt-2026-12-08'
 
     def _finish_build(self):
         self._building = False

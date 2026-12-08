@@ -53,6 +53,9 @@ Per 10 s frame -- the Full Disclosure frame (ischemia_detection._chunks):
      >= MIN_LEADS leads measured, QTd = max - min. The RR for the QTc is
      the median RR of the kept beats. A frame's 'why' is WHY_FEW_LEADS
      under MIN_LEADS (no QTd), its leads' QTs are kept.
+  7. Where the frames are shown (the page, the QT REPORT), a frame in an
+     Atrial Flutter segment has no QT (rhythm_frames; the F waves hide the
+     T end -- pqrst_measure.NO_QT_RHYTHMS, as the Full Disclosure top bar).
 
 Checked (2026-12-07) on three recordings, every frame (with the mains
 notches of step 1; the lead-correlation figures above are from before
@@ -579,4 +582,35 @@ def frame_values(frame: list, channel: Optional[int], formula: str) -> Optional[
         cvals = [qtc(q, rr, formula) for q in vals]
         out['qtd'] = max(vals) - min(vals)
         out['qtcd'] = max(cvals) - min(cvals)
+    return out
+
+
+WHY_RHYTHM = 'QT not measurable in '     # + the rhythm's label (rhythm_frames)
+
+
+def rhythm_frames(frames: list, spans) -> list:
+    """`frames` with each frame that a span (start s, end s, label) touches
+    -- the recording's Atrial Flutter segments, auto_segment_edits.
+    rhythm_spans(session_dir, pqrst_measure.NO_QT_RHYTHMS) -- left without
+    QT: its leads' QTs None, its why WHY_RHYTHM + the label (2026-12-08, the
+    user: no QT in Atrial Flutter). Flutter's F waves are held at a fixed
+    place after each QRS, so they stay on the median beat and pass every
+    check of measure_frame (regular RR, alike beats and leads, 0.33 mV, one
+    T peak place on every lead); the tangent T end lands on whichever is a
+    hair deeper -- 2026-11-28_15-04-51, Flutter 5:1 at 60 bpm, QT 566 at
+    15:20:01 (on the F wave at R+440 ms; 344 at 15:20:51 on the one at R+244,
+    a frame the detector calls Unidentified -- muscle noise -- so not left
+    out here), 368 with QTd at 15:21:41. Applied where the
+    frames are shown (the page, the QT REPORT), not to the cache, so the
+    doctor's segment changes count without measuring again."""
+    spans = [(float(s), float(e), str(lbl)) for s, e, lbl in spans or []]
+    if not spans:
+        return list(frames)
+    out = []
+    for f in frames:
+        lbl = next((l for s, e, l in spans if s < float(f[1]) and e > float(f[0])), None)
+        if lbl is None:
+            out.append(f)
+        else:
+            out.append([f[0], f[1], f[2], f[3], f[4], [None] * len(f[5]), WHY_RHYTHM + lbl])
     return out
