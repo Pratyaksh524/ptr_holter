@@ -2038,6 +2038,14 @@ class HolterFullDisclosureDialog(QDialog):
         self.btn_display_mode.clicked.connect(_show_display_mode_menu)
         bot_layout.addWidget(self.btn_display_mode)
 
+        # "Add Event(space)": the REPLAY tab's EVENTS button, moved here
+        # (2026-12-08, the user) -- the same Add Event popup
+        # (HolterToolHandlers.handle_add_event), its strip start time the
+        # strip on screen.
+        self.btn_add_event = _tool_btn("Add Event(space)")
+        self.btn_add_event.clicked.connect(lambda _=False: HolterToolHandlers.handle_add_event(self))
+        bot_layout.addWidget(self.btn_add_event)
+
         # Lead-off indicator left of the Arrhythmia label: the leads whose
         # electrode was off anywhere in the visible window ("Lead off: V4",
         # "Lead off: All leads"), empty when every lead is connected. Filled
@@ -3438,6 +3446,9 @@ class HolterFullDisclosureDialog(QDialog):
         
         # Other options
         add_strip_action = QAction("Add/Print Strip(space)", self)
+        # the Add Event popup, as Space and the bottom bar's "Add Event(space)"
+        # (2026-12-08, the user; was connected to nothing)
+        add_strip_action.triggered.connect(lambda _=False: HolterToolHandlers.handle_add_event(self))
         menu.addAction(add_strip_action)
         # (Interval reanalysis, Add AFib / AF Evt., Set as starting / ending,
         # equal interval bulkinsert beats: taken out 2026-12-08, the user --
@@ -5795,6 +5806,13 @@ class HolterFullDisclosureDialog(QDialog):
             event.ignore()
         elif event.key() == Qt.Key_Z and event.modifiers() & Qt.ControlModifier:
             self._undo_last_action()
+        elif event.key() == Qt.Key_Space and not event.modifiers() and not event.isAutoRepeat():
+            # Space: the Add Event popup, as the bottom bar's "Add Event(space)"
+            # and the right-click "Add/Print Strip(space)" (2026-12-08, the
+            # user). A bottom bar button with keyboard focus (the last one
+            # clicked) takes Space itself first and is pressed, as before --
+            # the user kept that; only a Space nothing else took comes here.
+            HolterToolHandlers.handle_add_event(self)
         else:
             super().keyPressEvent(event)
 
@@ -6105,7 +6123,11 @@ class HolterToolHandlers:
     
     @staticmethod
     def handle_add_event(parent):
-        """Open Add Event dialog."""
+        """Open Add Event dialog -- from the Full Disclosure bottom bar's
+        "Add Event(space)" (the REPLAY tab's EVENTS button until 2026-12-08,
+        the user). Its strip start time: the start of the Full Disclosure
+        strip on screen (`parent._current_start`), or the replay position
+        for a parent with a `_replay_engine`."""
         try:
             from .add_event_dialog import AddEventDialog
         except ImportError:
@@ -6118,12 +6140,16 @@ class HolterToolHandlers:
         current_sec = 0.0
         hr = 0.0
         
-        if hasattr(parent, '_replay_engine') and parent._replay_engine:
+        engine = getattr(parent, '_replay_engine', None) or getattr(parent, '_engine', None)
+        if engine:
             try:
-                current_sec = parent._replay_engine.current_position()
+                if hasattr(parent, '_current_start'):     # Full Disclosure: the strip on screen
+                    current_sec = float(parent._current_start)
+                else:
+                    current_sec = engine.current_position()
                 # Get start time from reader if available
-                if hasattr(parent._replay_engine, '_reader') and hasattr(parent._replay_engine._reader, 'start_time'):
-                    start_time = datetime.fromtimestamp(parent._replay_engine._reader.start_time)
+                if hasattr(engine, '_reader') and hasattr(engine._reader, 'start_time'):
+                    start_time = datetime.fromtimestamp(engine._reader.start_time)
             except Exception:
                 pass
         

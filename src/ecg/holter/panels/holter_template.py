@@ -668,13 +668,16 @@ def _build_template_rows(metrics_list, segments=None, reader=None, ectopic_beats
 # and the filter buttons (2026-12-08, the user: "sync ko sabko"). Tachy /
 # Brady (the auto rate cards, _rate_class) added; the Merge list's own
 # Atrial Fibrillation (Q) / Atrial Flutter (R) / Blocked PAC (O) went: R and O
-# fell under Other, and no other list had them.
+# fell under Other, and no other list had them. Atrial Flutter (AFL, the auto
+# Atrial Flutter segments' card) its own class the same day (the user): it was
+# under AF -- a different rhythm (regular F waves, fixed conduction).
 _CARD_CLASSES = (
     ("N", "Normal (N)"),
     ("S", "Atrial Premature (S)"),
     ("V", "Ventricular Premature (V)"),
     ("P", "Paced (P)"),
     ("AF", "Atrial Fibrillation (AF)"),
+    ("AFL", "Atrial Flutter (AFL)"),
     ("X", "Artifact (X)"),
     ("Tachy", "Tachycardia (Tachy)"),
     ("Brady", "Bradycardia (Brady)"),
@@ -683,21 +686,24 @@ _CARD_CLASSES = (
 )
 
 # -- TEMPLATE look: one colour per beat class, as the Lorenz plots draw them
-# (Tachy / Brady: no Lorenz class, their own colours since 2026-12-08) --
+# (Tachy / Brady / AFL: their own colours since 2026-12-08 -- no Lorenz class
+# for Tachy / Brady, AFL is in the Lorenz AF class) --
 _TEMPLATE_CLASS_COLORS = {"all": "#2F80ED", "N": "#00D215", "S": "#FF3333", "V": "#FF9900", "P": "#00E5FF",
-                          "AF": "#FFD700", "X": "#888888", "Tachy": "#FF4FA3", "Brady": "#3D7BFF",
+                          "AF": "#FFD700", "AFL": "#B8E01A", "X": "#888888", "Tachy": "#FF4FA3", "Brady": "#3D7BFF",
                           "Other": "#9AAECB", "unidentified": "#C878FF"}
 
 
 def _card_class(label) -> str:
     """The class (filter button, colour) of a card label: Unidentified,
-    Tachy and Brady their own -- Tachy / Brady were under Other until
-    2026-12-08 (the user) --, else _template_filter_key's (AF for AF / AFL /
-    F / Q, Other for Pause ...)."""
+    Tachy, Brady and AFL their own -- Tachy / Brady were under Other and
+    AFL under AF until 2026-12-08 (the user) --, else _template_filter_key's
+    (AF for AF / F / Q, Other for Pause ...)."""
     text = str(label or "").strip()
     low = text.lower()
     if low == "unidentified":
         return "unidentified"
+    if low in ("afl", "atrial flutter"):
+        return "AFL"
     if low in ("tachy", "tachycardia"):
         return "Tachy"
     if low in ("brady", "bradycardia"):
@@ -855,11 +861,11 @@ class TemplateCardWidget(QFrame):
         self.id_edit.setFixedWidth(70)
         self.id_edit.setPlaceholderText("T ID")
         self.class_combo = _NoWheelComboBox()
-        # Options: _CARD_CLASSES -- N, S, V, P, AF, X, Tachy, Brady, Other,
-        # Unidentified (was Unconfirmed; Unidentified = the auto detector's
-        # no-readable-signal stretches; Tachy / Brady -- the auto rate cards'
-        # labels -- always in the list since 2026-12-08, the user: before only
-        # on such a card)
+        # Options: _CARD_CLASSES -- N, S, V, P, AF, AFL, X, Tachy, Brady,
+        # Other, Unidentified (was Unconfirmed; Unidentified = the auto
+        # detector's no-readable-signal stretches; Tachy / Brady -- the auto
+        # rate cards' labels -- and AFL always in the list since 2026-12-08,
+        # the user: before only on such a card)
         self.class_combo.addItems([code for code, _ in _CARD_CLASSES])
         self.class_combo.setFixedWidth(95)  # wide enough for "Unidentified"
         self.count_pill = QLabel("0 beats")
@@ -1202,6 +1208,7 @@ class HolterBeatTemplatePanel(QWidget):
             ("V", "V"),
             ("P", "P"),
             ("AF", "AF"),
+            ("AFL", "AFL"),             # 2026-12-08 (the user): was under AF
             ("X", "X"),
             ("Tachy", "Tachy"),         # 2026-12-08 (the user): were under Other
             ("Brady", "Brady"),
@@ -1219,7 +1226,8 @@ class HolterBeatTemplatePanel(QWidget):
                 "S": "Show supraventricular templates",
                 "V": "Show ventricular templates",
                 "P": "Show paced templates",
-                "AF": "Show atrial fibrillation/flutter templates",
+                "AF": "Show atrial fibrillation templates",
+                "AFL": "Show atrial flutter templates",
                 "X": "Show artifact templates",
                 "Tachy": "Show tachycardia templates",
                 "Brady": "Show bradycardia templates",
@@ -1434,7 +1442,7 @@ class HolterBeatTemplatePanel(QWidget):
     def _filtered_rows(self):
         """The cards of the chosen filter button: All, or those whose label's
         class (_card_class) is the button's -- Unidentified, Tachy and Brady
-        only under their own button, not Other."""
+        only under their own button, not Other; AFL under its own, not AF."""
         filtered = []
         for row in self._template_rows:
             label = str(row.get("label", "N") or "N").strip() or "N"

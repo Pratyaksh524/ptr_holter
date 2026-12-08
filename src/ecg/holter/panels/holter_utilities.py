@@ -64,7 +64,8 @@ of the 14 under (b01: AHI 0.2, index 16.4); not counting the cycles whose
 trough lay before the surge before them matched it worse. The doctor's
 Delete (by the event's surge) / Clear and the Conclusion are saved in the
 recording's folder (sleep_apnea_events.json); Reanalyse brings the deleted
-events back.
+events back. The report's SLEEP APNEA REPORT page (after the QT REPORT,
+2026-12-08) reads the same events, index and Conclusion (sleep_apnea_summary).
 """
 
 from __future__ import annotations
@@ -365,6 +366,37 @@ def sa_conclusion_text(n_events: int, index: float, hours: float) -> str:
 
 
 _SA_EVENTS_FILE = 'sleep_apnea_events.json'     # in the recording's folder: the doctor's edits
+
+
+def sa_events_after_edits(screen: Optional[dict], edits: dict) -> List[dict]:
+    """The screening's events less the doctor's deletes (by the surge; an
+    older save's by the start), none after Clear -- what the Sleep Apnea page
+    lists and the report's SLEEP APNEA REPORT page counts."""
+    if screen is None or edits.get('cleared'):
+        return []
+    deleted = set(round(x, 3) for x in edits.get('deleted', []))
+    deleted_surge = set(round(x, 3) for x in edits.get('deleted_surge', []))
+    return [e for e in screen['events']
+            if round(e['end'], 3) not in deleted_surge and round(e['start'], 3) not in deleted]
+
+
+def sleep_apnea_summary(session_dir: str) -> Optional[dict]:
+    """The Sleep Apnea page's figures as the page shows them, for the
+    report's SLEEP APNEA REPORT page (2026-12-08, the user: "utilities me
+    hai vha se ye report aana chaiye"): {'screen' (sleep_apnea_screening),
+    'events' (after the doctor's Delete / Clear), 'index' (per analysed
+    hour), 'hours' (analysed), 'band', 'min_hours' (_SA_MIN_ANALYSED_HOURS),
+    'conclusion' (the doctor's saved text, else the proposed one)}; None
+    while the recording is not analysed."""
+    screen = sleep_apnea_screening(session_dir)
+    if screen is None:
+        return None
+    edits = load_sleep_apnea_edits(session_dir)
+    events = sa_events_after_edits(screen, edits)
+    index, hours = sa_index(events, screen['hr'])
+    return {'screen': screen, 'events': events, 'index': index, 'hours': hours, 'band': sa_band(index),
+            'min_hours': _SA_MIN_ANALYSED_HOURS,
+            'conclusion': edits.get('conclusion') or sa_conclusion_text(len(events), index, hours)}
 
 
 def load_sleep_apnea_edits(session_dir: Optional[str]) -> dict:
@@ -937,14 +969,8 @@ class _SleepApneaPage(QWidget):
 
     def _apply_edits(self):
         """self._events: the screening's events less the doctor's deletes
-        (by the surge; an older save's by the start)."""
-        if self._screen is None or self._edits.get('cleared'):
-            self._events = []
-            return
-        deleted = set(round(x, 3) for x in self._edits.get('deleted', []))
-        deleted_surge = set(round(x, 3) for x in self._edits.get('deleted_surge', []))
-        self._events = [e for e in self._screen['events']
-                        if round(e['end'], 3) not in deleted_surge and round(e['start'], 3) not in deleted]
+        (sa_events_after_edits, the report's too)."""
+        self._events = sa_events_after_edits(self._screen, self._edits)
 
     def _fill_table(self):
         self._table.blockSignals(True)

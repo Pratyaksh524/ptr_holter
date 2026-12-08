@@ -18,7 +18,7 @@ from datetime import datetime
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QLineEdit, QComboBox, QRadioButton, QCheckBox, QGroupBox,
-    QDateTimeEdit, QSpinBox, QButtonGroup, QFrame
+    QDateTimeEdit, QSpinBox, QButtonGroup, QFrame, QStyledItemDelegate
 )
 from PyQt5.QtCore import Qt, QDateTime, pyqtSignal
 from PyQt5.QtGui import QFont
@@ -461,6 +461,31 @@ class AddEventDialog(QDialog):
         for btn in (self.btn_add, self.btn_cancel, self.btn_instant, self.btn_export,
                     self.btn_default, self.btn_prev, self.btn_next):
             btn.setCursor(Qt.PointingHandCursor)
+        # The open list of every dropdown (Print Len., Strip label, Preview
+        # channel, Strip Display Type, the gains, the chest leads): on Windows
+        # the combo's own row painter uses the platform's dark text whatever
+        # the stylesheet above says -- unreadable on this navy (2026-12-08,
+        # the user's picture of the Strip label list). A styled row painter
+        # and the list's own stylesheet: light rows, the hovered / chosen one
+        # navy, as the TEMPLATE tab's lists (holter_template._ask_item). No
+        # list padding and the same row padding, no row margin / border: the
+        # chosen row was drawn inset, and in the narrow gain list it then
+        # read "20...mV".
+        for combo in self.findChildren(QComboBox):
+            combo.setItemDelegate(QStyledItemDelegate(combo))
+            combo.view().setStyleSheet(
+                f"QAbstractItemView {{ background:{panel}; color:{text}; border:1px solid {border}; outline:0;"
+                f" padding:0px; }}"
+                f"QAbstractItemView::item {{ color:{text}; padding:6px 8px; margin:0px; border:0px; }}"
+                f"QAbstractItemView::item:hover, QAbstractItemView::item:selected "
+                f"{{ background:#1E3A5F; color:#FFFFFF; padding:6px 8px; margin:0px; border:0px; }}")
+            # an open list at least as wide as its longest row + the scroll
+            # bar: the narrow chest lead boxes read "..." for aVR / aVL / aVF.
+            # Measured once the stylesheet (bold rows, padding) is on them.
+            view = combo.view()
+            combo.ensurePolished()
+            view.ensurePolished()
+            view.setMinimumWidth(view.sizeHintForColumn(0) + view.verticalScrollBar().sizeHint().width() + 4)
     
     def _on_channel_mode_changed(self):
         """Update channel selections based on mode."""

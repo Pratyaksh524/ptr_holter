@@ -319,18 +319,6 @@ def run_analysis(session_dir: str, progress: Optional[_Progress] = None) -> None
     _write_done(session_dir)
 
 
-def _expected_minutes_text(duration_sec: float) -> str:
-    """How long the analysis takes, from _STEPS (measured on the development
-    PC): "under a minute" / "about N min" / "about N h M min"."""
-    sec = sum(rate for _, rate in _STEPS) * max(0.0, float(duration_sec or 0.0))
-    if sec < 60:
-        return "under a minute"
-    minutes = int(round(sec / 60.0))
-    if minutes < 60:
-        return f"about {minutes} min"
-    return f"about {minutes // 60} h {minutes % 60:02d} min"
-
-
 def _recording_rows(name: str, session_dir: str):
     """The recording card's rows -- ("Patient", name), ("Recorded", start ->
     end), ("Length", ...) read from the file's header -- and its duration
@@ -395,15 +383,16 @@ def ask_to_analyse(parent, name: str = '', session_dir: str = '') -> bool:
     """"This recording is not analyzed. Would you like to analyse it?" in the
     app's own theme (navy panel, blue accent -- the colours of the other
     Holter dialogs): the recording (patient `name`, start -> end and length
-    read from `session_dir`) in a card, what the analysis does and about how
-    long it takes; True for Analyse. Was the plain Windows message box, then
-    a GitHub-dark box with a green border and a green Yes."""
+    read from `session_dir`) in a card; True for Analyse. Was the plain
+    Windows message box, then a GitHub-dark box with a green border and a
+    green Yes; the line under the card (what the analysis finds, about how
+    long it takes) was taken out 2026-12-08 (the user)."""
     from PyQt5.QtCore import Qt
     from PyQt5.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
     from .holter_helpers import (UI_ACCENT, UI_ACCENT_HOVER, UI_BORDER, UI_MUTED, UI_PANEL,
                                  UI_PANEL_ALT, UI_TEXT, UI_WARNING)
 
-    rows, duration = _recording_rows(name, session_dir)
+    rows, _ = _recording_rows(name, session_dir)
 
     dialog = QDialog(parent, Qt.Dialog | Qt.FramelessWindowHint)
     dialog.setObjectName("analyseAsk")
@@ -459,14 +448,8 @@ def ask_to_analyse(parent, name: str = '', session_dir: str = '') -> bool:
     card = _recording_card(rows)
     if card is not None:
         layout.addWidget(card)
-
-    # what happens, and about how long
-    what = QLabel("Arrhythmia segments, PVC / PAC beats, ST / QRS axis and Full Disclosure beats "
-                  "are found once and saved; the recording then opens."
-                  + (f"  Takes {_expected_minutes_text(duration)}." if duration > 0 else ""))
-    what.setWordWrap(True)
-    what.setStyleSheet(f"color:{UI_MUTED}; font-size:11px;")
-    layout.addWidget(what)
+    # (the line under the card -- what the analysis finds and about how long
+    # it takes -- taken out 2026-12-08, the user)
 
     buttons = QHBoxLayout()
     buttons.setSpacing(10)

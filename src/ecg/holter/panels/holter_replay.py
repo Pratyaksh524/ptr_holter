@@ -521,7 +521,6 @@ class HolterReplayPanel(QWidget):
             "Magnifying Glass": 126,
             "Gain Settings": 110,
             "Paper speed:25mm/s": 144,
-            "Add Event(space)": 130,
             "Adjust strip position": 146,
             "Strip Length:10s": 120,
         }
@@ -551,7 +550,8 @@ class HolterReplayPanel(QWidget):
             ("NAVIGATE", ["Patient information", "Full Disc.", "Goto Template"]),
             ("MEASURE", ["Measuring Ruler", "Parallel Ruler", "Magnifying Glass"]),
             ("DISPLAY", ["Gain Settings", "Paper speed:25mm/s", "Strip Length:10s", "Adjust strip position"]),
-            ("EVENTS", ["Add Event(space)"]),
+            # (EVENTS > "Add Event(space)" moved to the Full Disclosure
+            # bottom bar, 2026-12-08, the user)
         ]
         for g_index, (group_name, tools) in enumerate(tool_groups):
             if g_index:
@@ -668,11 +668,6 @@ class HolterReplayPanel(QWidget):
             HolterToolHandlers.handle_goto_template(self)
             return
         
-        # Add Event
-        if "Add Event" in tool_name or "space" in tool_name.lower():
-            HolterToolHandlers.handle_add_event(self)
-            return
-
         # Tool name conversions
         if "Measuring Ruler" in tool_name:
             tool_name = TOOL_RULER
