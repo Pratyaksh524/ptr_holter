@@ -89,6 +89,7 @@ from ..holter_helpers import (
     _format_system_time, _recording_start_time, _sec_to_hms, _style_btn, _table_style,
 )
 from ..theme import COL_BLACK, COL_GREEN, COL_GRID_MAJOR, COL_GRID_MINOR, COL_YELLOW
+from .holter_st import _TrendProgressDialog
 
 # (button text, icon kind, page title) -- top to bottom; the text breaks
 # where the button shows it (the title is also the button's tooltip)
@@ -1373,6 +1374,25 @@ class _QtBeatCanvas(QWidget):
         p.end()
 
 
+class _QtProgressDialog(_TrendProgressDialog):
+    """The popup while a recording's QT is measured the first time
+    (2026-12-08, the user): up as soon as UTILITIES opens on the QT Dispersion
+    page with no saved measurement, gone by itself when the measuring ends
+    -- no OK to click, the page then shows the result. ST TENDENCY's
+    progress popup (holter_st._TrendProgressDialog: the app's dark style,
+    the bar with "N of M frames of 10 s (x%)", the seconds gone). Its
+    button (or Esc) only hides it: the measuring can't be stopped and goes
+    on, the page's status line keeps its percent."""
+
+    def __init__(self, parent):
+        super().__init__(parent, "Every 10 s frame of the recording: the median beats of the 12 leads and "
+                                 "each lead's QT (T end by the tangent method). Measured once, then kept "
+                                 "for the recording.")
+        self._title.setText("Measuring the QT of the 12 leads")
+        self._btn.setText("Run in background")
+        self.cancelled.connect(self.close)
+
+
 class _QtDispersionPage(QWidget):
     """QT / QTc / QT dispersion of the recording (qt_dispersion): the four
     histograms with their figures, the trends over the recording, a frame's
@@ -1380,7 +1400,8 @@ class _QtDispersionPage(QWidget):
     leads or one lead), heart-rate band and QTc formula are chosen at the
     top; the band picks the frames of the histograms and figures (the
     trends show every frame). A frame in Atrial Flutter has no QT
-    (_apply_rhythms)."""
+    (_apply_rhythms), nor one whose signal can't be read (qt_dispersion.
+    WHY_UNREADABLE)."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1390,6 +1411,8 @@ class _QtDispersionPage(QWidget):
         self._raw: Optional[dict] = None        # qt_dispersion's result as measured (cached)
         self._pending = False           # the recording's QT is to be measured when the page is shown
         self._loading_path = ""
+        self._progress: Optional[_QtProgressDialog] = None    # up while the QT is measured
+        self._progress_total = 0        # its frames of 10 s
         self._selected: Optional[float] = None
         self._build_ui()
 
@@ -1493,7 +1516,7 @@ class _QtDispersionPage(QWidget):
         rl.addWidget(self._beat, 1)
         note = QLabel("Blue: QRS onset (all leads). Yellow: the lead's T end (tangent). One scale for all "
                       "leads. '--': not measured (T wave under 0.15 mV, a noisy lead, its T peak far from "
-                      "the other leads', or Atrial Flutter).")
+                      "the other leads', Atrial Flutter, or a signal that can't be read).")
         note.setWordWrap(True)
         note.setStyleSheet(f"color:{UI_MUTED};font-size:10px;background:transparent;border:none;")
         rl.addWidget(note)
@@ -1506,6 +1529,7 @@ class _QtDispersionPage(QWidget):
     def set_session(self, session_dir: str, duration_sec: float):
         """The opened recording; its QT is measured (or read from its cache)
         when the page is shown."""
+        self._close_progress()
         self._session_dir = session_dir or ""
         self._duration = float(duration_sec or 0.0)
         self._result = None
@@ -1551,15 +1575,34 @@ class _QtDispersionPage(QWidget):
         if not path or not os.path.exists(path):
             self._status.setText("No recording file.")
             return
-        from ..qt_dispersion import qt_dispersion_async
+        from ..qt_dispersion import get_cached_qt_dispersion, qt_dispersion_async
         self._loading_path = path
         self._status.setText("Measuring the QT of the 12 leads ...")
+        if get_cached_qt_dispersion(path) is None:
+            self._show_progress()        # not measured yet: the popup until it is
         qt_dispersion_async(path, lambda res, p=path: self._on_done(p, res),
                             lambda frac, p=path: self._on_progress(p, frac))
 
     def _on_progress(self, path: str, frac: float):
         if path == self._loading_path and self._result is None:
             self._status.setText(f"Measuring the QT of the 12 leads ... {frac * 100:.0f} %")
+            if self._progress is not None:
+                total = max(1, self._progress_total)
+                self._progress.set_progress(min(total, int(round(frac * total))), total)
+
+    def _show_progress(self):
+        from ..ischemia_detection import _chunks
+        self._close_progress()
+        self._progress_total = sum(1 for _ in _chunks(self._duration))     # the frames measured
+        dlg = _QtProgressDialog(self)
+        dlg.finished.connect(lambda _r=0, d=dlg: setattr(self, '_progress', None) if self._progress is d else None)
+        self._progress = dlg
+        dlg.show()
+
+    def _close_progress(self):
+        dlg, self._progress = self._progress, None
+        if dlg is not None:
+            dlg.close()
 
     def _on_done(self, path: str, result: dict):
         if path != self._path():
@@ -1584,6 +1627,7 @@ class _QtDispersionPage(QWidget):
             best = self._extreme('qt')
         if best is not None:
             self._select(best)
+        self._close_progress()          # by itself, no OK (the page shows the result now)
 
     # -- figures -----------------------------------------------------------
     def _values(self, in_band: bool = True):
@@ -1694,10 +1738,11 @@ class _QtDispersionPage(QWidget):
         self._selected = float(f[0])
         self._trend.set_cursor((float(f[0]) + float(f[1])) / 2.0)
         try:
-            from ..qt_dispersion import WHY_RHYTHM, frame_beat
+            from ..qt_dispersion import WHY_RHYTHM, WHY_UNREADABLE, frame_beat
             beat = frame_beat(self._path(), float(f[0]), float(f[1]))
-            if beat is not None and str(f[6]).startswith(WHY_RHYTHM):
-                # an Atrial Flutter frame: the beats, no T end / QT (on an F wave)
+            if beat is not None and str(f[6]).startswith((WHY_RHYTHM, WHY_UNREADABLE)):
+                # an Atrial Flutter frame (T end on an F wave) or one whose
+                # signal can't be read: the beats, no T end / QT
                 n = len(beat.get('qt') or [])
                 beat['qt'] = [None] * n
                 if beat.get('t_end') is not None:
@@ -1726,9 +1771,11 @@ class _QtDispersionPage(QWidget):
         n = sum(q is not None for q in f[5])
         if v is not None:
             lines.append(f"QT {v['qt']:.0f} ms (mean of {n} leads) &nbsp; QTc {v['qtc']:.0f} ms ({formula})")
-        from ..qt_dispersion import WHY_RHYTHM
+        from ..qt_dispersion import WHY_RHYTHM, WHY_UNREADABLE
         if str(f[6]).startswith(WHY_RHYTHM):
             lines.append(f"<span style='color:{UI_MUTED}'>{f[6]}: the F waves hide the T end</span>")
+        elif str(f[6]).startswith(WHY_UNREADABLE):
+            lines.append(f"<span style='color:{UI_MUTED}'>QT not measured: {f[6]}</span>")
         elif v is not None and v['qtd'] is not None:
             lines.append(f"QTd {v['qtd']:.0f} ms &nbsp; QTcd {v['qtcd']:.0f} ms")
         else:

@@ -19,7 +19,7 @@ Screens:
  12. HolterAFPanel            - AF episode browser
  13. HolterSTPanel            - ST tendency per channel
  14. HolterEditEventPanel     - Edit events with strip thumbnails
- 15. HolterEditStripsPanel    - Edit strips (max HR, min HR, sinus max/min thumbnails)
+ 15. HolterEditSegmentsPanel  - Edit segments (max HR, min HR, sinus max/min thumbnails)
  16. HolterReportTablePanel   - Hour-by-hour report table
  17. HolterUtilitiesPanel     - UTILITIES tab, right of HRV: QT Dispersion (to come) / Sleep Apnea screening
  18. HolterMainWindow         - Orchestrates all panels in tabbed layout
@@ -1122,7 +1122,7 @@ from .panels.holter_af import HolterAFPanel
 from .panels.holter_events import HolterEventsPanel
 from .panels.holter_st import HolterSTPanel
 from .panels.holter_edit_event import HolterEditEventPanel
-from .panels.holter_edit_strips import HolterEditStripsPanel
+from .panels.holter_edit_segments import HolterEditSegmentsPanel
 from .panels.holter_report_table import HolterReportTablePanel
 from .panels.holter_recordings import HolterRecordManagementPanel
 from .panels.holter_preview import HolterInsightPanel
@@ -1308,7 +1308,7 @@ class HolterMainWindow(QDialog):
             'af analysis': 'af analysis',
             'st tendency': 'st tendency',
             'edit event': 'edit event',
-            'edit strips': 'edit strips',
+            'edit segments': 'edit segments',
             'report table': 'report table',
             'hrv': 'hrv',
             'recordings': 'recordings',
@@ -1516,7 +1516,7 @@ class HolterMainWindow(QDialog):
             self._focus_tab('ST TENDENCY')
         elif key in {'edit event', 'pace spike', 'add event'}:
             self._focus_tab('EDIT PAC/PVC EVENTS')
-        elif key == 'edit strips':
+        elif key == 'edit segments':
             self._focus_tab('EDIT SEGMENTS')
         elif key == 'report table':
             self._focus_tab('REPORT TABLE')
@@ -1880,7 +1880,7 @@ class HolterMainWindow(QDialog):
                 painter.drawLine(15, 5, 19, 9)
                 painter.drawLine(3, 21, 7, 20)
 
-            elif tab_type == "EDIT STRIPS":
+            elif tab_type == "EDIT SEGMENTS":
                 # Strip scissors / edit
                 painter.setPen(QPen(QColor('#8D6E63'), 1.8))
                 painter.drawRect(4, 6, 16, 12)
@@ -2047,12 +2047,12 @@ class HolterMainWindow(QDialog):
         self._edit_event_panel.seek_requested.connect(self._on_seek_requested)
         self._tabs.addTab(self._edit_event_panel, _make_icon("EDIT EVENT"), "EDIT PAC/PVC EVENTS")       # tab text renamed 2026-12-07 (user); the icon / focus key stays EDIT EVENT
 
-        # Edit Strips
-        self._edit_strips_panel = HolterEditStripsPanel()
-        self._edit_strips_panel.set_session_dir(self.session_dir)
-        self._edit_strips_panel.seek_requested.connect(self._on_seek_requested)
-        self._edit_strips_panel.load_events(self._build_segment_events(), self._summary, self._metrics_list)
-        self._tabs.addTab(self._edit_strips_panel, _make_icon("EDIT STRIPS"), "EDIT SEGMENTS")       # tab text renamed 2026-12-07 (user); the icon key stays EDIT STRIPS
+        # Edit Segments
+        self._edit_segments_panel = HolterEditSegmentsPanel()
+        self._edit_segments_panel.set_session_dir(self.session_dir)
+        self._edit_segments_panel.seek_requested.connect(self._on_seek_requested)
+        self._edit_segments_panel.load_events(self._build_segment_events(), self._summary, self._metrics_list)
+        self._tabs.addTab(self._edit_segments_panel, _make_icon("EDIT SEGMENTS"), "EDIT SEGMENTS")       # tab text renamed 2026-12-07, the icon key / panel names 2026-12-08 (user)
 
         # Report Table
         self._report_table_panel = HolterReportTablePanel()
@@ -2233,7 +2233,7 @@ class HolterMainWindow(QDialog):
     def _broadcast_replay_frame(self, data, beat_annotations=None, start_sec=0.0):
         for panel in [getattr(self, p, None) for p in [
             '_replay_panel', '_lorenz_panel', '_hist_panel', '_af_panel',
-            '_st_panel', '_edit_event_panel', '_edit_strips_panel', '_events_panel',
+            '_st_panel', '_edit_event_panel', '_edit_segments_panel', '_events_panel',
             '_expert_panel', '_template_panel', '_hrv_panel',
             '_lorenz_tab_panel'
         ]]:
@@ -2352,8 +2352,8 @@ class HolterMainWindow(QDialog):
             self._events_panel.load_events(events, self._summary)
         if hasattr(self, '_edit_event_panel'):
             self._edit_event_panel.load_events(events, self._summary)
-        if hasattr(self, '_edit_strips_panel'):
-            self._edit_strips_panel.load_events(self._build_segment_events(), self._summary, self._metrics_list)
+        if hasattr(self, '_edit_segments_panel'):
+            self._edit_segments_panel.load_events(self._build_segment_events(), self._summary, self._metrics_list)
 
     def _build_segment_events(self) -> list:
         """EDIT SEGMENTS' list (2026-12-07, the user: segments, not the PVC /
@@ -2654,9 +2654,9 @@ class HolterMainWindow(QDialog):
         if hasattr(self, '_edit_event_panel'):
             self._edit_event_panel.set_session_dir(self.session_dir)
             self._edit_event_panel.load_events(events, self._summary)
-        if hasattr(self, '_edit_strips_panel'):
-            self._edit_strips_panel.set_session_dir(self.session_dir)
-            self._edit_strips_panel.load_events(self._build_segment_events(), self._summary, self._metrics_list)
+        if hasattr(self, '_edit_segments_panel'):
+            self._edit_segments_panel.set_session_dir(self.session_dir)
+            self._edit_segments_panel.load_events(self._build_segment_events(), self._summary, self._metrics_list)
         if hasattr(self, '_wave_panel'):
             self._wave_panel.set_live_source(self._live_source)
         if hasattr(self, '_record_mgmt_panel'):
@@ -2975,8 +2975,8 @@ class HolterMainWindow(QDialog):
             self._edit_event_panel.set_session_dir(self.session_dir)
         if hasattr(self, '_events_panel'):
             self._events_panel.set_session_dir(self.session_dir)
-        if hasattr(self, '_edit_strips_panel'):
-            self._edit_strips_panel.set_session_dir(self.session_dir)
+        if hasattr(self, '_edit_segments_panel'):
+            self._edit_segments_panel.set_session_dir(self.session_dir)
         if writer and not hasattr(self, '_status_bar'):
             self._status_bar = HolterStatusBar(self, target_hours=self._duration_hours)
             self._status_bar.stop_requested.connect(self._stop_recording)
@@ -2996,8 +2996,8 @@ class HolterMainWindow(QDialog):
             self._edit_event_panel.set_session_dir(self.session_dir)
         if hasattr(self, '_events_panel'):
             self._events_panel.set_session_dir(self.session_dir)
-        if hasattr(self, '_edit_strips_panel'):
-            self._edit_strips_panel.set_session_dir(self.session_dir)
+        if hasattr(self, '_edit_segments_panel'):
+            self._edit_segments_panel.set_session_dir(self.session_dir)
         if getattr(self, "_replay_engine", None) and self._replay_engine.is_playing():
             self._replay_engine.pause()
         if hasattr(self, "_replay_panel"):

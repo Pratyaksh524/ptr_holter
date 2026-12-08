@@ -53,7 +53,18 @@ Per 10 s frame -- the Full Disclosure frame (ischemia_detection._chunks):
      >= MIN_LEADS leads measured, QTd = max - min. The RR for the QTc is
      the median RR of the kept beats. A frame's 'why' is WHY_FEW_LEADS
      under MIN_LEADS (no QTd), its leads' QTs are kept.
-  7. Where the frames are shown (the page, the QT REPORT), a frame in an
+  7. A frame whose signal can't be read has no QT (2026-12-08):
+     pqrst_measure.frame_status on the raw frame not 'ok' -- Lead II signal
+     quality under sqi_min ('noise'), a test signal, the same waveform on
+     every lead. Its hr / rr / QRS stay, its why is WHY_UNREADABLE. The
+     same check as the Full Disclosure top bar's and the report's interval
+     statistics' (pqrst_measure.summarize: no QT unless 'ok'); the page
+     had measured through it -- 2026-11-28_15-04-51, QT 346 ms at 15:20:51
+     on the median beats of muscle noise over a Flutter (the detector's
+     Unidentified there, the Full Disclosure '--'), 358 ms on a square
+     test wave at 15:34:21 - 15:34:51 (the QT REPORT's Max QTc 413 ms).
+     ~3 ms a frame.
+  8. Where the frames are shown (the page, the QT REPORT), a frame in an
      Atrial Flutter segment has no QT (rhythm_frames; the F waves hide the
      T end -- pqrst_measure.NO_QT_RHYTHMS, as the Full Disclosure top bar).
 
@@ -121,6 +132,11 @@ WHY_MIXED = 'beats of different shapes'
 WHY_NO_QRS = 'QRS not found'
 WHY_WIDE_QRS = 'wide QRS'
 WHY_FEW_LEADS = 'too few leads with a T end'
+# a frame whose signal can't be read (pqrst_measure.frame_status not 'ok'):
+# no QT, its why WHY_UNREADABLE + ' (' + the reason + ')' (2026-12-08)
+WHY_UNREADABLE = 'signal not readable'
+_UNREADABLE_REASON = {'noise': 'noise', 'test_signal': 'test signal',
+                      'non_ecg': 'the same waveform on every lead'}
 
 
 def _aligned(data: np.ndarray, peaks: List[int], ref_idx: int, fs: float):
@@ -328,13 +344,17 @@ def frame_beat(path: str, start_sec: float, end_sec: float) -> Optional[Dict[str
 def compute_qt_dispersion(path: str, progress: Optional[Callable[[float], None]] = None) -> Dict[str, Any]:
     """Every 10 s frame of the recording at `path` (measure_frame):
     {'leads': [...], 'frames': [[start s, end s, hr, rr_ms, qrs_ms, [qt ms |
-    None per lead], why], ...]}. Blocking; cached (get_cached_qt_dispersion).
-    `progress(fraction)` is called as it goes."""
+    None per lead], why], ...]}. A frame whose signal can't be read
+    (pqrst_measure.frame_status not 'ok') keeps its hr / rr / QRS, its QTs
+    None, its why WHY_UNREADABLE (module docstring, step 7). Blocking;
+    cached (get_cached_qt_dispersion). `progress(fraction)` is called as it
+    goes."""
     import json
     import os
     import threading
     from .file_format import ECGHFileReader
     from .ischemia_detection import _CHUNK_PAD_SEC, _chunks
+    from .pqrst_measure import frame_status
     from ecg.pan_tompkins import pan_tompkins
     reader = ECGHFileReader(path)
     try:
@@ -353,6 +373,10 @@ def compute_qt_dispersion(path: str, progress: Optional[Callable[[float], None]]
                     m = measure_frame(data, names[:data.shape[0]], fs, lo, hi, pan_tompkins)
                     qt = list(m['qt']) + [None] * (len(names) - len(m['qt']))
                     row = [t, t_end, m['hr'], m['rr_ms'], m['qrs_ms'], qt, m['why']]
+                    status = frame_status(reader, t, t_end)
+                    if status != 'ok':
+                        row[5] = [None] * len(names)
+                        row[6] = f"{WHY_UNREADABLE} ({_UNREADABLE_REASON.get(status, status)})"
             except Exception as e:
                 print(f"[QT Dispersion] Frame {t:.0f} s: {e}")
             frames.append(row)
@@ -598,9 +622,10 @@ def rhythm_frames(frames: list, spans) -> list:
     check of measure_frame (regular RR, alike beats and leads, 0.33 mV, one
     T peak place on every lead); the tangent T end lands on whichever is a
     hair deeper -- 2026-11-28_15-04-51, Flutter 5:1 at 60 bpm, QT 566 at
-    15:20:01 (on the F wave at R+440 ms; 344 at 15:20:51 on the one at R+244,
-    a frame the detector calls Unidentified -- muscle noise -- so not left
-    out here), 368 with QTd at 15:21:41. Applied where the
+    15:20:01 (on the F wave at R+440 ms; 346 at 15:20:51 on an earlier
+    one, a frame the detector calls Unidentified -- muscle noise -- left
+    out by compute_qt_dispersion's readability check, WHY_UNREADABLE, not
+    here), 368 with QTd at 15:21:41. Applied where the
     frames are shown (the page, the QT REPORT), not to the cache, so the
     doctor's segment changes count without measuring again."""
     spans = [(float(s), float(e), str(lbl)) for s, e, lbl in spans or []]

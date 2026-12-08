@@ -880,7 +880,7 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
     out['tachy'] = {'sec': tachy, 'pct': (100.0 * tachy / duration) if duration > 0 else 0.0}
     out['brady'] = {'sec': brady, 'pct': (100.0 * brady / duration) if duration > 0 else 0.0}
 
-    # Sinus Max / Min: hr_focus (EDIT STRIPS shows the same)
+    # Sinus Max / Min: hr_focus (EDIT SEGMENTS shows the same)
     try:
         from .hr_focus import hr_focus_points
         focus = hr_focus_points(session_dir)
@@ -3200,7 +3200,8 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     #    heart rate: the page's defaults (the boxes' titles name the channel
     #    and the formula; no method note under the title -- the user took it
     #    out, the same day). A frame in Atrial Flutter has no QT (2026-12-08),
-    #    as on the page.
+    #    nor one whose signal can't be read (qt_dispersion.WHY_UNREADABLE), as
+    #    on the page; the hourly HR counts every readable frame.
     try:
         _qt_result = _load_qt_dispersion(session_dir)
         if _qt_result is not None:
@@ -3249,26 +3250,37 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                 story.append(Spacer(1, 1.5*mm))
 
             # the hourly table: one row per hour of the recording (as the
-            # hourly statistics sheet), the frames with a QT in that hour
+            # hourly statistics sheet). HR: every frame of that hour with a
+            # heart rate, its QT measured or not (Atrial Flutter, an
+            # irregular RR, a wide QRS ...; 2026-12-08, the user -- was the
+            # frames with a QT only), not a frame whose signal can't be read
+            # (qt_dispersion.WHY_UNREADABLE). QT, QTc, QTd, QTcd: the frames
+            # with a QT in that hour.
+            from .qt_dispersion import WHY_UNREADABLE
+            _qt_hr = [(f, float(f[2])) for f in _qt_all if f[2] and not str(f[6]).startswith(WHY_UNREADABLE)]
             _qt_hours = {}
+            for f, _hr in _qt_hr:
+                _qt_hours.setdefault(int(float(f[0]) // 3600), ([], []))[0].append(_hr)
             for f, v in _qt_frames:
-                _qt_hours.setdefault(int(float(f[0]) // 3600), []).append(v)
+                _qt_hours.setdefault(int(float(f[0]) // 3600), ([], []))[1].append(v)
 
-            def _qt_cells(_vs):
-                _out = []
-                for _k in ('hr', 'qt', 'qtc', 'qtd', 'qtcd'):
-                    _x = [float(v[_k]) for v in _vs if v.get(_k) is not None]
-                    _out += ([f"{min(_x):.0f}", f"{sum(_x) / len(_x):.0f}", f"{max(_x):.0f}"]
-                             if _x else ['--', '--', '--'])
+            def _qt_min_avg_max(_x):
+                return [f"{min(_x):.0f}", f"{sum(_x) / len(_x):.0f}", f"{max(_x):.0f}"] if _x else ['--', '--', '--']
+
+            def _qt_cells(_hrs, _vs):
+                _out = _qt_min_avg_max(_hrs)
+                for _k in ('qt', 'qtc', 'qtd', 'qtcd'):
+                    _out += _qt_min_avg_max([float(v[_k]) for v in _vs if v.get(_k) is not None])
                 return _out
 
             _qt_rows = [['Start time', 'HR (bpm)', '', '', 'QT (ms)', '', '', 'QTc (ms)', '', '',
                          'QTd (ms)', '', '', 'QTcd (ms)', '', ''],
                         [''] + ['Min', 'Avg', 'Max'] * 5]
             for _h in range(_detail_hours):
-                _vs = _qt_hours.get(_h)
-                _qt_rows.append([_hour_label(_h)] + (_qt_cells(_vs) if _vs else [''] * 15))
-            _qt_rows.append(['Total'] + (_qt_cells([v for _f, v in _qt_frames]) if _qt_frames else ['--'] * 15))
+                _hv = _qt_hours.get(_h)
+                _qt_rows.append([_hour_label(_h)] + (_qt_cells(*_hv) if _hv else [''] * 15))
+            _qt_rows.append(['Total'] + (_qt_cells([_hr for _f, _hr in _qt_hr], [v for _f, v in _qt_frames])
+                                         if _qt_hr or _qt_frames else ['--'] * 15))
             _qt_table = Table(_qt_rows, colWidths=[24*mm] + [10.4*mm] * 15, repeatRows=2)
             _qt_table.setStyle(TableStyle([
                 ('BACKGROUND', (0, 0), (-1, 1), GRAY),

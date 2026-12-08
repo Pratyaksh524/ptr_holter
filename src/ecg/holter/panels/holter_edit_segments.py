@@ -57,8 +57,8 @@ def _es_danger_btn_style() -> str:
 from ..summary_utils import derive_hr_focus_summary
 from .holter_widgets import ClickableSummaryTile, ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas
 
-# 15. HOLTER EDIT STRIPS PANEL
-class HolterEditStripsPanel(QWidget):
+# 15. HOLTER EDIT SEGMENTS PANEL
+class HolterEditSegmentsPanel(QWidget):
     seek_requested = pyqtSignal(float)
 
     def __init__(self, parent=None):
@@ -614,7 +614,7 @@ class HolterEditStripsPanel(QWidget):
                 from ..hr_focus import hr_focus_points
                 points = hr_focus_points(self._session_dir)
             except Exception as e:
-                print(f"[HolterEditStrips] HR focus unavailable: {e}")
+                print(f"[HolterEditSegments] HR focus unavailable: {e}")
                 points = {}
             for key, focus_key in (("max_hr", "max_hr"), ("min_hr", "min_hr"),
                                    ("smax_hr", "sinus_max_hr"), ("smin_hr", "sinus_min_hr")):
@@ -654,7 +654,7 @@ class HolterEditStripsPanel(QWidget):
                     try:
                         data = reader.read_range(t0, t1)
                     except Exception as e:
-                        print(f"[HolterEditStrips] Could not read the {key} strip: {e}")
+                        print(f"[HolterEditSegments] Could not read the {key} strip: {e}")
                 for lead, strip in enumerate(widget["strips"]):
                     if data is not None and getattr(data, "ndim", 0) == 2 and lead < data.shape[0] and data.shape[1] > 0:
                         n = data.shape[1]
