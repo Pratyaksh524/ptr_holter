@@ -510,7 +510,8 @@ class AddEventDialog(QDialog):
         """Save current settings as default."""
         # TODO: Save settings to config file
         from PyQt5.QtWidgets import QMessageBox
-        QMessageBox.information(self, "Settings Saved", "Current settings have been saved as default.")
+        from .panels.holter_hrv import themed_message_box     # readable OK
+        themed_message_box(self, QMessageBox.Information, "Settings Saved", "Current settings have been saved as default.")
     
     def _collect_event_data(self) -> dict:
         """Collect all form data into a dictionary."""

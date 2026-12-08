@@ -42,11 +42,17 @@ try:
                         TOOL_RULER, TOOL_CALIPER, TOOL_MAGNIFY, TOOL_SELECT)
     from .holter_ui import ECGStripCanvas, MagnifierOverlay
     from .panels.holter_widgets import apply_artifact_wiggle_from_recording, StableBeatTimes
+    from .auto_segment_edits import (LABEL_GROUPS, LABEL_COLORS, apply_auto_segments_with_edits,
+                                     apply_edits_to_segments, edited_segments_for, load_edits,
+                                     save_edits, set_label)
 except ImportError:
     from ecg.holter.theme import (COL_BLACK, COL_DARK, COL_GREEN, COL_GREEN_DRK, COL_WHITE, COL_GRID_MAJOR, COL_GRID_MINOR,
                                    TOOL_RULER, TOOL_CALIPER, TOOL_MAGNIFY, TOOL_SELECT)
     from ecg.holter.holter_ui import ECGStripCanvas, MagnifierOverlay
     from ecg.holter.panels.holter_widgets import apply_artifact_wiggle_from_recording, StableBeatTimes
+    from ecg.holter.auto_segment_edits import (LABEL_GROUPS, LABEL_COLORS, apply_auto_segments_with_edits,
+                                               apply_edits_to_segments, edited_segments_for, load_edits,
+                                               save_edits, set_label)
 
 try:
     from utils.settings_manager import SettingsManager
@@ -301,6 +307,373 @@ class HorizontalOnlyScrollArea(QScrollArea):
         event.accept()
 
 
+class LeadOverviewStrip(QWidget):
+    """The strip above the time scrollbar: lead II over a stretch
+    OVERVIEW_FACTOR times the strips' window, with a box over the part the
+    strips show (as the reference Holter's own overview strip). The stretch
+    stays put while the box moves inside it, and moves only when the time
+    scrollbar / wheel takes the box past its edge (set_view); it is read
+    again only then (debounced). Clicking moves the box there and dragging
+    it scrubs, both inside the stretch; the wheel scrolls --
+    each through the dialog's own time-scrollbar path (on_press / on_seek /
+    on_release / on_wheel), so the strips, labels and overlays update exactly
+    as they do from the scrollbar. Reads the recording only; draws nothing
+    over the strips and changes no state of its own outside it."""
+
+    OVERVIEW_FACTOR = 4.0       # the stretch shown: 4 x the window -> the box is a quarter
+    STRIP_HEIGHT = 72           # px, as the reference software's strip
+    _MARGIN_X = 8
+    _RELOAD_MS = 120
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(self.STRIP_HEIGHT)
+        self.setMouseTracking(False)
+        self.setCursor(Qt.PointingHandCursor)
+        self._reader = None
+        self._lead = None
+        self._lead_name = 'II'
+        self._t0 = None             # recording start (epoch s), for the clock time
+        self._total = 0.0
+        self._view = (0.0, 10.0)    # (start, window) of the strips
+        self._span = None           # (start, end) of the stretch drawn
+        self._env = None            # (lo, hi) per pixel column, already in px
+        self._env_key = None
+        self._mode = 'dark'
+        self._drag = None           # grab offset (s) inside the box while dragging
+        self.on_press = None
+        self.on_seek = None
+        self.on_release = None
+        self.on_wheel = None
+        self._reload_timer = QTimer(self)
+        self._reload_timer.setSingleShot(True)
+        self._reload_timer.timeout.connect(self._reload)
+
+    def set_source(self, reader, start_time=None):
+        self._reader = reader
+        names = list(getattr(reader, 'lead_names', []) or [])
+        self._lead = names.index('II') if 'II' in names else (0 if names else None)
+        self._lead_name = names[self._lead] if self._lead is not None else ''
+        self._t0 = start_time
+        self._env = self._env_key = self._span = None
+        self.update()
+
+    def set_theme(self, mode: str):
+        self._mode = mode
+        self.update()
+
+    def set_view(self, start_sec: float, window_sec: float, total_sec: float):
+        """The strips' window moved / changed (from _update_canvases). As a
+        clinical Holter's overview strip: the stretch stays where it is and
+        only the box moves inside it; the stretch moves only when the box
+        would leave it (the time scrollbar, its arrows or the wheel took the
+        window past an edge) -- then just far enough that the box sits at
+        that edge, so it follows the scroll -- and never on its own (a drag
+        released at the end of the strip leaves it in place). A new window
+        length (the time tabs) or the first view centres a stretch of the
+        new length on the box."""
+        self._view = (float(start_sec), max(0.1, float(window_sec)))
+        self._total = max(0.0, float(total_sec))
+        span_len = min(self._total, self._view[1] * self.OVERVIEW_FACTOR)
+        v0, v1 = self._view[0], self._view[0] + self._view[1]
+        new = None
+        if self._span is None or abs((self._span[1] - self._span[0]) - span_len) > 1e-6:
+            new = v0 + self._view[1] / 2.0 - span_len / 2.0
+        elif v0 < self._span[0] - 1e-6:
+            new = v0                                  # box at the left edge
+        elif v1 > self._span[1] + 1e-6:
+            new = v1 - span_len                       # box at the right edge
+        if new is not None:
+            new = max(0.0, min(new, self._total - span_len))
+            self._span = (new, new + span_len)
+            self._reload_timer.start(self._RELOAD_MS)
+        elif self._env_key is not None and self._env_key[-1] != self._source_settings():
+            self._reload_timer.start(self._RELOAD_MS)   # the strips' filter settings changed
+        self.update()
+
+    def _plot_rect(self):
+        return QRect(self._MARGIN_X, 2, max(10, self.width() - 2 * self._MARGIN_X), self.height() - 4)
+
+    def set_filter_source(self, get_canvas):
+        """`get_canvas()`: the Full Disclosure strip of the same lead. Its
+        display filter is run on the stretch shown here, with that strip's
+        own settings (see _filtered), so both show the same wave."""
+        self._filter_source = get_canvas
+
+    def _source_settings(self):
+        """The lead's Full Disclosure strip settings that shape its wave:
+        sampling rate, baseline wander removal on / off and the spans it is
+        bridged across, inverted."""
+        src = None
+        try:
+            src = self._filter_source() if getattr(self, '_filter_source', None) else None
+        except Exception:
+            src = None
+        if src is None:
+            return None
+        spans = tuple((round(float(a), 3), round(float(b), 3))
+                      for a, b in (getattr(src, '_baseline_mask_spans_sec', None) or []))
+        return (float(getattr(src, '_fs', 500.0) or 500.0), bool(getattr(src, '_baseline_filter_on', False)),
+                spans, bool(getattr(src, '_inverted', False)))
+
+    def _filtered(self, x, before, after, start_sec, settings):
+        """`x` through the Full Disclosure strip's own display filter --
+        ECGStripCanvas.set_data on a hidden canvas with the strip's settings:
+        mains (adaptive 50 Hz + 3rd harmonic + notches), the two-stage median
+        baseline wander removal (with its spans), 0.5 Hz high-pass, 3-point
+        median, 25 Hz Gaussian -- with the real samples around the stretch as
+        its padding, as the strip pads with the samples around its page. The
+        same function, so a change to the strip's filter shows here too."""
+        if settings is None:
+            return x
+        fs, bw_on, spans, _inv = settings
+        if getattr(self, '_filter_canvas', None) is None:
+            self._filter_canvas = ECGStripCanvas(None, height=10, show_vertical_lines=False,
+                                                 show_annotations=False, show_rr_numbers=False,
+                                                 draw_background=False)
+        c = self._filter_canvas
+        c._fs = fs
+        c._baseline_filter_on = bw_on
+        c._baseline_mask_spans_sec = list(spans)
+        c.set_data(np.arange(x.size), np.asarray(x, dtype=np.float32), start_sec=start_sec,
+                   context_before=before, context_after=after)
+        out = np.asarray(c._data, dtype=float)
+        return out if out.size == x.size else x
+
+    def _reload(self):
+        """Lead II of the stretch through the Full Disclosure strip's display
+        filter (_filtered) -> per-pixel min / max (the wave drawn)."""
+        if self._reader is None or self._lead is None or self._span is None:
+            return
+        r = self._plot_rect()
+        settings = self._source_settings()
+        key = (round(self._span[0], 3), round(self._span[1], 3), r.width(), r.height(), settings)
+        if key == self._env_key:
+            return
+        before = after = None
+        try:
+            ctx0 = max(0.0, self._span[0] - 2.0)
+            ctx1 = min(self._total or self._span[1], self._span[1] + 2.0)
+            fs_r = float(getattr(self._reader, 'fs', 500) or 500)
+            ctx = self._reader.read_range(ctx0, ctx1)
+            lead_in = int(self._span[0] * fs_r) - int(ctx0 * fs_r)
+            n = int((self._span[1] - self._span[0]) * fs_r)
+            row = np.asarray(ctx[self._lead], dtype=float)
+            if row.size >= lead_in + n > lead_in:
+                x, before, after = row[lead_in:lead_in + n], row[:lead_in], row[lead_in + n:]
+            else:
+                x = np.asarray(self._reader.read_range(self._span[0], self._span[1])[self._lead], dtype=float)
+        except Exception:
+            x = np.zeros(0)
+        if x.size < 4:
+            self._env, self._env_key = None, key
+            self.update()
+            return
+        try:
+            x = self._filtered(x, before, after, self._span[0], settings)
+        except Exception as e:
+            print(f"[Full Disclosure] Overview strip filter: {e}")
+        x = x - float(np.median(x))
+        if settings is not None and settings[3]:
+            x = -x                                  # the strips' Invert
+        cols = r.width()
+        edges = np.linspace(0, x.size, cols + 1).astype(int)
+        edges = np.minimum(edges, x.size - 1)
+        lo = np.minimum.reduceat(x, edges[:-1])
+        hi = np.maximum.reduceat(x, edges[:-1])
+        amp = float(np.percentile(np.abs(x), 99.5)) or 1.0
+        half = r.height() * 0.42
+        scale = half / max(amp, 300.0)      # >= ~0.26 mV of headroom: a flat stretch stays flat
+        mid = r.top() + r.height() / 2.0
+        self._env = (np.clip(mid - hi * scale, r.top(), r.bottom()), np.clip(mid - lo * scale, r.top(), r.bottom()))
+        self._env_key = key
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._span is not None:
+            self._reload_timer.start(self._RELOAD_MS)
+
+    def _sec_to_x(self, sec):
+        r = self._plot_rect()
+        s0, s1 = self._span
+        return r.left() + (sec - s0) / max(1e-9, s1 - s0) * r.width()
+
+    def _x_to_sec(self, x):
+        r = self._plot_rect()
+        s0, s1 = self._span
+        return s0 + (x - r.left()) / max(1, r.width()) * (s1 - s0)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        graph = self._mode == 'graph'
+        p.fillRect(self.rect(), QColor('#FFFFFF' if graph else COL_BLACK))
+        p.setPen(QPen(QColor('#F3A5AF' if graph else '#2A4268'), 1))
+        p.drawRect(self.rect().adjusted(0, 0, -1, -1))
+        r = self._plot_rect()
+        if self._env is not None and self._span is not None:
+            top, bot = self._env
+            p.setPen(QPen(QColor('#1A1A1A' if graph else COL_GREEN), 1))
+            x0 = r.left()
+            for i in range(len(top)):
+                p.drawLine(x0 + i, int(top[i]), x0 + i, int(max(bot[i], top[i] + 1)))
+        if self._span is not None and self._span[1] > self._span[0]:
+            bx0 = self._sec_to_x(self._view[0])
+            bx1 = self._sec_to_x(self._view[0] + self._view[1])
+            box = QRect(int(round(bx0)), 3, max(4, int(round(bx1 - bx0))), self.height() - 7)
+            p.fillRect(box, QColor(230, 74, 94, 40) if graph else QColor(255, 255, 255, 38))
+            p.setPen(QPen(QColor('#E64A5E' if graph else '#3B8EF0'), 1.5))
+            p.drawRect(box)
+        txt = QColor('#990000' if graph else COL_GREEN)
+        p.setPen(txt)
+        f = p.font()
+        f.setPointSize(9)
+        f.setBold(True)
+        p.setFont(f)
+        if self._lead_name:
+            p.drawText(r.left() + 4, 16, self._lead_name)
+        if self._span is not None:
+            if self._t0:
+                stamp = datetime.fromtimestamp(self._t0 + self._span[0]).strftime('%H:%M:%S')
+            else:
+                s = int(self._span[0])
+                stamp = f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+            p.drawText(r.left() + 4, self.height() - 7, stamp)
+        p.end()
+
+    # --- mouse: click / drag the box, wheel -- all through the dialog's scrollbar path
+    def _seek_to(self, start_sec):
+        """The box to `start_sec`, kept inside the stretch shown (a click or
+        drag never moves the stretch itself -- set_view)."""
+        if self.on_seek is None:
+            return
+        lo = self._span[0] if self._span is not None else 0.0
+        hi = (self._span[1] if self._span is not None else self._total) - self._view[1]
+        start_sec = max(lo, min(start_sec, hi))
+        start_sec = max(0.0, min(start_sec, max(0.0, self._total - self._view[1])))
+        self.on_seek(start_sec)
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton or self._span is None:
+            return super().mousePressEvent(event)
+        t = self._x_to_sec(event.pos().x())
+        if self.on_press:
+            self.on_press()
+        if self._view[0] <= t <= self._view[0] + self._view[1]:
+            self._drag = t - self._view[0]          # grabbed the box where it was clicked
+        else:
+            self._drag = self._view[1] / 2.0        # the box centres on the click, then follows
+            self._seek_to(t - self._drag)
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._drag is None or self._span is None:
+            return super().mouseMoveEvent(event)
+        t = self._x_to_sec(event.pos().x())
+        self._seek_to(t - self._drag)
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if self._drag is None:
+            return super().mouseReleaseEvent(event)
+        self._drag = None
+        if self.on_release:
+            self.on_release()       # the stretch stays where it is (set_view)
+        event.accept()
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if delta and self.on_wheel:
+            self.on_wheel(delta / 120.0)
+        event.accept()
+
+
+# The labels a doctor can give a manually marked segment, grouped as the
+# right-click menu shows them (_show_segment_context_menu) and as the
+# label's own arrow menu lists them (_show_relabel_menu). The stored label
+# is "<sub label>(<first letter of the group>)", e.g. "2nd Deg AV Block
+# T2(C)"; the letter picks the colour (MANUAL_LABEL_COLORS).
+MANUAL_SEGMENT_LABELS = {
+    "Supraventricular": [
+        "Atrial Fibrillation 1",
+        "Atrial Fibrillation 2",
+        "Atrial Flutter",
+        "Sinus Arrhythmia",
+        "Missed Beat at 80 bpm",
+        "Missed Beat at 120 bpm",
+        "Atrial Tach",
+        "Paroxysmal A Tach",
+        "Nodal Rhythm",
+        "Supra VTach"
+    ],
+    "Premature": [
+        "Atrial PAC",
+        "Nodal PNC",
+        "PVC1 left Vent",
+        "PVC1 LV Early",
+        "PVC1 LV R on T",
+        "PVC2 Right Vent",
+        "PVC2 RV Early",
+        "PVC2 RV R on T",
+        "Multi-focal PVCs"
+    ],
+    "Ventricular": [
+        "PVCs",
+        "Freq Multi-focal PV",
+        "Trigeminy",
+        "Bigeminy",
+        "R on of PVCs",
+        "Mono VTach",
+        "Poly VTach",
+        "Ventricular Fibrillation",
+        "Asystole"
+    ],
+    "Conduction": [
+        "1st Deg AV Block",
+        "2nd Deg AV Block T1",
+        "2nd Deg AV Block T2",
+        "3rd Deg AV Block",
+        "Rt Bundle Branch Block",
+        "Lt Bundle Branch Block"
+    ],
+    "TV Paced": [
+        "Atrial 80 bpm",
+        "Asynchronous 75 bpm",
+        "Demand Freq Sinus",
+        "Demand Occ Sinus",
+        "Atr-Vent Sequential",
+        "Non-Capture",
+        "Non-Function"
+    ],
+    "ACLS": [
+        "Ventricular Fibrillation",
+        "Poly VTach (Unstable)",
+        "Asystole",
+        "Sinus Bradycardia",
+        "Sinus Tachycardia",
+        "2nd Deg AV Block T",
+        "3rd Deg AV Block",
+        "Rt Bundle Branch B",
+        "Lt Bundle Branch B1",
+        "Narrow QRS Tach",
+        "Wide QRS Tach",
+        "Atrial Fibrillation 1",
+        "Atrial Fibrillation 2",
+        "Atrial Flutter",
+        "Mono VTach (Unstable)",
+        "Torsade de Pointe"
+    ]
+}
+MANUAL_LABEL_COLORS = {
+    "S": "#00FFFF",      # Supraventricular - Cyan
+    "P": "#FF00FF",      # Premature - Magenta
+    "V": "#FF3333",      # Ventricular - Red
+    "C": "#FFA500",      # Conduction - Orange
+    "T": "#9932CC",      # TV Paced - Dark Orchid (Purple)
+    "A": "#FFFF00",      # ACLS - Yellow
+}
+
+
 class SegmentOverlay(QWidget):
     """
     Transparent overlay that draws segment selection rectangles across all leads.
@@ -316,6 +689,12 @@ class SegmentOverlay(QWidget):
         self._drag_start_x = None
         self._drag_end_x   = None
         self._segments     = []   # list of {start_x, end_x, start_sec, end_sec, label, color, start_time_str, end_time_str}
+        # Where the last paint drew each segment's (auto or manual) label
+        # and its menu arrow (overlay = canvas frame coordinates):
+        # [{'label_rect', 'arrow_rect', 'seg'}] -- HolterFullDisclosureDialog.eventFilter
+        # hit-tests clicks (the arrow opens the relabel menu) and tooltips
+        # against them, since this overlay lets the mouse through.
+        self._label_hits   = []
 
     def set_drag(self, start_x, end_x):
         self._drag_start_x = start_x
@@ -327,15 +706,19 @@ class SegmentOverlay(QWidget):
         self._drag_end_x   = None
         self.update()
 
-    def add_segment(self, start_x, end_x, start_sec, end_sec, label, color, start_time_str='', end_time_str='', auto=False, true_mid_x=None, layer=0):
+    def add_segment(self, start_x, end_x, start_sec, end_sec, label, color, start_time_str='', end_time_str='', auto=False, true_mid_x=None, layer=0,
+                    edited=False, original_label=''):
         # layer: text row for this segment's label/times. Rhythm segments use
         # row 0; bundle branch blocks (drawn alongside a rhythm over the same
         # time) use row 1, above row 0, so the two sets of text never overlap.
+        # edited / original_label: an auto segment whose label a doctor
+        # changed (auto_segment_edits) -- dashed border, pencil mark.
         self._segments.append({
             'start_x': start_x, 'end_x': end_x,
             'start_sec': start_sec, 'end_sec': end_sec, 'auto': bool(auto),
             'label': label, 'color': color, 'start_time_str': start_time_str, 'end_time_str': end_time_str,
             'true_mid_x': true_mid_x, 'layer': int(layer),
+            'edited': bool(edited), 'original_label': original_label or '',
         })
         self.update()
 
@@ -363,6 +746,8 @@ class SegmentOverlay(QWidget):
                 painter.setPen(QPen(QColor("#FFFFFF"), 1, Qt.DashLine))
                 painter.drawRect(x1, 0, x2 - x1, h - 1)
 
+        self._label_hits = []
+
         # 2. Finalized labeled segments
         # Drawn in left-to-right pixel order (not insertion order) so the
         # collision guard below -- which only ever looks at the PREVIOUS
@@ -385,9 +770,11 @@ class SegmentOverlay(QWidget):
             except Exception:
                 c = QColor("#FFFF00")
             is_auto = bool(seg.get('auto', False))
+            is_edited = is_auto and bool(seg.get('edited', False))
             painter.fillRect(sx, 0, ex - sx, h,
                              QColor(c.red(), c.green(), c.blue(), 38 if is_auto else 55))
-            painter.setPen(QPen(c, 1, Qt.SolidLine))
+            # a doctor's relabel: dashed border (the machine's own: solid)
+            painter.setPen(QPen(c, 1, Qt.DashLine if is_edited else Qt.SolidLine))
             painter.drawRect(sx, 0, ex - sx, h - 1)
 
             # Prefer the segment's true time-midpoint (see
@@ -397,6 +784,8 @@ class SegmentOverlay(QWidget):
             true_mid_x = seg.get('true_mid_x')
             mid_x = true_mid_x if true_mid_x is not None else (sx + ex) // 2
             lbl = seg.get('label', '')
+            if is_edited:
+                lbl = lbl + " ✎"        # pencil: changed by the doctor
             start_sec = seg.get('start_sec', 0)
             end_sec = seg.get('end_sec', 0)
             start_time_str = seg.get('start_time_str', '')
@@ -423,7 +812,14 @@ class SegmentOverlay(QWidget):
             time_w = painter.fontMetrics().horizontalAdvance(time_str) if time_str else 0
 
             spacer_w = 4 if time_str else 0
-            total_w = lbl_w + spacer_w + time_w
+            # every segment's label ends with a small down arrow: the
+            # relabel menu (HolterFullDisclosureDialog._show_relabel_menu).
+            # Auto and manual alike -- a doctor who marked a segment with
+            # the wrong label changes it from here. Only an auto segment
+            # shows that it was changed (dashed border, pencil); a manual
+            # segment is the doctor's own label either way.
+            arrow_w = 12
+            total_w = lbl_w + spacer_w + time_w + (4 + arrow_w if arrow_w else 0)
 
             # The label always draws -- never hidden. It used to be hidden
             # whenever it didn't fit the segment's pixel width or would
@@ -470,6 +866,25 @@ class SegmentOverlay(QWidget):
                 painter.setFont(t_font)
                 painter.setPen(QPen(QColor("#FFFFFF")))
                 painter.drawText(start_text_x + lbl_w + spacer_w, text_y, time_str)
+
+            if arrow_w:
+                ax = start_text_x + lbl_w + spacer_w + time_w + 4
+                arrow_rect = QRect(ax, text_y - 10, arrow_w, 12)
+                painter.setPen(QPen(QColor(255, 255, 255, 140), 1))
+                painter.setBrush(QColor(0, 0, 0, 120))
+                painter.drawRoundedRect(arrow_rect, 2, 2)
+                from PyQt5.QtCore import QPointF
+                from PyQt5.QtGui import QPolygonF
+                cx, cy = arrow_rect.center().x() + 0.5, arrow_rect.center().y() + 1.0
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor("#FFFFFF"))
+                painter.drawPolygon(QPolygonF([QPointF(cx - 3.5, cy - 2), QPointF(cx + 3.5, cy - 2), QPointF(cx, cy + 2.5)]))
+                painter.setBrush(Qt.NoBrush)
+                self._label_hits.append({
+                    'label_rect': QRect(start_text_x, text_y - 12, total_w, 16),
+                    'arrow_rect': arrow_rect.adjusted(-3, -3, 3, 3),
+                    'seg': seg,
+                })
 
             last_label_right_edges[layer] = start_text_x + total_w
 
@@ -808,7 +1223,7 @@ class HolterFullDisclosureDialog(QDialog):
             cached = get_cached_detection(reader_path) if reader_path else None
             if cached is not None or not reader_path:
                 self._snapshot_state("Auto Arrhythmia Detection")
-                added = apply_auto_segments_to_engine(self._engine, segments=cached)
+                added = apply_auto_segments_with_edits(self._engine, segments=cached)
                 if added is not None:
                     print(f"[Full Disclosure] Added {added} automatic rhythm regions.")
                 self._auto_marking_visible = True
@@ -845,7 +1260,7 @@ class HolterFullDisclosureDialog(QDialog):
         try:
             from .auto_segment_arrthymia_detection import apply_auto_segments_to_engine
             self._snapshot_state("Auto Arrhythmia Detection")
-            added = apply_auto_segments_to_engine(self._engine, segments=segments)
+            added = apply_auto_segments_with_edits(self._engine, segments=segments)
             if added is not None:
                 print(f"[Full Disclosure] Added {added} automatic rhythm regions.")
         except Exception as e:
@@ -908,6 +1323,10 @@ class HolterFullDisclosureDialog(QDialog):
         RR / HR numbers inside them, and repaint. Display only -- nothing
         here touches auto-marking, the segment overlay or the events."""
         spans = []
+        try:   # a doctor's relabel to / from VFib moves where the numbers hide
+            segments = apply_edits_to_segments(segments, os.path.dirname(self._engine.ecgh_path))
+        except Exception:
+            pass
         for seg in segments or []:
             if str(seg.get('label', '')) == 'Ventricular Fibrillation':
                 try:
@@ -976,7 +1395,7 @@ class HolterFullDisclosureDialog(QDialog):
                 # self._engine._structured_events from earlier in this same
                 # app run (if any) is still shown; otherwise the user can
                 # just click the button again to redo detection.
-                added = apply_auto_segments_to_engine(self._engine, segments=cached)
+                added = apply_auto_segments_with_edits(self._engine, segments=cached)
                 if added is not None:
                     print(f"[Full Disclosure] Restored {added} automatic rhythm regions from a prior session.")
             # If any auto segments were deleted in this session, keep them deleted
@@ -1432,6 +1851,13 @@ class HolterFullDisclosureDialog(QDialog):
         _assets_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', 'assets'))
         _arrow_left = os.path.join(_assets_dir, 'scrollbar_arrow_left.png').replace('\\', '/')
         _arrow_right = os.path.join(_assets_dir, 'scrollbar_arrow_right.png').replace('\\', '/')
+        # The arrow buttons (add-line / sub-line) set their height here as
+        # well as their width: the Holter main window, this dialog's parent,
+        # styles every scrollbar under it with
+        # "QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }"
+        # (holter_helpers._global_style). With only a width here, that
+        # inherited height 0 made both buttons 20 x 0 px -- the left / right
+        # arrows were gone from the strip's scrollbar.
         self.time_scrollbar.setStyleSheet(f"""
             QScrollBar:horizontal {{
                 background: #16233A; height: 18px; border: 1px solid #2A4268; border-radius: 9px; margin: 0 20px;
@@ -1442,11 +1868,11 @@ class HolterFullDisclosureDialog(QDialog):
             QScrollBar::handle:horizontal:hover {{ background: #6AAEFF; }}
             QScrollBar::handle:horizontal:pressed {{ background: #9CC7FF; }}
             QScrollBar::add-line:horizontal {{
-                background: #E8EEF4; width: 20px; border-radius: 3px;
+                background: #E8EEF4; width: 20px; height: 18px; border-radius: 3px;
                 subcontrol-position: right; subcontrol-origin: margin;
             }}
             QScrollBar::sub-line:horizontal {{
-                background: #E8EEF4; width: 20px; border-radius: 3px;
+                background: #E8EEF4; width: 20px; height: 18px; border-radius: 3px;
                 subcontrol-position: left; subcontrol-origin: margin;
             }}
             QScrollBar::add-line:horizontal:hover, QScrollBar::sub-line:horizontal:hover {{
@@ -1463,6 +1889,19 @@ class HolterFullDisclosureDialog(QDialog):
         self.time_scrollbar.valueChanged.connect(self._on_scrollbar_moved)
         self.time_scrollbar.sliderPressed.connect(self._on_scrollbar_pressed)
         self.time_scrollbar.sliderReleased.connect(self._on_scrollbar_released)
+
+        # Lead II overview strip above the time scrollbar (LeadOverviewStrip):
+        # its click / drag / wheel go through the scrollbar's own handlers.
+        self._overview_strip = LeadOverviewStrip(self)
+        self._overview_strip.set_source(self._reader, getattr(self._reader, 'start_time', None))
+        self._overview_strip.on_press = self._on_scrollbar_pressed
+        self._overview_strip.on_seek = lambda s: self.time_scrollbar.setValue(int(round(s * 100)))
+        self._overview_strip.on_release = self._on_scrollbar_released
+        self._overview_strip.on_wheel = self._consume_wheel_notches
+        # its wave through the lead II strip's own display filter and settings
+        self._overview_strip.set_filter_source(
+            lambda: next((c for c in self._canvases if getattr(c, 'lead_name', '') == 'II'), None))
+        layout.addWidget(self._overview_strip)
         layout.addWidget(self.time_scrollbar)
 
         bot_bar = QFrame()
@@ -1674,6 +2113,27 @@ class HolterFullDisclosureDialog(QDialog):
         if not is_canvas_event:
             return super().eventFilter(obj, event)
         
+        # ----------------------------------------------------------------
+        # SEGMENT LABEL (auto or manual): its small arrow opens the relabel
+        # menu; hovering the label shows its times and who set the label
+        # (and, for an auto one, whether a doctor changed it). Hit-tested
+        # against where the overlay last drew them (the overlay itself lets
+        # the mouse through to the strips).
+        # ----------------------------------------------------------------
+        if event.type() in (QEvent.MouseButtonPress, QEvent.ToolTip) and hasattr(self, '_segment_overlay'):
+            pos = obj.mapTo(self._canvas_frame, event.pos()) if obj in self._canvases else event.pos()
+            hit = self._auto_label_hit(pos)
+            if event.type() == QEvent.MouseButtonPress:
+                if hit is not None and event.button() == Qt.LeftButton and hit['arrow_rect'].contains(pos):
+                    self._show_relabel_menu(hit['seg'], event.globalPos())
+                    return True
+            else:
+                from PyQt5.QtWidgets import QToolTip
+                if hit is not None:
+                    QToolTip.showText(event.globalPos(), self._auto_segment_tooltip(hit['seg']), obj)
+                    return True
+                QToolTip.hideText()
+
         # ----------------------------------------------------------------
         # RIGHT CLICK
         # ----------------------------------------------------------------
@@ -2241,6 +2701,8 @@ class HolterFullDisclosureDialog(QDialog):
             self._vertical_line_overlay.update()
         if hasattr(self, '_segment_overlay') and self._segment_overlay is not None:
             self._segment_overlay.update()
+        if getattr(self, '_overview_strip', None) is not None:
+            self._overview_strip.set_theme(mode)
 
     # ------------------------------------------------------------------
     # Segment context menu + labeling
@@ -2277,12 +2739,20 @@ class HolterFullDisclosureDialog(QDialog):
             'engine_metrics': copy.deepcopy(getattr(self._engine, '_metrics', None)),
             'structured_events': copy.deepcopy(getattr(self._engine, '_structured_events', None)),
             'deleted_auto_segments': del_auto_snapshot,
+            'relabeled_auto_segments': self._saved_relabels(),
         }
         self._undo_stack.append(snapshot)
         if len(self._undo_stack) > self._UNDO_STACK_LIMIT:
             self._undo_stack.pop(0)
         if hasattr(self, 'btn_undo'):
             self.btn_undo.setEnabled(True)
+
+    def _saved_relabels(self):
+        """The doctor's saved auto segment label changes (for undo)."""
+        try:
+            return load_edits(os.path.dirname(self._engine.ecgh_path))
+        except Exception:
+            return []
 
     def _persist_segment_annotations(self):
         """Overwrite manual_segments.json with the current in-memory list."""
@@ -2328,6 +2798,12 @@ class HolterFullDisclosureDialog(QDialog):
             except Exception as e:
                 print(f"[Full Disclosure] Error restoring deleted_auto_segments on undo: {e}")
 
+        if 'relabeled_auto_segments' in snapshot:
+            try:
+                save_edits(os.path.dirname(self._engine.ecgh_path), snapshot['relabeled_auto_segments'])
+            except Exception as e:
+                print(f"[Full Disclosure] Error restoring relabeled_auto_segments on undo: {e}")
+
         # Undoing the "Auto Arrhythmia Detection" click itself additionally
         # hides all non-manual rhythm marking again (plain wave, no tint, no
         # auto rhythm label -- same as before the button was ever clicked)
@@ -2366,90 +2842,11 @@ class HolterFullDisclosureDialog(QDialog):
             QMenu::item {{ padding: 6px 20px; }}
         """)
 
-        # Define hierarchical arrhythmia structure with main labels and sub-labels
-        # Format: sub_label(First capital letter of main label)
-        arrhythmia_structure = {
-            "Supraventricular": [
-                "Atrial Fibrillation 1",
-                "Atrial Fibrillation 2",
-                "Atrial Flutter",
-                "Sinus Arrhythmia",
-                "Missed Beat at 80 bpm",
-                "Missed Beat at 120 bpm",
-                "Atrial Tach",
-                "Paroxysmal A Tach",
-                "Nodal Rhythm",
-                "Supra VTach"
-            ],
-            "Premature": [
-                "Atrial PAC",
-                "Nodal PNC",
-                "PVC1 left Vent",
-                "PVC1 LV Early",
-                "PVC1 LV R on T",
-                "PVC2 Right Vent",
-                "PVC2 RV Early",
-                "PVC2 RV R on T",
-                "Multi-focal PVCs"
-            ],
-            "Ventricular": [
-                "PVCs",
-                "Freq Multi-focal PV",
-                "Trigeminy",
-                "Bigeminy",
-                "R on of PVCs",
-                "Mono VTach",
-                "Poly VTach",
-                "Ventricular Fibrillation",
-                "Asystole"
-            ],
-            "Conduction": [
-                "1st Deg AV Block",
-                "2nd Deg AV Block T1",
-                "2nd Deg AV Block T2",
-                "3rd Deg AV Block",
-                "Rt Bundle Branch Block",
-                "Lt Bundle Branch Block"
-            ],
-            "TV Paced": [
-                "Atrial 80 bpm",
-                "Asynchronous 75 bpm",
-                "Demand Freq Sinus",
-                "Demand Occ Sinus",
-                "Atr-Vent Sequential",
-                "Non-Capture",
-                "Non-Function"
-            ],
-            "ACLS": [
-                "Ventricular Fibrillation",
-                "Poly VTach (Unstable)",
-                "Asystole",
-                "Sinus Bradycardia",
-                "Sinus Tachycardia",
-                "2nd Deg AV Block T",
-                "3rd Deg AV Block",
-                "Rt Bundle Branch B",
-                "Lt Bundle Branch B1",
-                "Narrow QRS Tach",
-                "Wide QRS Tach",
-                "Atrial Fibrillation 1",
-                "Atrial Fibrillation 2",
-                "Atrial Flutter",
-                "Mono VTach (Unstable)",
-                "Torsade de Pointe"
-            ]
-        }
-        
-        # Color mapping for main label first letters
-        main_label_colors = {
-            "S": "#00FFFF",      # Supraventricular - Cyan
-            "P": "#FF00FF",      # Premature - Magenta
-            "V": "#FF3333",      # Ventricular - Red
-            "C": "#FFA500",      # Conduction - Orange
-            "T": "#9932CC",      # TV Paced - Dark Orchid (Purple)
-            "A": "#FFFF00",      # ACLS - Yellow
-        }
-        
+        # Labels and colours: MANUAL_SEGMENT_LABELS / MANUAL_LABEL_COLORS
+        # (module level; the label's arrow menu uses the same).
+        arrhythmia_structure = MANUAL_SEGMENT_LABELS
+        main_label_colors = MANUAL_LABEL_COLORS
+
         # Create hierarchical menu structure
         for main_label, sub_labels in arrhythmia_structure.items():
             # Get first letter of main label
@@ -2546,6 +2943,218 @@ class HolterFullDisclosureDialog(QDialog):
         self._seg_dragging = False
         if hasattr(self, '_segment_overlay'):
             self._segment_overlay.clear_drag()
+
+    # ------------------------------------------------------------------
+    # Relabel a segment from its label's arrow: an auto segment (the
+    # doctor's decision; auto_segment_edits) or a manual one (the doctor's
+    # own marking; manual_segments.json)
+    # ------------------------------------------------------------------
+    def _auto_label_hit(self, pos):
+        """The segment label (auto or manual; or its arrow) drawn at `pos`
+        (canvas frame coordinates), or None."""
+        for hit in reversed(getattr(self._segment_overlay, '_label_hits', []) or []):
+            if hit['arrow_rect'].contains(pos) or hit['label_rect'].contains(pos):
+                return hit
+        return None
+
+    def _auto_segment_tooltip(self, seg) -> str:
+        """Label, start - end system time, duration, and who set the label."""
+        reader_start = getattr(getattr(self._engine, '_reader', None), 'start_time', None)
+        s_sec, e_sec = float(seg.get('start_sec', 0.0)), float(seg.get('end_sec', 0.0))
+
+        def clock(t):
+            if reader_start:
+                return datetime.fromtimestamp(reader_start + t).strftime('%H:%M:%S')
+            return self._engine._sec_to_hms(t)
+        dur = max(0.0, e_sec - s_sec)
+        dur_str = f"{int(dur // 3600):02d}:{int(dur % 3600 // 60):02d}:{int(dur % 60):02d}"
+        if not seg.get('auto'):
+            who = "Manual (marked by the doctor)"
+        elif seg.get('edited'):
+            who = f"Auto \u2192 changed by the doctor (was: {seg.get('original_label') or '?'})"
+        else:
+            who = "Auto"
+        return (f"{seg.get('label', '')}\n{clock(s_sec)} \u2013 {clock(e_sec)}   ({dur_str})\n{who}"
+                f"\nClick \u25BE to change the label")
+
+    @staticmethod
+    def _color_dot_icon(color: str):
+        from PyQt5.QtGui import QIcon, QPixmap
+        pm = QPixmap(12, 12)
+        pm.fill(QColor(0, 0, 0, 0))
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(color))
+        p.drawEllipse(1, 1, 10, 10)
+        p.end()
+        return QIcon(pm)
+
+    def _show_relabel_menu(self, seg, global_pos):
+        """The segment label's arrow. Auto segment: every detector label
+        grouped as in clinical reports (LABEL_GROUPS), each with the colour
+        it is drawn in, the current one ticked. Manual segment: the same
+        groups and labels the right-click marking menu offers
+        (MANUAL_SEGMENT_LABELS), as submenus, the current one ticked.
+        "Delete segment" below either."""
+        from PyQt5.QtWidgets import QMenu, QWidgetAction
+        menu = QMenu(self)
+        menu.setStyleSheet(f"""
+            QMenu {{
+                background-color: #0D1117; color: {COL_WHITE};
+                border: 1px solid #00CC66; border-radius: 6px; padding: 4px;
+                font-size: 12px;
+            }}
+            QMenu::item {{ padding: 5px 26px 5px 10px; border-radius: 4px; }}
+            QMenu::item:selected {{ background-color: #1F2A37; }}
+            QMenu::separator {{ height: 1px; background: #30363D; margin: 4px 6px; }}
+        """)
+        current = str(seg.get('label', ''))
+        if not seg.get('auto'):
+            for group, subs in MANUAL_SEGMENT_LABELS.items():
+                letter = group[0]
+                color = MANUAL_LABEL_COLORS.get(letter, "#FFFF00")
+                sub = menu.addMenu(group)
+                sub.setStyleSheet(menu.styleSheet())
+                for name in subs:
+                    label = f"{name}({letter})"
+                    text = f"{label}   \u2713" if label == current else label
+                    act = sub.addAction(self._color_dot_icon(color), text)
+                    act.triggered.connect(lambda _checked=False, new=label, col=color:
+                                          self._relabel_manual_segment(seg, new, col))
+            menu.addSeparator()
+            del_act = menu.addAction("Delete segment")
+            del_act.triggered.connect(lambda: self._delete_manual_segment(seg))
+            menu.exec_(global_pos)
+            return
+        for group, items in LABEL_GROUPS:
+            head = QLabel(group)
+            head.setStyleSheet("color:#8B949E; font-size:10px; font-weight:bold; "
+                               "letter-spacing:1px; padding:6px 10px 2px 10px; background:transparent;")
+            head_act = QWidgetAction(menu)
+            head_act.setDefaultWidget(head)
+            head_act.setEnabled(False)
+            menu.addAction(head_act)
+            for label, color in items:
+                text = f"{label}   \u2713" if label == current else label
+                act = menu.addAction(self._color_dot_icon(color), text)
+                act.triggered.connect(lambda _checked=False, new=label: self._relabel_auto_segment(seg, new))
+        menu.addSeparator()
+        del_act = menu.addAction("Delete segment")
+        del_act.triggered.connect(lambda: self._delete_segment(seg))
+        menu.exec_(global_pos)
+
+    def _stored_manual_segment(self, seg):
+        """The entry of self._segment_annotations that the drawn manual
+        segment `seg` (the overlay's copy, with its own pixel / auto keys
+        added by _refresh_segment_overlay) came from: same start, end and
+        label, matched as _delete_segment matches the saved file. None if
+        there is none. The overlay is rebuilt from the annotations after
+        every relabel, so a changed label is matched under its new name."""
+        s_sec, e_sec = float(seg.get('start_sec', 0.0)), float(seg.get('end_sec', 0.0))
+        label = str(seg.get('label', ''))
+        for ann in self._segment_annotations:
+            if (abs(float(ann.get('start_sec', 0.0)) - s_sec) < 0.01 and
+                    abs(float(ann.get('end_sec', 0.0)) - e_sec) < 0.01 and
+                    str(ann.get('label', '')) == label):
+                return ann
+        return None
+
+    def _delete_manual_segment(self, seg):
+        """"Delete segment" from a manual segment label's arrow: delete the
+        stored annotation itself. Was: the overlay's drawn copy went to
+        _delete_segment, whose `segment in self._segment_annotations` never
+        matched it (7 extra keys), so the segment stayed in memory and on
+        screen, left manual_segments.json only until the next save wrote
+        it back, and Undo lit up with nothing removed. Right-click Delete
+        segment already passes the stored annotation."""
+        target = self._stored_manual_segment(seg)
+        if target is None:
+            print(f"[Full Disclosure] Manual segment {float(seg.get('start_sec', 0.0)):.1f}-"
+                  f"{float(seg.get('end_sec', 0.0)):.1f} s '{seg.get('label', '')}' not found; not deleted")
+            return
+        self._delete_segment(target)
+
+    def _relabel_manual_segment(self, seg, new_label: str, color: str):
+        """Give the drawn manual segment `seg` the label `new_label` (and its
+        group colour) over its same start and end: the stored annotation
+        (self._segment_annotations, manual_segments.json -- the report, AF
+        ANALYSIS and EVENTS read it) is changed in place. No mark that it
+        was changed: it is the doctor's own marking either way. Undo
+        restores the previous label."""
+        old = str(seg.get('label', ''))
+        if not new_label or new_label == old:
+            return
+        s_sec, e_sec = float(seg.get('start_sec', 0.0)), float(seg.get('end_sec', 0.0))
+        target = self._stored_manual_segment(seg)
+        if target is None:
+            print(f"[Full Disclosure] Manual segment {s_sec:.1f}-{e_sec:.1f} s '{old}' not found; label not changed")
+            return
+        self._snapshot_state(f"Change label to {new_label}")
+        target['label'] = new_label
+        target['color'] = color
+        self._persist_segment_annotations()
+        print(f"[Full Disclosure] Manual segment {s_sec:.1f}-{e_sec:.1f} s relabelled '{old}' -> '{new_label}'")
+        self._update_canvases(self._current_start)
+        self._refresh_segment_overlay()
+        try:
+            self._update_time_and_arrhythmia_labels(self._current_start, self._current_start + self._window_sec)
+        except Exception:
+            pass
+
+    def _relabel_auto_segment(self, seg, new_label: str):
+        """Give the drawn auto segment `seg` the label `new_label` over its
+        same start and end: saved with the recording (auto_segment_edits --
+        the report, AF ANALYSIS, EVENTS, Template and Lorenz read it) and
+        applied to this engine's auto events at once. Undo restores both."""
+        old = str(seg.get('label', ''))
+        if not new_label or new_label == old:
+            return
+        s_sec, e_sec = float(seg.get('start_sec', 0.0)), float(seg.get('end_sec', 0.0))
+        self._snapshot_state(f"Change label to {new_label}")
+        old_l = old.strip().lower()
+
+        def overlaps(a, b):
+            return min(e_sec, b) - max(s_sec, a) > 0
+
+        # saved: the detector segments this drawn region is made of
+        try:
+            reader_path = getattr(getattr(self._engine, '_reader', None), 'path', None)
+            session_dir = os.path.dirname(self._engine.ecgh_path)
+            parts = [x for x in (edited_segments_for(reader_path) or [])
+                     if str(x.get('label', '')).strip().lower() == old_l
+                     and overlaps(float(x['start_sec']), float(x['end_sec']))]
+            set_label(session_dir, parts, new_label)
+        except Exception as e:
+            print(f"[Full Disclosure] Could not save the new label: {e}")
+
+        # on screen: this engine's auto events of the region
+        for ev in getattr(self._engine, '_structured_events', []) or []:
+            if str(ev.get('source', '')) != 'Auto' or ev.get('end_timestamp') is None:
+                continue
+            if str(ev.get('label', ev.get('type', ''))).strip().lower() != old_l:
+                continue
+            ev_start = float(ev.get('timestamp', 0.0) or 0.0)
+            ev_end = float(ev.get('end_timestamp', ev_start) or ev_start)
+            if not overlaps(ev_start, ev_end):
+                continue
+            original = ev.get('original_label') or ev.get('label', ev.get('type', ''))
+            ev['label'] = ev['type'] = new_label
+            ev['color'] = LABEL_COLORS.get(new_label, ev.get('color'))
+            if new_label.strip().lower() == str(original).strip().lower():
+                ev.pop('edited', None)
+                ev.pop('original_label', None)
+            else:
+                ev['edited'] = True
+                ev['original_label'] = original
+        print(f"[Full Disclosure] Auto segment {s_sec:.1f}-{e_sec:.1f} s relabelled '{old}' -> '{new_label}'")
+        self._event_index_dirty = True
+        self._update_canvases(self._current_start)
+        self._refresh_segment_overlay()
+        try:
+            self._update_time_and_arrhythmia_labels(self._current_start, self._current_start + self._window_sec)
+        except Exception:
+            pass
 
     def _delete_segment(self, segment):
         """Remove a finalized segment (manual or auto-detected) from annotations and the overlay."""
@@ -2830,36 +3439,23 @@ class HolterFullDisclosureDialog(QDialog):
         # Other options
         add_strip_action = QAction("Add/Print Strip(space)", self)
         menu.addAction(add_strip_action)
-        
-        interval_action = QAction("Interval reanalysis", self)
-        menu.addAction(interval_action)
-        
-        add_afib_action = QAction("Add AFib Evt.", self)
-        menu.addAction(add_afib_action)
-        
-        add_af_action = QAction("Add AF Evt.", self)
-        menu.addAction(add_af_action)
+        # (Interval reanalysis, Add AFib / AF Evt., Set as starting / ending,
+        # equal interval bulkinsert beats: taken out 2026-12-08, the user --
+        # none of them did anything)
         
         menu.addSeparator()
         
-        amplitude_action = QAction("Amplitude Ruler", self)
+        # The two rulers do what the bottom bar's "Measuring Ruler" /
+        # "Parallel Ruler" buttons do (2026-12-08, the user): the same
+        # _set_tool_mode -- the button lights up, picking the active one
+        # again turns it off.
+        amplitude_action = QAction("Measuring Ruler", self)
+        amplitude_action.triggered.connect(lambda _=False: self._set_tool_mode(TOOL_RULER, self.btn_ruler))
         menu.addAction(amplitude_action)
         
         parallel_action = QAction("Parallel Ruler", self)
+        parallel_action.triggered.connect(lambda _=False: self._set_tool_mode(TOOL_CALIPER, self.btn_caliper))
         menu.addAction(parallel_action)
-        
-        menu.addSeparator()
-        
-        set_start_action = QAction("Set as starting", self)
-        menu.addAction(set_start_action)
-        
-        set_end_action = QAction("Set as ending", self)
-        menu.addAction(set_end_action)
-        
-        menu.addSeparator()
-        
-        equal_interval_action = QAction("equal interval bulkinsert beats", self)
-        menu.addAction(equal_interval_action)
         
         menu.addSeparator()
         
@@ -2941,12 +3537,25 @@ class HolterFullDisclosureDialog(QDialog):
                         batch_id = int(time.time() * 1000)  # Unique ID for this batch
                         
                         print(f"[Full Disclosure] Parallel multi marking: label='{label}', start_ts={start_ts:.3f}s, end_ts={end_ts:.3f}s")
-                        
+
+                        # The beats this marking labels: the detected R peaks
+                        # between the two lines (the same list the per-canvas
+                        # loop below snaps to). The structured event carries
+                        # them ('beat_timestamps') so it is handed to the
+                        # strip only while one of them is on screen, never
+                        # for the flat drag range alone
+                        # (_structured_events_for_canvas). Replaced below by
+                        # the times the beats are stored under once the
+                        # engine's beats have been labelled.
+                        batch_beats = sorted(float(p) for p in (getattr(self, '_detected_r_peaks', None) or [])
+                                             if start_ts <= p <= end_ts)
+                        structured_event = None
+
                         # Add structured event for entire waveform coloring (non-NSR labels only)
                         if label != 'N':
                             if not hasattr(self._engine, '_structured_events'):
                                 self._engine._structured_events = []
-                            
+
                             structured_event = {
                                 'timestamp': start_ts,
                                 'end_timestamp': end_ts,
@@ -2954,7 +3563,9 @@ class HolterFullDisclosureDialog(QDialog):
                                 'label_full': full_label,  # Store full label for reporting
                                 'color': label_colors.get(label, "#FFFF00"),
                                 'event_type': label,
-                                'source': 'manual_parallel_multi'  # Track source for debugging
+                                'source': 'manual_parallel_multi',  # Track source for debugging
+                                'batch_id': batch_id,              # the beats' batch (restore matches on it)
+                                'beat_timestamps': batch_beats
                             }
                             self._engine._structured_events.append(structured_event)
                             self._event_index_dirty = True
@@ -3052,6 +3663,19 @@ class HolterFullDisclosureDialog(QDialog):
                                             'batch_id': batch_id
                                         })
                             self._beat_index_dirty = True
+
+                        # The event's beats as the engine stores them (a beat
+                        # already there keeps its own time, within the 0.15 s
+                        # snap): the same times _beats_in_window hands the
+                        # strip and manual_beats.json saves, so "on screen"
+                        # means the same thing in _structured_events_for_canvas
+                        # and in the strip.
+                        if structured_event is not None:
+                            stored = sorted(float(b.get('timestamp', 0.0))
+                                            for m in (getattr(self._engine, '_metrics', None) or [])
+                                            for b in m.get('all_beats', []) if b.get('batch_id') == batch_id)
+                            if stored:
+                                structured_event['beat_timestamps'] = stored
 
                         print(f"[Full Disclosure] Labeled all beats between {start_ts:.3f}s and {end_ts:.3f}s as '{label}'")
                         
@@ -3764,7 +4388,30 @@ class HolterFullDisclosureDialog(QDialog):
             combined = [e for e in combined if 'manual' in str(e.get('source', '')).lower()]
         else:
             combined = self._without_asystole_spans(combined)
-        return combined
+
+        # A Parallel Multi beat marking carries its beats ('beat_timestamps',
+        # set in _label_beat when it is made and in _update_canvases when it
+        # is restored from manual_beats.json). Its span is the drag range,
+        # which can reach the window while every one of its beats is still
+        # past the edge. The strip (ECGStripCanvas.paintEvent) only knows
+        # the beats on screen, finds none inside the span, and falls back
+        # to painting the whole span: the flat line in the marking colour
+        # (2026-11-27 18:23:50, scrolled to 18:24:10.85: yellow from the
+        # drag start 18:24:18 to the strip end, the marked beat at
+        # 18:24:20.9 just off screen). A beat marking with beats colours
+        # beats only, so with none of them on screen it is not handed to
+        # the strip at all. A marking with no beats at all keeps the
+        # whole-span fallback, as before. Done here, not in the strip:
+        # holter_widgets.py is in the Full Disclosure beats cache
+        # fingerprint, and a change there marks every recording
+        # "Not analyzed".
+        kept = []
+        for e in combined:
+            beats = e.get('beat_timestamps')
+            if beats and not any(start_sec <= float(t) <= end_sec for t in beats):
+                continue
+            kept.append(e)
+        return kept
 
     # A piece of an auto region left over next to an Asystole span shorter
     # than this is dropped rather than drawn: no rhythm is established in
@@ -3922,13 +4569,18 @@ class HolterFullDisclosureDialog(QDialog):
             if end_sec <= start_sec:
                 continue
             group = bundle_branch_block_regions if bundle_branch_block_match else regions
+            # a doctor's relabel (auto_segment_edits) marks the drawn region
+            info = {'edited': bool(ev.get('edited')), 'original_label': str(ev.get('original_label', '') or '')}
             if group and group[-1][2][0] == match[0] and start_sec <= group[-1][1] + 0.5:
-                group[-1] = (group[-1][0], max(group[-1][1], end_sec), match)
+                prev_info = group[-1][3]
+                merged_info = {'edited': prev_info['edited'] or info['edited'],
+                               'original_label': prev_info['original_label'] or info['original_label']}
+                group[-1] = (group[-1][0], max(group[-1][1], end_sec), match, merged_info)
             else:
-                group.append((start_sec, end_sec, match))
+                group.append((start_sec, end_sec, match, info))
 
         bundle_branch_block_names = {value[0] for value in bundle_branch_block_targets.values()}
-        for start_sec, end_sec, match in regions + bundle_branch_block_regions:
+        for start_sec, end_sec, match, info in regions + bundle_branch_block_regions:
             # Clip only for drawing; retain the true event times in the overlay metadata.
             draw_start = max(start_sec, ref._start_sec)
             draw_end = min(end_sec, ref_end)
@@ -3964,6 +4616,7 @@ class HolterFullDisclosureDialog(QDialog):
                 sx, ex, start_sec, end_sec, match[0], match[1],
                 start_time, end_time, auto=True, true_mid_x=true_mid_x,
                 layer=1 if match[0] in bundle_branch_block_names else 0,
+                edited=info['edited'], original_label=info['original_label'],
             )
 
     def _scroll_throttle_interval(self):
@@ -4099,12 +4752,15 @@ class HolterFullDisclosureDialog(QDialog):
         (pqrst_measure.measure_beats), shown only where they can be read for
         the frame's rhythm (pqrst_measure.summarize): '--' for a value that
         is not measurable -- no P in AFib / Flutter / VFib / VT / SVT /
-        Third-degree AV Block, no QRS / QT in VFib, fewer than 75% of the
+        Third-degree AV Block, no QRS / QT in VFib, no QT in Atrial Flutter
+        (the F waves hide the T end), fewer than 75% of the
         beats measured or their spread too wide, a noisy frame or one with
         no heart signal (the same waveform on every lead; QRS is still
         shown there in a Ventricular Tachycardia segment) -- and the PR
         range in Mobitz I. Rhythms are the auto-marked segments in the frame
-        (only once "Auto Arrhythmia Detection" has been clicked). PVC beats
+        (only once "Auto Arrhythmia Detection" has been clicked), and its
+        Atrial Flutter segments, auto or manual, also before the click
+        (auto_segment_edits.rhythm_spans; 2026-12-08). PVC beats
         (ectopic_beats_detector 'V') are left out when >= 2 other beats
         remain, so the values are the dominant beats'. Called on every
         scroll / window change. Display only."""
@@ -4160,6 +4816,21 @@ class HolterFullDisclosureDialog(QDialog):
                         continue
                     if event_start <= end_sec and event_end >= start_sec:
                         rhythms.append(str(event.get('label', event.get('type', '')) or ''))
+            # Atrial Flutter decides the QT (pqrst_measure.NO_QT_RHYTHMS: the
+            # F waves hide the T end -- QT 560 ms read at 15:20:01 of
+            # 2026-11-28_15-04-51) and the PR whether or not the button has
+            # been clicked: it only shows the marks. Auto (the doctor's
+            # changes, less the deleted) and manual segments.
+            try:
+                from .auto_segment_edits import rhythm_spans
+                from .pqrst_measure import NO_QT_RHYTHMS
+                ecgh = getattr(self._engine, 'ecgh_path', None) or getattr(reader, 'path', None)
+                if ecgh:
+                    for s, e, lbl in rhythm_spans(os.path.dirname(os.path.abspath(ecgh)), NO_QT_RHYTHMS):
+                        if s <= end_sec and e >= start_sec:
+                            rhythms.append(lbl)
+            except Exception as e:
+                print(f"[Full Disclosure] Flutter segments for PR/QRS/QT: {e}")
 
             values = summarize(beats, rhythms, status, narrow_qrs_non_ecg=True)
 
@@ -4299,6 +4970,34 @@ class HolterFullDisclosureDialog(QDialog):
                 pattern_beats(beats, getattr(self._engine, '_metrics', None)), [])
             self._ectopic_badges_path = path
         return [b for b in self._ectopic_badges if start_sec <= float(b.get('timestamp', 0.0)) <= end_sec]
+
+    def _paced_beat_name_at(self, second_start: float, second_end: float):
+        """Name of the paced beat (holter_summary_calc.PACED_BEAT_NAMES,
+        "Ventricular Paced Beat") when the heart is being paced at the scroll
+        second: the recording's last beat (ectopic_beats_detector) before
+        the second ends is a paced beat, at most PACE_PAIR_SEC before the
+        second starts. None otherwise, or while those beats are not computed
+        (_ectopic_window_badges starts them)."""
+        path = getattr(getattr(self._engine, '_reader', None), 'path', None)
+        if not path:
+            return None
+        if getattr(self, '_paced_beats_path', None) != path:
+            from .ectopic_beats_detector import get_cached_ectopic_beats
+            beats = get_cached_ectopic_beats(path)
+            if beats is None:
+                return None
+            beats = sorted(beats, key=lambda b: float(b.get('timestamp', 0.0)))
+            self._beat_times = np.array([float(b.get('timestamp', 0.0)) for b in beats], dtype=float)
+            self._beat_paces = [b.get('pace') if b.get('label') == 'P' else None for b in beats]
+            self._paced_beats_path = path
+        k = int(np.searchsorted(self._beat_times, second_end)) - 1
+        if k < 0 or self._beat_paces[k] is None:
+            return None
+        from .ectopic_beats_detector import PACE_PAIR_SEC
+        if self._beat_times[k] < second_start - PACE_PAIR_SEC:
+            return None
+        from .holter_summary_calc import PACED_BEAT_NAMES
+        return PACED_BEAT_NAMES.get(self._beat_paces[k], 'Paced Beat')
 
     def _update_time_and_arrhythmia_labels(self, start_sec: float, end_sec: float):
         self._last_label_window = (start_sec, end_sec)
@@ -4495,6 +5194,21 @@ class HolterFullDisclosureDialog(QDialog):
                  if b.get('code') in ('V', 'S', 'AF', 'P')
                  and second_start <= float(b.get('timestamp', 0.0) or 0.0) < second_end),
                 key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
+            # Paced beats: where the heart is being paced the label names
+            # them in place of the Normal Sinus Rhythm fallback, with the
+            # scroll time, every second of the paced stretch -- not only the
+            # seconds a paced beat falls in, which would flick to Normal Sinus
+            # Rhythm between them. A paced stretch is no auto segment (the
+            # segment rules do not judge paced beats); an auto rhythm segment
+            # there keeps its text, and a paced beat is added like a PVC.
+            paced_name = self._paced_beat_name_at(second_start, second_end)
+            if paced_name and arrhythmia_label.startswith("Arrhythmia: Normal Sinus Rhythm"):
+                if reader_start_pvc:
+                    paced_time = datetime.fromtimestamp(reader_start_pvc + start_sec).strftime('%H:%M:%S')
+                    arrhythmia_label = f"Arrhythmia: {paced_name} at {paced_time}"
+                else:
+                    arrhythmia_label = f"Arrhythmia: {paced_name}"
+                at_second = [b for b in at_second if b.get('code') != 'P']
             if at_second and arrhythmia_label:
                 badge = at_second[0]
                 badge_name = badge.get('name', '')
@@ -4576,6 +5290,8 @@ class HolterFullDisclosureDialog(QDialog):
         # update_extras (see _process_scroll_update).
         self.lbl_time.setText(f"Time:  {self._engine._sec_to_hms(eff_dur)}")
         self._update_time_and_arrhythmia_labels(start_sec, end_sec)
+        if getattr(self, '_overview_strip', None) is not None:
+            self._overview_strip.set_view(start_sec, self._window_sec, eff_dur)
 
         read_end_sec = min(end_sec, eff_dur)
         
@@ -4742,7 +5458,11 @@ class HolterFullDisclosureDialog(QDialog):
                     if not color or color in ('#00FF00', '#FFFF00', ''):
                         color = beat_label_colors.get(label_code, beats[0].get('color') or '#FFFF00')
                     
-                    # Create structured event for waveform coloring
+                    # Create structured event for waveform coloring. It
+                    # carries the batch's beats ('beat_timestamps') so it
+                    # reaches the strip only while one of them is on screen
+                    # (_structured_events_for_canvas; same key as the live
+                    # marking in _label_beat).
                     structured_event = {
                         'timestamp': start_ts,
                         'end_timestamp': end_ts,
@@ -4750,19 +5470,31 @@ class HolterFullDisclosureDialog(QDialog):
                         'label_full': lbl,
                         'color': color,
                         'event_type': label_code,
-                        'source': 'restored_parallel_multi'
+                        'source': 'restored_parallel_multi',
+                        'batch_id': batch_id,
+                        'beat_timestamps': sorted(timestamps)
                     }
-                    
-                    # Update existing event if found, or append new structured event
+
+                    # Update existing event if found, or append new structured
+                    # event. The replay engine outlives this dialog, so the
+                    # event made at marking time (drag range as its span,
+                    # same batch_id) is usually still in it: that one is
+                    # matched on batch_id and keeps its span. Was: matched
+                    # only when both ends were within 0.5 s of the beats'
+                    # span, which the drag range rarely is, so every reopen
+                    # added a second event for the same marking.
                     event_exists = False
                     for ev in self._engine._structured_events:
-                        if (abs(float(ev.get('timestamp', 0.0)) - start_ts) < 0.5 and
-                            abs(float(ev.get('end_timestamp', 0.0)) - end_ts) < 0.5):
+                        if ((ev.get('batch_id') is not None and ev.get('batch_id') == batch_id) or
+                            (abs(float(ev.get('timestamp', 0.0)) - start_ts) < 0.5 and
+                             abs(float(ev.get('end_timestamp', 0.0)) - end_ts) < 0.5)):
                             ev['label'] = label_code
                             ev['label_full'] = lbl
                             ev['color'] = color
                             ev['event_type'] = label_code
                             ev['source'] = 'restored_parallel_multi'
+                            ev['batch_id'] = batch_id
+                            ev['beat_timestamps'] = sorted(timestamps)
                             event_exists = True
                             break
                     
@@ -4853,10 +5585,14 @@ class HolterFullDisclosureDialog(QDialog):
 
         # RR / HR numbers from beats found on fixed chunks of the recording,
         # not on each scroll position's own slice (which dropped them all
-        # when a big artifact reached the slice edge). One per reader.
+        # when a big artifact reached the slice edge). One per reader. On the
+        # signal without pacing spikes (found piece by piece as read), as the
+        # report's (report_generator._full_disclosure_beat_times): a spike
+        # counted as a beat read 227 bpm (2026-11-27 14:25:38).
         if getattr(self, '_beat_time_source_reader', None) is not self._reader:
             try:
-                self._beat_time_source = StableBeatTimes(self._reader)
+                from .ectopic_beats_detector import without_pacing_spikes
+                self._beat_time_source = StableBeatTimes(without_pacing_spikes(self._reader, lazy=True))
             except Exception:
                 self._beat_time_source = None
             self._beat_time_source_reader = self._reader
@@ -5241,29 +5977,12 @@ class HolterToolHandlers:
             dialog.exec_()
         else:
             from PyQt5.QtWidgets import QMessageBox
-            message_box = QMessageBox(parent)
-            message_box.setIcon(QMessageBox.Warning)
-            message_box.setWindowTitle("No Data")
-            message_box.setText("No valid replay engine found for Full Disclosure.")
-            message_box.setStyleSheet("""
-                QMessageBox {
-                    background-color: #2b2b2b;
-                }
-                QMessageBox QLabel {
-                    color: white;
-                }
-                QMessageBox QPushButton {
-                    color: white;
-                    background-color: #2b2b2b;
-                    border: 1px solid #555555;
-                    padding: 5px 18px;
-                    min-width: 55px;
-                }
-                QMessageBox QPushButton:hover {
-                    background-color: #444444;
-                }
-            """)
-            message_box.exec_()
+            # the app's message box (panels.holter_hrv.themed_message_box):
+            # this box's own 'QMessageBox QPushButton' style did not reach its
+            # OK under the styled parent
+            from .panels.holter_hrv import themed_message_box
+            themed_message_box(parent, QMessageBox.Warning, "No Data",
+                               "No valid replay engine found for Full Disclosure.")
     
     @staticmethod
     def handle_goto_template(parent):

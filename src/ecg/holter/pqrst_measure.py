@@ -58,6 +58,7 @@ Measured against the Fluke ProSim 8 reference table
     by the tangent method (see _t_end). The T wave is searched within the
     beat's own RR -- a fixed 600 ms window ran into the next beat's QRS at
     >= 120 bpm (QT 465-637 ms read). Lead II alone read QT 30 ms short.
+    Not shown in Atrial Flutter (NO_QT_RHYTHMS: the F waves hide the T end).
 """
 
 from typing import Any, Dict, Iterable, List, Optional, Sequence
@@ -127,6 +128,20 @@ NO_PR_RHYTHMS = (
     'ventricular tachycardia', 'supraventricular tachycardia', 'third-degree av block', 'asystole',
 )
 NO_QRS_RHYTHMS = ('ventricular fibrillation', 'asystole')
+# Rhythms whose QT is not measurable (2026-12-08, the user): in Atrial
+# Flutter the ventricles still repolarise, but the F waves (~300 / min, held
+# at a fixed place after each QRS by the fixed conduction) lie over the T
+# wave, so its end can't be told from an F wave's. The tangent T end lands on
+# whichever F wave is a hair deeper: 2026-11-28_15-04-51, Flutter 5:1 at 60
+# bpm, QT 560 at 15:20:01 and 359 / 362 at 15:21:31 / 15:21:51 (the QT
+# Dispersion page 566 at 15:20:01, 368 at 15:21:41). The doctor can measure
+# it by hand on a lead where the T end shows. Atrial Fibrillation is not
+# here: its f waves are small and not tied to the QRS, the T wave mostly
+# shows, and a frame whose beats' QTs disagree is '--' already (the spread
+# check). Callers pass the frame's Flutter segments whether or not "Auto
+# Arrhythmia Detection" has been clicked (auto_segment_edits.rhythm_spans):
+# the button only shows the marks.
+NO_QT_RHYTHMS = ('atrial flutter',)
 # summarize(narrow_qrs_non_ecg=True): on a 'non_ecg' / 'test_signal' frame
 # with one of these rhythm segments, QRS is shown without the duty-cycle test.
 # Matched as the whole label: 'ventricular tachycardia' is also inside
@@ -603,7 +618,8 @@ def summarize(beats: List[Dict[str, Any]], rhythms: Iterable[str] = (), status: 
     (None = not reliably measurable, shown as '--') plus 'pr_range' (min,
     max) for a rhythm whose PR varies beat to beat. `rhythms`: labels of
     the rhythm segments in the frame. See the rules at the top of the
-    module.
+    module (NO_PR_RHYTHMS, NO_QRS_RHYTHMS, NO_QT_RHYTHMS: no QT in Atrial
+    Flutter).
 
     narrow_qrs_non_ecg: on a 'non_ecg' or 'test_signal' frame (the same
     waveform on every lead, the second additionally flat-stepped), still
@@ -651,7 +667,8 @@ def summarize(beats: List[Dict[str, Any]], rhythms: Iterable[str] = (), status: 
         return out
     if not has(NO_QRS_RHYTHMS):
         out['qrs_ms'] = _robust_value(beats, 'qrs_ms')
-        out['qt_ms'] = _robust_value(beats, 'qt_ms')
+        if not has(NO_QT_RHYTHMS):
+            out['qt_ms'] = _robust_value(beats, 'qt_ms')
     if has(VARIABLE_PR_RHYTHMS):
         prs = [float(b['pr_ms']) for b in beats if b.get('pr_ms') is not None]
         if len(prs) >= 2:

@@ -19,9 +19,10 @@ Screens:
  12. HolterAFPanel            - AF episode browser
  13. HolterSTPanel            - ST tendency per channel
  14. HolterEditEventPanel     - Edit events with strip thumbnails
- 15. HolterEditStripsPanel    - Edit strips (max HR, min HR, sinus max/min thumbnails)
+ 15. HolterEditSegmentsPanel  - Edit segments (max HR, min HR, sinus max/min thumbnails)
  16. HolterReportTablePanel   - Hour-by-hour report table
- 17. HolterMainWindow         - Orchestrates all panels in tabbed layout
+ 17. HolterUtilitiesPanel     - UTILITIES tab, right of HRV: QT Dispersion (to come) / Sleep Apnea screening
+ 18. HolterMainWindow         - Orchestrates all panels in tabbed layout
 """
 
 import os
@@ -75,31 +76,11 @@ def _resolve_recordings_dir(session_dir: str = "") -> str:
 
 
 def _find_latest_completed_session(output_dir: str) -> str:
-    """Return the newest completed session directory, or empty string."""
-    if not output_dir or not os.path.isdir(output_dir):
-        return ""
-
-    candidates = []
-    try:
-        for name in os.listdir(output_dir):
-            session_dir = os.path.join(output_dir, name)
-            ecgh_path = os.path.join(session_dir, "recording.ecgh")
-            if not os.path.isdir(session_dir):
-                continue
-            if not os.path.exists(ecgh_path):
-                continue
-            try:
-                sort_key = os.path.getmtime(ecgh_path)
-            except Exception:
-                sort_key = os.path.getmtime(session_dir)
-            candidates.append((sort_key, session_dir))
-    except Exception:
-        return ""
-
-    if not candidates:
-        return ""
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    return candidates[0][1]
+    """Return the newest completed session directory, or empty string --
+    by the recording's own start time; see holter_helpers.
+    _find_latest_completed_session, which this calls (one rule for both)."""
+    from .holter_helpers import _find_latest_completed_session as _latest
+    return _latest(output_dir)
 
 
 def _normalize_patient_info(info: Optional[dict]) -> dict:
@@ -426,41 +407,15 @@ def _table_style():
 
 
 def _show_message_box(parent, icon, title, text, buttons=QMessageBox.Ok, default_button=QMessageBox.NoButton):
-    msg_box = QMessageBox(parent)
-    msg_box.setIcon(icon)
-    msg_box.setWindowTitle(title)
-    msg_box.setText(text)
-    msg_box.setStandardButtons(buttons)
-    msg_box.setDefaultButton(default_button)
-    # Set dark theme style with white text
-    msg_box.setStyleSheet(f"""
-        QMessageBox {{
-            background-color: {UI_PANEL};
-        }}
-        QMessageBox QLabel {{
-            color: {UI_TEXT};
-            background-color: transparent;
-        }}
-        QMessageBox QPushButton {{
-            background-color: {UI_PANEL_ALT};
-            color: #FFFFFF;
-            border: 1px solid {UI_BORDER};
-            border-radius: 5px;
-            padding: 7px 20px;
-            min-width: 70px;
-            font-weight: bold;
-        }}
-        QMessageBox QPushButton:hover {{
-            background-color: #1A2C49;
-            color: #FFFFFF;
-        }}
-        QMessageBox QPushButton:pressed {{
-            background-color: {UI_BORDER};
-            color: #FFFFFF;
-        }}
-    """)
-    return msg_box.exec_()
-    return msg_box.exec_()
+    """The app's message box (panels.holter_hrv.themed_message_box): its own
+    'QMessageBox QPushButton' style did not reach the buttons under a
+    styled parent -- the OK read black on #0B1220 (2026-12-04)."""
+    from .panels.holter_hrv import themed_message_box
+    return themed_message_box(parent, icon, title, text, buttons, default_button)
+
+
+# EDIT SEGMENTS' segment strip length, seconds (the user's default, 2026-12-07)
+_SEGMENT_STRIP_SEC = 7.0
 
 
 def _sec_to_hms(s: float) -> str:
@@ -875,7 +830,7 @@ class HolterStartDialog(QDialog):
         info['name'] = info.get('patient_name', 'Unknown')
         info['Org.'] = info.get('org', '')
         if not info.get('patient_name'):
-            QMessageBox.warning(self, "Missing Name", "Please enter the patient name.")
+            _show_message_box(self, QMessageBox.Warning, "Missing Name", "Please enter the patient name.")
             return
         dur_text = self._duration.currentText()
         if dur_text == "24 hours": self._result_duration = 24
@@ -1167,11 +1122,12 @@ from .panels.holter_af import HolterAFPanel
 from .panels.holter_events import HolterEventsPanel
 from .panels.holter_st import HolterSTPanel
 from .panels.holter_edit_event import HolterEditEventPanel
-from .panels.holter_edit_strips import HolterEditStripsPanel
+from .panels.holter_edit_segments import HolterEditSegmentsPanel
 from .panels.holter_report_table import HolterReportTablePanel
 from .panels.holter_recordings import HolterRecordManagementPanel
 from .panels.holter_preview import HolterInsightPanel
 from .panels.holter_hrv import HolterHRVPanel
+from .panels.holter_utilities import HolterUtilitiesPanel
 from .panels.holter_record_settings import HolterRecordSettingsPanel
 
 # -----------------------------------------------------------------------------
@@ -1352,7 +1308,7 @@ class HolterMainWindow(QDialog):
             'af analysis': 'af analysis',
             'st tendency': 'st tendency',
             'edit event': 'edit event',
-            'edit strips': 'edit strips',
+            'edit segments': 'edit segments',
             'report table': 'report table',
             'hrv': 'hrv',
             'recordings': 'recordings',
@@ -1439,7 +1395,7 @@ class HolterMainWindow(QDialog):
         if session_path and os.path.isdir(session_path):
             if os.path.normpath(session_path) != os.path.normpath(self.session_dir or ""):
                 try:
-                    self.load_completed_session(session_path)
+                    self._open_recording(session_path)
                 except Exception:
                     import traceback
                     traceback.print_exc()
@@ -1475,168 +1431,68 @@ class HolterMainWindow(QDialog):
         self._refresh_ui()
 
     def _confirm_reanalysis(self):
-        msg_box = QMessageBox(self)
-        msg_box.setWindowTitle("Reanalyse Data")
-        msg_box.setText("Would you like to reanalyse the data?")
-        msg_box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
-        msg_box.setDefaultButton(QMessageBox.No)
-        msg_box.setStyleSheet(f"""
-            QMessageBox {{
-                background:{COL_BG};
-                border:2px solid {COL_GREEN_DRK};
-            }}
-            QMessageBox QLabel {{
-                color:{COL_WHITE};
-                font-size:13px;
-                font-weight:bold;
-                border:none;
-            }}
-            QPushButton {{
-                background:{COL_DARK};
-                color:{COL_GREEN};
-                border:1px solid {COL_GREEN_DRK};
-                padding:6px 22px;
-                border-radius:5px;
-                font-size:12px;
-                font-weight:bold;
-            }}
-            QPushButton:hover {{
-                background:{COL_GREEN_DRK};
-                color:{COL_WHITE};
-            }}
-            QPushButton:pressed {{
-                background:{COL_GREEN};
-                color:{COL_BLACK};
-            }}
-        """)
-        reply = msg_box.exec_()
-        if reply == QMessageBox.Yes:
-            self._run_reanalysis_with_progress()
+        """REANALYSIS (the tab, Record Settings' button): every change the
+        doctor saved on the open recording is discarded and it goes back to
+        the recordings list, selected, "Not analyzed"; opened again it shows
+        the software's own analysis, as when first opened. The changed files
+        are moved to discarded_changes/<date_time>/ in the recording's
+        folder, not deleted, and the analysis results are kept, so the
+        analysis on reopening reads them back at once
+        (recording_analysis.discard_doctor_changes).
+        The question and the loader after it are in the theme of the
+        "Recording not analyzed" dialog (recording_analysis.ask_to_reanalyse,
+        run_reanalysis_steps); the loader shows each real step.
+        Was: a plain message box, and Yes only reloaded the session behind a
+        progress bar driven by a timer -- nothing was discarded and nothing
+        analysed again."""
+        session_dir = getattr(self, 'session_dir', '') or ''
+        if self._writer:
+            _show_message_box(self, QMessageBox.Information, "Reanalyse Data",
+                              "Stop the recording before reanalysing it.")
+            return
+        if not session_dir or not os.path.isdir(session_dir):
+            _show_message_box(self, QMessageBox.Information, "Reanalyse Data", "No recording is open.")
+            return
+        from .recording_analysis import (ask_to_reanalyse, discard_doctor_changes, doctor_changes,
+                                         run_reanalysis_steps)
+        try:
+            ch = doctor_changes(session_dir)
+        except Exception as e:
+            print(f"[Reanalysis] Could not read the changes: {e}")
+            ch = {}
+        # The question says only whether there are changes to discard, not
+        # which ones (asked 2026-12-01: no list of counts in it).
+        has_changes = any(bool(v) for v in ch.values())
+        name = str((self.patient_info or {}).get('name') or '').strip()
+        if not name or name.lower() == 'unknown':
+            name = os.path.basename(os.path.normpath(session_dir))
+        if not ask_to_reanalyse(self, name, session_dir, has_changes):
+            return
 
-    def _run_reanalysis_with_progress(self):
-        # --- Progress dialog ---
-        dlg = QDialog(self, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
-        dlg.setFixedSize(480, 160)
-        dlg.setStyleSheet("""
-            QDialog {
-                background: #0D1117;
-                border: 1px solid #00CC66;
-                border-radius: 12px;
-            }
-        """)
-        dlg_layout = QVBoxLayout(dlg)
-        dlg_layout.setContentsMargins(28, 22, 28, 22)
-        dlg_layout.setSpacing(10)
+        if getattr(self, "_replay_engine", None) and self._replay_engine.is_playing():
+            self._replay_engine.pause()
 
-        # Header row
-        hdr_row = QHBoxLayout()
-        dot = QLabel(" ")
-        dot.setStyleSheet("color:#00FF00; font-size:14px; border:none;")
-        hdr_row.addWidget(dot)
-        title_lbl = QLabel("ECG Reanalysis")
-        title_lbl.setStyleSheet("color:#00FF00; font-size:14px; font-weight:bold; border:none; letter-spacing:1px;")
-        hdr_row.addWidget(title_lbl)
-        hdr_row.addStretch()
-        pct_lbl = QLabel("0%")
-        pct_lbl.setStyleSheet("color:#00CC66; font-size:12px; font-weight:bold; border:none;")
-        hdr_row.addWidget(pct_lbl)
-        dlg_layout.addLayout(hdr_row)
+        def discard():
+            kept = discard_doctor_changes(session_dir)
+            print(f"[Reanalysis] {os.path.basename(os.path.normpath(session_dir))}: changes "
+                  + (f"moved to {kept}" if kept else "none") + "; now not analysed")
+            # its next Analyse shows the "Analysing recording... N%" popup
+            # (_open_recording)
+            if not hasattr(self, '_reanalysed_sessions'):
+                self._reanalysed_sessions = set()
+            self._reanalysed_sessions.add(os.path.normcase(os.path.normpath(session_dir)))
 
-        # Progress bar
-        progress = QProgressBar()
-        progress.setRange(0, 100)
-        progress.setValue(0)
-        progress.setTextVisible(False)
-        progress.setFixedHeight(10)
-        progress.setStyleSheet("""
-            QProgressBar {
-                background: #161B22;
-                border: 1px solid #444444;
-                border-radius: 5px;
-            }
-            QProgressBar::chunk {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                    stop:0 #00CC66, stop:0.6 #00FF00, stop:1 #66FFB3);
-                border-radius: 5px;
-            }
-        """)
-        dlg_layout.addWidget(progress)
+        def failed(e):
+            _show_message_box(self, QMessageBox.Warning, "Reanalyse Data",
+                              f"The recording could not be reanalysed:\n{e}")
 
-        # Status label
-        status_lbl = QLabel("Initialising...")
-        status_lbl.setStyleSheet("color:#888888; font-size:11px; border:none;")
-        dlg_layout.addWidget(status_lbl)
-
-        # Sub info
-        sub_lbl = QLabel("This may take a few moments depending on recording length.")
-        sub_lbl.setStyleSheet("color:#444444; font-size:10px; border:none;")
-        dlg_layout.addWidget(sub_lbl)
-
-        dlg.setModal(True)
-        dlg.show()
-        QApplication.processEvents()
-
-        # --- Worker thread ---
-        class _ReanalysisWorker(QThread):
-            progress_changed = pyqtSignal(int, str)
-            finished_ok = pyqtSignal()
-
-            def __init__(self, fn):
-                super().__init__()
-                self._fn = fn
-
-            def run(self):
-                self.progress_changed.emit(10, "Loading session metadata...")
-                try:
-                    self._fn()
-                    self.progress_changed.emit(90, "Finalising...")
-                except Exception as e:
-                    print(f"[Reanalysis] Error: {e}")
-                self.progress_changed.emit(100, "Done!")
-                self.finished_ok.emit()
-
-        def _on_progress(val, txt):
-            progress.setValue(val)
-            pct_lbl.setText(f"{val}%")
-            status_lbl.setText(txt)
-            QApplication.processEvents()
-
-        def _on_done():
-            progress.setValue(100)
-            pct_lbl.setText("100%")
-            status_lbl.setText("Complete -- loading replay...")
-            QApplication.processEvents()
-            QTimer.singleShot(450, lambda: (dlg.accept(), _navigate_replay()))
-
-        def _navigate_replay():
-            try:
-                self._refresh_ui()
-            except Exception as e:
-                print(f"[Reanalysis] _refresh_ui error: {e}")
-            self._focus_tab('REPLAY')
-
-        self._reanalysis_worker = _ReanalysisWorker(self._load_session)
-        self._reanalysis_worker.progress_changed.connect(_on_progress)
-        self._reanalysis_worker.finished_ok.connect(_on_done)
-
-        # Animate progress bar smoothly with a timer while the thread runs
-        _tick_val = [10]
-        _anim_timer = QTimer(self)
-        def _tick():
-            if _tick_val[0] < 88:
-                _tick_val[0] += 1
-                progress.setValue(_tick_val[0])
-                msg = ("Loading recorded data..." if _tick_val[0] < 30 else
-                       "Running beat classification..." if _tick_val[0] < 55 else
-                       "Computing HRV metrics..." if _tick_val[0] < 75 else
-                       "Building summary...")
-                status_lbl.setText(msg)
-                pct_lbl.setText(f"{_tick_val[0]}%")
-        _anim_timer.timeout.connect(_tick)
-        _anim_timer.start(40)  # ~25 fps smooth fill
-
-        self._reanalysis_worker.finished_ok.connect(_anim_timer.stop)
-        self._reanalysis_worker.start()
+        # Close the recording (its replay engine holds the manual events in
+        # memory) and show it in the list, selected, "Not analyzed".
+        run_reanalysis_steps(self, [
+            ("Discarding the changes...", discard),
+            ("Closing the recording...", lambda: self.close_current_session_if_needed(session_dir)),
+            ("Updating the recordings list...", lambda: self._show_new_recording_in_list(session_dir)),
+        ], on_error=failed)
 
     def _on_workspace_section_requested(self, section: str):
         key = (section or '').strip().lower()
@@ -1659,9 +1515,9 @@ class HolterMainWindow(QDialog):
         elif key in {'tend. chart', 'st tendency'}:
             self._focus_tab('ST TENDENCY')
         elif key in {'edit event', 'pace spike', 'add event'}:
-            self._focus_tab('EDIT EVENT')
-        elif key == 'edit strips':
-            self._focus_tab('EDIT STRIPS')
+            self._focus_tab('EDIT PAC/PVC EVENTS')
+        elif key == 'edit segments':
+            self._focus_tab('EDIT SEGMENTS')
         elif key == 'report table':
             self._focus_tab('REPORT TABLE')
         elif key == 'hrv':
@@ -2024,7 +1880,7 @@ class HolterMainWindow(QDialog):
                 painter.drawLine(15, 5, 19, 9)
                 painter.drawLine(3, 21, 7, 20)
 
-            elif tab_type == "EDIT STRIPS":
+            elif tab_type == "EDIT SEGMENTS":
                 # Strip scissors / edit
                 painter.setPen(QPen(QColor('#8D6E63'), 1.8))
                 painter.drawRect(4, 6, 16, 12)
@@ -2049,6 +1905,13 @@ class HolterMainWindow(QDialog):
                 path.cubicTo(13, 5, 16, 4, 18, 6)
                 path.cubicTo(21, 10, 18, 14, 12, 19)
                 painter.drawPath(path)
+
+            elif tab_type == "UTILITIES":
+                # Toolbox icon
+                painter.setPen(QPen(QColor('#5C6BC0'), 1.8))
+                painter.drawRect(4, 9, 16, 11)
+                painter.drawRect(9, 5, 6, 4)
+                painter.drawLine(4, 13, 20, 13)
 
             elif tab_type == "RECORD SETTINGS":
                 # Gear icon
@@ -2119,7 +1982,7 @@ class HolterMainWindow(QDialog):
             self._replay_panel.seek_requested.connect(self._on_seek_requested)
         self._replay_panel.section_requested.connect(self._on_workspace_section_requested)
         self._replay_panel.playback_state_changed.connect(self._set_record_browser_enabled)
-        self._replay_panel.update_lorenz(self._metrics_list)
+        self._replay_panel.update_lorenz(self._metrics_list, session_dir=self.session_dir)
         self._replay_panel.update_summary(self._summary)
         self._tabs.addTab(self._replay_panel, _make_icon("REPLAY"), "REPLAY")
         self._lorenz_panel = self._replay_panel
@@ -2137,13 +2000,13 @@ class HolterMainWindow(QDialog):
 
         # Histogram
         self._hist_panel = HolterHistogramPanel()
-        self._hist_panel.update_from_metrics(self._metrics_list)
+        self._hist_panel.update_from_metrics(self._metrics_list, session_dir=self.session_dir)   # detector beats (holter_histogram)
         self._hist_panel.seek_requested.connect(self._on_seek_requested)
         self._tabs.addTab(self._hist_panel, _make_icon("HISTOGRAM"), "HISTOGRAM")
 
         # Lorenz
         self._lorenz_tab_panel = HolterLorenzPanel(replay_engine=self._replay_engine)
-        self._lorenz_tab_panel.update_from_metrics(self._metrics_list)
+        self._lorenz_tab_panel.update_from_metrics(self._metrics_list, session_dir=self.session_dir)
         self._lorenz_tab_panel.seek_requested.connect(self._on_seek_requested)
         self._tabs.addTab(self._lorenz_tab_panel, _make_icon("LORENZ"), "LORENZ")
 
@@ -2156,6 +2019,7 @@ class HolterMainWindow(QDialog):
             except Exception:
                 pass
         self._af_panel.update_from_metrics(self._metrics_list, duration)
+        self._af_panel.episodes_changed.connect(self._on_af_episodes_changed)
         self._tabs.addTab(self._af_panel, _make_icon("AF ANALYSIS"), "AF ANALYSIS")
 
         events = self._build_linked_events()
@@ -2165,11 +2029,15 @@ class HolterMainWindow(QDialog):
         self._events_panel.set_session_dir(self.session_dir)
         self._events_panel.load_events(events, self._summary)
         self._events_panel.seek_requested.connect(self._on_seek_requested)
-        self._tabs.addTab(self._events_panel, _make_icon("EVENTS"), "EVENTS")
+        self._tabs.addTab(self._events_panel, _make_icon("EVENTS"), "PAC/PVC EVENTS")       # tab text renamed 2026-12-07 (user); the icon / focus key stays EVENTS
 
         # ST Tendency
         self._st_panel = HolterSTPanel(replay_engine=self._replay_engine)
         self._st_panel.update_from_metrics(self._metrics_list)
+        # a click on a lead's ST / T trend opens that moment in every tab
+        self._st_panel.seek_requested.connect(self._on_seek_requested)
+        # events removed / brought back, I / J / K confirmed: OVERVIEW / REPLAY again
+        self._st_panel.st_events_changed.connect(self._refresh_st_episodes)
         self._tabs.addTab(self._st_panel, _make_icon("ST TENDENCY"), "ST TENDENCY")
 
         # Edit Event
@@ -2177,18 +2045,20 @@ class HolterMainWindow(QDialog):
         self._edit_event_panel.set_session_dir(self.session_dir)
         self._edit_event_panel.load_events(events, self._summary)
         self._edit_event_panel.seek_requested.connect(self._on_seek_requested)
-        self._tabs.addTab(self._edit_event_panel, _make_icon("EDIT EVENT"), "EDIT EVENT")
+        self._tabs.addTab(self._edit_event_panel, _make_icon("EDIT EVENT"), "EDIT PAC/PVC EVENTS")       # tab text renamed 2026-12-07 (user); the icon / focus key stays EDIT EVENT
 
-        # Edit Strips
-        self._edit_strips_panel = HolterEditStripsPanel()
-        self._edit_strips_panel.set_session_dir(self.session_dir)
-        self._edit_strips_panel.seek_requested.connect(self._on_seek_requested)
-        self._edit_strips_panel.load_events(events, self._summary, self._metrics_list)
-        self._tabs.addTab(self._edit_strips_panel, _make_icon("EDIT STRIPS"), "EDIT STRIPS")
+        # Edit Segments
+        self._edit_segments_panel = HolterEditSegmentsPanel()
+        self._edit_segments_panel.set_session_dir(self.session_dir)
+        self._edit_segments_panel.seek_requested.connect(self._on_seek_requested)
+        self._edit_segments_panel.load_events(self._build_segment_events(), self._summary, self._metrics_list)
+        self._tabs.addTab(self._edit_segments_panel, _make_icon("EDIT SEGMENTS"), "EDIT SEGMENTS")       # tab text renamed 2026-12-07, the icon key / panel names 2026-12-08 (user)
 
         # Report Table
         self._report_table_panel = HolterReportTablePanel()
-        self._report_table_panel.update_from_metrics(self._metrics_list)
+        self._report_table_panel.update_from_metrics(
+            self._metrics_list, session_dir=self.session_dir,
+            duration_sec=(self._summary or {}).get('duration_sec', 0))
         self._tabs.addTab(self._report_table_panel, _make_icon("REPORT TABLE"), "REPORT TABLE")
 
         # Expert Review (OVERVIEW tab) already added as first tab above
@@ -2196,8 +2066,13 @@ class HolterMainWindow(QDialog):
 
         # HRV Analysis
         self._hrv_panel = HolterHRVPanel()
-        self._hrv_panel.update_hrv(self._metrics_list, self._summary)
+        self._hrv_panel.update_hrv(self._metrics_list, self._summary, session_dir=self.session_dir)
         self._tabs.addTab(self._hrv_panel, _make_icon("HRV"), "HRV")
+
+        # Utilities (right of HRV): QT Dispersion (page to come) / Sleep Apnea side buttons
+        self._utilities_panel = HolterUtilitiesPanel()
+        self._utilities_panel.set_session(self.session_dir, (self._summary or {}).get('duration_sec', 0))
+        self._tabs.addTab(self._utilities_panel, _make_icon("UTILITIES"), "UTILITIES")
 
         # Record settings
         session_name = os.path.basename(os.path.normpath(self.session_dir)) if self.session_dir else 'Current session'
@@ -2206,13 +2081,19 @@ class HolterMainWindow(QDialog):
             session_name=session_name
         )
         self._record_settings_panel.settings_changed.connect(self._on_record_settings_changed)
+        # its Reanalysis button: the same flow as the REANALYSIS tab
+        if hasattr(self._record_settings_panel, "_btn_reanalysis"):
+            self._record_settings_panel._btn_reanalysis.clicked.connect(self._confirm_reanalysis)
+        self._record_settings_panel.set_recording_info(
+            self.session_dir, (self._summary or {}).get('duration_sec', 0))
         self._tabs.addTab(self._record_settings_panel, _make_icon("RECORD SETTINGS"), "RECORD SETTINGS")
 
         # Record browser
         self._record_mgmt_panel = HolterRecordManagementPanel(
             output_dir=_resolve_recordings_dir(self.session_dir)
         )
-        self._record_mgmt_panel.session_selected.connect(self.load_completed_session)
+        # double-click and Import open through the analysis popup
+        self._record_mgmt_panel.session_selected.connect(self._open_recording)
         if self.session_dir:
             self._record_mgmt_panel.set_active_session(self.session_dir)
         _recordings_tab_idx = self._tabs.addTab(self._record_mgmt_panel, _make_icon("RECORDINGS"), "RECORDINGS")
@@ -2352,7 +2233,7 @@ class HolterMainWindow(QDialog):
     def _broadcast_replay_frame(self, data, beat_annotations=None, start_sec=0.0):
         for panel in [getattr(self, p, None) for p in [
             '_replay_panel', '_lorenz_panel', '_hist_panel', '_af_panel',
-            '_st_panel', '_edit_event_panel', '_edit_strips_panel', '_events_panel',
+            '_st_panel', '_edit_event_panel', '_edit_segments_panel', '_events_panel',
             '_expert_panel', '_template_panel', '_hrv_panel',
             '_lorenz_tab_panel'
         ]]:
@@ -2384,7 +2265,16 @@ class HolterMainWindow(QDialog):
             return None
         beats = get_cached_ectopic_beats(path)
         if beats is not None:
+            self._set_report_stats(path)
+            self._set_r_on_t_summary(beats)
             return pattern_beats(beats, self._metrics_list)
+        # not computed for this recording yet: no R-on-T value ("-") and no
+        # report numbers, not those of the recording opened before
+        self._r_on_t_text = None
+        self._report_stats, self._report_stats_path = None, None
+        if isinstance(getattr(self, '_summary', None), dict):
+            self._summary['r_on_t'] = None
+            self._summary['report_stats'] = None
         if getattr(self, '_ectopic_pending_path', None) != path:
             self._ectopic_pending_path = path
 
@@ -2396,6 +2286,65 @@ class HolterMainWindow(QDialog):
             detect_ectopic_beats_async(path, _done)
         return None
 
+    def _set_report_stats(self, path):
+        """The report's own summary numbers for OVERVIEW / REPLAY
+        (report_generator.recording_stats: total beats, VE / SVE, Avg / Max /
+        Min and Sinus HR, Longest RR, AF / Flutter, paced) into the summary
+        as 'report_stats', once per recording; kept in self._report_stats
+        (the summary is rebuilt elsewhere; _refresh_ui and
+        _push_ischemia_to_panels put it back). The two tables are redrawn
+        when it is new. Was: the live 5 s chunks' numbers, which differ from
+        the report (VE 0, SVE 0, Max HR 200, AF Duration 0.0 m)."""
+        if getattr(self, '_report_stats_path', None) == path:
+            return
+        try:
+            from .report_generator import recording_stats
+            stats = recording_stats(os.path.dirname(path))
+        except Exception as e:
+            print(f"[Holter] report numbers unavailable: {e}")
+            stats = None
+        self._report_stats, self._report_stats_path = stats, path
+        if not isinstance(getattr(self, '_summary', None), dict):
+            return
+        self._summary['report_stats'] = stats
+        if hasattr(self, '_expert_panel'):
+            self._expert_panel.update_from_metrics(self._metrics_list, self._summary)
+        if hasattr(self, '_replay_panel'):
+            self._replay_panel.update_summary(self._summary)
+
+    def _on_af_episodes_changed(self):
+        """AF ANALYSIS removed or brought back AF / AFL episodes: the report
+        numbers (AF duration, AF avg HR) are read again for OVERVIEW /
+        REPLAY -- _set_report_stats reads them once per recording."""
+        path = getattr(self, '_report_stats_path', None)
+        if path:
+            self._report_stats_path = None
+            self._set_report_stats(path)
+
+    def _set_r_on_t_summary(self, beats):
+        """The OVERVIEW / REPLAY "R-on-T PVC" value from the PVC / PAC
+        detector's beats (ectopic_beats_detector.mark_r_on_t): "0", or the
+        count and the first one's system time, "3 (first 12:50:11)". Kept in
+        self._r_on_t_text (the summary is rebuilt elsewhere; _refresh_ui and
+        _push_ischemia_to_panels put it back); the two tables are redrawn
+        when it changes."""
+        hits = sorted(float(b.get('timestamp', 0.0) or 0.0) for b in beats or [] if b.get('r_on_t'))
+        text = "0"
+        if hits:
+            start = getattr(getattr(self._replay_engine, '_reader', None), 'start_time', None) \
+                if self._replay_engine else None
+            first = (datetime.fromtimestamp(float(start) + hits[0]).strftime('%H:%M:%S') if start
+                     else f"{int(hits[0] // 3600):02d}:{int((hits[0] % 3600) // 60):02d}:{int(hits[0] % 60):02d}")
+            text = f"{len(hits)} (first {first})"
+        self._r_on_t_text = text
+        if not isinstance(getattr(self, '_summary', None), dict) or self._summary.get('r_on_t') == text:
+            return
+        self._summary['r_on_t'] = text
+        if hasattr(self, '_expert_panel'):
+            self._expert_panel.update_from_metrics(self._metrics_list, self._summary)
+        if hasattr(self, '_replay_panel'):
+            self._replay_panel.update_summary(self._summary)
+
     def _reload_event_lists(self):
         """Rebuild the linked events and reload the panels that list them."""
         events = self._build_linked_events()
@@ -2403,8 +2352,57 @@ class HolterMainWindow(QDialog):
             self._events_panel.load_events(events, self._summary)
         if hasattr(self, '_edit_event_panel'):
             self._edit_event_panel.load_events(events, self._summary)
-        if hasattr(self, '_edit_strips_panel'):
-            self._edit_strips_panel.load_events(events, self._summary, self._metrics_list)
+        if hasattr(self, '_edit_segments_panel'):
+            self._edit_segments_panel.load_events(self._build_segment_events(), self._summary, self._metrics_list)
+
+    def _build_segment_events(self) -> list:
+        """EDIT SEGMENTS' list (2026-12-07, the user: segments, not the PVC /
+        PAC events): the auto and manual segment rows of the report's Event
+        Timeline (report_generator._build_timeline_events) -- auto segments
+        only after "Auto Arrhythmia Detection" was pressed (as Full
+        Disclosure; the doctor's label changes applied, deleted ones left
+        out), Asystole (not gated by that button) and manual segments. Its
+        Normal Sinus Rhythm rows and manual beat rows are left out (the
+        user, 2026-12-07: only auto and manual marked segments). A start
+        row and its end row become one row. Each row: 'timestamp' /
+        'start_sec', 'end_sec' (the segment's end), 'length_sec' (the
+        segment strip length, _SEGMENT_STRIP_SEC = 7 s by default, the
+        user's choice), 'label', 'source' 'Auto' | 'Manual'; sorted by
+        start."""
+        sd = self.session_dir
+        if not sd:
+            return []
+        try:
+            from .report_generator import _build_timeline_events
+            timeline = _build_timeline_events(sd, metrics=self._metrics_list or None)
+        except Exception as e:
+            print(f"[HolterUI] Could not build the segment list: {e}")
+            return []
+        kinds = (("Auto segment marked (", "Auto segment marked end (", 'Auto'),
+                 ("Segment manual marked (", "Segment manual marked end (", 'Manual'))
+        rows, ends = [], []
+        for ev in timeline:
+            lbl = str(ev.get('label', ''))
+            t = float(ev.get('timestamp', 0.0) or 0.0)
+            for start_pfx, end_pfx, source in kinds:
+                if lbl.startswith(end_pfx):
+                    ends.append((t, lbl[len(end_pfx):-1], source))
+                    break
+                if lbl.startswith(start_pfx):
+                    rows.append({'timestamp': t, 'start_sec': t, 'end_sec': t,
+                                 'label': lbl[len(start_pfx):-1], 'source': source})
+                    break
+        # each start takes the first unused end row of its label and source after it
+        used = set()
+        for r in rows:
+            for k, (t, name, source) in enumerate(ends):
+                if k not in used and name == r['label'] and source == r['source'] and t >= r['start_sec']:
+                    used.add(k)
+                    r['end_sec'] = t
+                    break
+        for r in rows:
+            r['length_sec'] = _SEGMENT_STRIP_SEC
+        return sorted(rows, key=lambda r: (r['start_sec'], r['source']))
 
     def _build_linked_events(self) -> list:
         events = []
@@ -2424,12 +2422,16 @@ class HolterMainWindow(QDialog):
                 if isinstance(b, dict):
                     all_beats.append(b)
 
-            # Keep NSR / Sinus Rhythm detection as requested
+            # Only "Normal Sinus Rhythm" / "Sinus Rhythm" from the live 5 s
+            # chunks. Was every label with "sinus" / "normal" in it: also
+            # Sinus Bradycardia / Tachycardia / Arrhythmia and "Tachycardia
+            # (non-sinus)" -- the live classifier's, not the detector's (at
+            # 15:14:21 of 2026-11-28_15-04-51 "Sinus Bradycardia" inside a
+            # Third-degree AV Block)
             base_t = float(metric.get('t', 0.0) or 0.0)
             for label in metric.get('arrhythmias', []) or []:
                 lbl = str(label).strip()
-                lbl_lower = lbl.lower()
-                if 'sinus' in lbl_lower or 'normal' in lbl_lower:
+                if lbl.lower() in ('normal sinus rhythm', 'sinus rhythm'):
                     events.append({
                         'timestamp': base_t,
                         'label': lbl,
@@ -2450,8 +2452,9 @@ class HolterMainWindow(QDialog):
                 badge_name = b.get('name', '').strip()
                 if not badge_name:
                     continue
-                # Skip normal badges (only include auto detection arrhythmia badges: SVT, VT, Couplet, etc.)
-                if b.get('code') in ['V', 'S', 'AF', 'P'] or b.get('critical', False) or 'run' in badge_name.lower() or 'couplet' in badge_name.lower() or 'bigeminy' in badge_name.lower() or 'trigeminy' in badge_name.lower():
+                # Only the PVC / PAC events (single, couplet, run, bigeminy ...)
+                # and paced beats -- no other beat badge
+                if b.get('code') in ('V', 'S', 'P'):
                     events.append({
                         'timestamp': float(b.get('timestamp', 0.0) or 0.0),
                         'label': badge_name,
@@ -2512,22 +2515,29 @@ class HolterMainWindow(QDialog):
             self._refresh_ui()
 
     def _refresh_st_episodes(self):
-        """Put the ST Elevation / ST Depression and T Inversion episodes of
-        this recording into the summary ('st_episodes', 't_episodes') and
+        """Put the ST Elevation / ST Depression and T wave (T Inversion and
+        Tall T Wave together) episodes of this recording into the summary
+        ('st_episodes', 't_episodes') and
         redraw the OVERVIEW and REPLAY tables. They are values, not auto
         arrhythmia marks: ischemia_detection reads the recording itself and
         has nothing to do with the auto arrhythmia detection or its button.
         Uses the cached result; if there is none yet, the calculation runs in
-        the background and the rows ("-" meanwhile) fill in when it is done."""
+        the background and the rows ("-" meanwhile) fill in when it is done.
+        With the doctor's ST TENDENCY changes (events removed, ST at the
+        confirmed I / J / K); that tab calls this again when they change."""
         session_dir = getattr(self, 'session_dir', '') or ''
         ecgh_path = os.path.join(session_dir, 'recording.ecgh') if session_dir else ''
         st_eps, t_eps = None, None
         try:
             from .ischemia_detection import get_cached_ischemia, ischemia_async
+            # with the doctor's ST TENDENCY changes: events removed there,
+            # ST at the confirmed I / J / K (holter_st.apply_st_doctor_changes)
+            from .panels.holter_st import apply_st_doctor_changes
             if ecgh_path and os.path.exists(ecgh_path):
-                cached = get_cached_ischemia(ecgh_path)
+                cached = apply_st_doctor_changes(session_dir, get_cached_ischemia(ecgh_path))
                 if cached is not None:
-                    st_eps, t_eps = cached.get('st', []), cached.get('t', [])
+                    st_eps = cached.get('st', [])
+                    t_eps = cached.get('t', []) + cached.get('tall_t', [])
                     self._st_info = cached.get('st_info')
                     self._qrs_axis = cached.get('axis')
                 elif not getattr(self, '_ischemia_pending', False):
@@ -2536,8 +2546,9 @@ class HolterMainWindow(QDialog):
                     def _done(result, path=ecgh_path):
                         self._ischemia_pending = False
                         if getattr(self, 'session_dir', '') and                                 os.path.join(self.session_dir, 'recording.ecgh') == path:
+                            result = apply_st_doctor_changes(self.session_dir, result) or {}
                             self._st_episodes = result.get('st', [])
-                            self._t_episodes = result.get('t', [])
+                            self._t_episodes = result.get('t', []) + result.get('tall_t', [])
                             self._st_info = result.get('st_info')
                             self._qrs_axis = result.get('axis')
                             self._push_ischemia_to_panels()
@@ -2559,6 +2570,8 @@ class HolterMainWindow(QDialog):
             self._summary['t_episodes'] = getattr(self, '_t_episodes', None)
             self._summary['st_info'] = getattr(self, '_st_info', None)
             self._summary['qrs_axis'] = getattr(self, '_qrs_axis', None)
+            self._summary['r_on_t'] = getattr(self, '_r_on_t_text', None)
+            self._summary['report_stats'] = getattr(self, '_report_stats', None)
             if hasattr(self, '_expert_panel'):
                 self._expert_panel.update_from_metrics(self._metrics_list, self._summary)
             if hasattr(self, '_replay_panel'):
@@ -2570,6 +2583,9 @@ class HolterMainWindow(QDialog):
             self._summary['t_episodes'] = getattr(self, '_t_episodes', None)
             self._summary['st_info'] = getattr(self, '_st_info', None)
             self._summary['qrs_axis'] = getattr(self, '_qrs_axis', None)
+        if isinstance(getattr(self, '_summary', None), dict):
+            self._summary['r_on_t'] = getattr(self, '_r_on_t_text', None)
+            self._summary['report_stats'] = getattr(self, '_report_stats', None)
         if hasattr(self, '_summary_cards'):
             self._summary_cards.update_summary(self._summary)
         if hasattr(self, '_insight_panel'):
@@ -2580,9 +2596,9 @@ class HolterMainWindow(QDialog):
         if hasattr(self, '_expert_panel'):
             self._expert_panel.update_from_metrics(self._metrics_list, self._summary)
         if hasattr(self, '_hrv_panel'):
-            self._hrv_panel.update_hrv(self._metrics_list, self._summary)
+            self._hrv_panel.update_hrv(self._metrics_list, self._summary, session_dir=self.session_dir)
         if hasattr(self, '_replay_panel'):
-            self._replay_panel.update_lorenz(self._metrics_list)
+            self._replay_panel.update_lorenz(self._metrics_list, session_dir=self.session_dir)
             self._replay_panel.update_summary(self._summary)
             # During live recording (no replay engine), push current live ECG frame
             if not self._replay_engine and self._live_source is not None:
@@ -2600,9 +2616,9 @@ class HolterMainWindow(QDialog):
                 except Exception:
                     pass
         if hasattr(self, '_hist_panel'):
-            self._hist_panel.update_from_metrics(self._metrics_list)
+            self._hist_panel.update_from_metrics(self._metrics_list, session_dir=self.session_dir)
         if hasattr(self, '_lorenz_tab_panel'):
-            self._lorenz_tab_panel.update_from_metrics(self._metrics_list)
+            self._lorenz_tab_panel.update_from_metrics(self._metrics_list, session_dir=self.session_dir)
         if hasattr(self, '_af_panel'):
             if self._replay_engine:
                 try:
@@ -2611,9 +2627,19 @@ class HolterMainWindow(QDialog):
                     pass
             self._af_panel.update_from_metrics(self._metrics_list, self._summary.get('duration_sec', 0))
         if hasattr(self, '_st_panel'):
+            # the opened recording's engine: the panel kept the one the window
+            # was built with (another recording's, or none)
+            self._st_panel.set_replay_engine(self._replay_engine)
             self._st_panel.update_from_metrics(self._metrics_list)
         if hasattr(self, '_report_table_panel'):
-            self._report_table_panel.update_from_metrics(self._metrics_list)
+            self._report_table_panel.update_from_metrics(
+                self._metrics_list, session_dir=self.session_dir,
+                duration_sec=(self._summary or {}).get('duration_sec', 0))
+        if hasattr(self, '_record_settings_panel'):
+            self._record_settings_panel.set_recording_info(
+                self.session_dir, (self._summary or {}).get('duration_sec', 0))
+        if hasattr(self, '_utilities_panel'):
+            self._utilities_panel.set_session(self.session_dir, (self._summary or {}).get('duration_sec', 0))
         events = self._build_linked_events()
         if hasattr(self, '_events_panel'):
             self._events_panel.set_session_dir(self.session_dir)
@@ -2628,9 +2654,9 @@ class HolterMainWindow(QDialog):
         if hasattr(self, '_edit_event_panel'):
             self._edit_event_panel.set_session_dir(self.session_dir)
             self._edit_event_panel.load_events(events, self._summary)
-        if hasattr(self, '_edit_strips_panel'):
-            self._edit_strips_panel.set_session_dir(self.session_dir)
-            self._edit_strips_panel.load_events(events, self._summary, self._metrics_list)
+        if hasattr(self, '_edit_segments_panel'):
+            self._edit_segments_panel.set_session_dir(self.session_dir)
+            self._edit_segments_panel.load_events(self._build_segment_events(), self._summary, self._metrics_list)
         if hasattr(self, '_wave_panel'):
             self._wave_panel.set_live_source(self._live_source)
         if hasattr(self, '_record_mgmt_panel'):
@@ -2720,9 +2746,71 @@ class HolterMainWindow(QDialog):
             except Exception as e:
                 print(f"Failed to save patient.json: {e}")
 
-            QMessageBox.information(self, "Recording Complete",
-                                    f"Comprehensive ECG Analysis recording saved to:\n{summary.get('session_dir', '')}")
-            self.load_completed_session(summary.get('session_dir', ''), summary.get('patient_info', {}))
+            _show_message_box(self, QMessageBox.Information, "Recording Complete",
+                              f"Comprehensive ECG Analysis recording saved to:\n{summary.get('session_dir', '')}")
+            # not opened: it waits in the recordings list, "Not analyzed"
+            self._show_new_recording_in_list(summary.get('session_dir', ''))
+
+    def _open_recording(self, session_dir: str, patient_info: dict = None):
+        """Open a recording the user picked (recordings list double-click,
+        View). Analysed (recording_analysis.is_analysed) -> it opens. Not
+        analysed -> "This recording is not analyzed. Would you like to
+        analyse it?": Analyse runs every analysis ("Analysing recording... N%"
+        popup) and then opens it; Not now leaves the user on the recordings list.
+        Was load_completed_session straight away: the analyses then started
+        on background threads, and a report preview opened meanwhile ran them
+        all a second time."""
+        from .recording_analysis import is_analysed, open_when_analysed
+        if not session_dir:
+            return
+
+        def open_it():
+            self.load_completed_session(session_dir, patient_info)
+            panel = self._recordings_panel()
+            if panel is not None:
+                panel.refresh_records()          # its Analysis column now reads "Analyzed"
+
+        if is_analysed(session_dir):
+            open_it()
+            return
+        from .recording_analysis import ask_to_analyse
+        name = os.path.basename(os.path.normpath(session_dir))
+        try:
+            import json
+            with open(os.path.join(session_dir, "patient.json"), "r", encoding="utf-8") as f:
+                pdata = json.load(f)
+            saved = str(pdata.get('name') or pdata.get('patient_name') or '').strip()
+            if saved and saved.lower() != 'unknown':
+                name = saved
+        except Exception:
+            pass
+        if not ask_to_analyse(self, name, session_dir):
+            self._focus_tab("RECORDINGS")
+            return
+        # A recording Reanalysis has just sent back to "Not analyzed"
+        # (_confirm_reanalysis) has every result saved: its analysis ends at
+        # once, so the "Analysing recording... N%" popup is shown anyway
+        # (show_always) -- only for it, and only this once.
+        reanalysed = getattr(self, '_reanalysed_sessions', set())
+        key = os.path.normcase(os.path.normpath(session_dir))
+        show_always = key in reanalysed
+        reanalysed.discard(key)
+        open_when_analysed(self, session_dir, open_it, show_always=show_always)
+
+    def _show_new_recording_in_list(self, session_dir: str):
+        """A recording that has just been saved (live recording stopped), or
+        whose changes Reanalysis has just discarded (_confirm_reanalysis), is
+        shown in the recordings list, selected and "Not analyzed" -- not
+        opened: the user opens it by double-click and decides there whether
+        to analyse it (_open_recording)."""
+        panel = self._recordings_panel()
+        if panel is None:
+            return
+        panel.output_dir = _resolve_recordings_dir(session_dir)
+        panel.refresh_records()
+        if hasattr(panel, '_select_session_row'):
+            panel._select_session_row(session_dir)
+        self._focus_tab("RECORDINGS")
 
     def _build_report_preview(self):
         """PREVIEW tab asked for a preview: build the same PDF as Generate
@@ -2766,15 +2854,72 @@ class HolterMainWindow(QDialog):
         worker.start()
 
     def _generate_report(self):
-        from PyQt5.QtWidgets import QProgressDialog
         from PyQt5.QtCore import QThread, pyqtSignal
-        
-        progress = QProgressDialog("Generating Comprehensive ECG Analysis Report. Please wait...", None, 0, 0, self)
-        progress.setWindowTitle("Please Wait")
+
+        # Progress dialog in the app's dark style (#0D1117 panel, green border):
+        # the plain QProgressDialog drew in the light Windows style -- its
+        # stylesheet background did not apply -- so the white text sat on a
+        # light grey box and could not be read.
+        progress = QDialog(self, Qt.Dialog | Qt.FramelessWindowHint)
+        progress.setObjectName("reportProgress")
+        progress.setAttribute(Qt.WA_StyledBackground, True)
+        progress.setFixedSize(500, 172)
         progress.setWindowModality(Qt.WindowModal)
-        progress.setStyleSheet(f"QProgressDialog{{background:{COL_DARK};color:{COL_GREEN};}}"
-                               "QProgressDialog QLabel{color:#FFFFFF;}")
-        progress.setRange(0, 0)
+        progress.setStyleSheet("""
+            QDialog#reportProgress {
+                background: #0D1117;
+                border: 1px solid #00CC66;
+                border-radius: 12px;
+            }
+            QDialog#reportProgress QLabel { background: transparent; border: none; }
+            QDialog#reportProgress QProgressBar {
+                background: #161B22;
+                border: 1px solid #444444;
+                border-radius: 5px;
+            }
+            QDialog#reportProgress QProgressBar::chunk {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                    stop:0 #00CC66, stop:0.6 #00FF00, stop:1 #66FFB3);
+                border-radius: 5px;
+            }
+        """)
+        p_layout = QVBoxLayout(progress)
+        p_layout.setContentsMargins(28, 22, 28, 22)
+        p_layout.setSpacing(10)
+
+        p_header = QHBoxLayout()
+        p_dot = QLabel("●")
+        p_dot.setStyleSheet("color:#00FF00; font-size:13px;")
+        p_header.addWidget(p_dot)
+        p_title = QLabel("Generating Report")
+        p_title.setStyleSheet("color:#FFFFFF; font-size:14px; font-weight:bold; letter-spacing:1px;")
+        p_header.addWidget(p_title)
+        p_header.addStretch()
+        p_elapsed = QLabel("0 s")
+        p_elapsed.setStyleSheet("color:#00CC66; font-size:12px; font-weight:bold;")
+        p_header.addWidget(p_elapsed)
+        p_layout.addLayout(p_header)
+
+        p_message = QLabel("Generating Comprehensive ECG Analysis Report. Please wait...")
+        p_message.setStyleSheet("color:#FFFFFF; font-size:12px;")
+        p_layout.addWidget(p_message)
+
+        p_bar = QProgressBar()
+        p_bar.setRange(0, 0)            # busy: the report has no steps to count
+        p_bar.setTextVisible(False)
+        p_bar.setFixedHeight(10)
+        p_layout.addWidget(p_bar)
+
+        p_note = QLabel("This may take a few moments depending on recording length.")
+        p_note.setStyleSheet("color:#E6EDF3; font-size:10px;")
+        p_layout.addWidget(p_note)
+
+        # seconds since start, so the wait visibly moves on
+        p_started = time.monotonic()
+        p_timer = QTimer(progress)
+        p_timer.timeout.connect(lambda: p_elapsed.setText(f"{int(time.monotonic() - p_started)} s"))
+        p_timer.start(500)
+        progress.finished.connect(p_timer.stop)
         progress.show()
 
         class ReportWorker(QThread):
@@ -2807,21 +2952,13 @@ class HolterMainWindow(QDialog):
             progress.close()
             if hasattr(self, '_insight_panel'):
                 self._insight_panel.load_pdf(path)
-            msg = QMessageBox(self)
-            msg.setWindowTitle("Report Generated")
-            msg.setText(f"Comprehensive ECG Analysis report saved:\n{path}")
-            msg.setIcon(QMessageBox.Information)
-            msg.setStyleSheet(f"QMessageBox {{ background: {COL_BLACK}; }} QLabel {{ color: {COL_WHITE}; font-size: 12px; }}")
-            msg.exec_()
-            
+            _show_message_box(self, QMessageBox.Information, "Report Generated",
+                              f"Comprehensive ECG Analysis report saved:\n{path}")
+
         def on_error(err_str):
             progress.close()
-            msg = QMessageBox(self)
-            msg.setWindowTitle("Report Error")
-            msg.setText(f"Could not generate report:\n{err_str}")
-            msg.setIcon(QMessageBox.Warning)
-            msg.setStyleSheet(f"QMessageBox {{ background: {COL_BLACK}; }} QLabel {{ color: {COL_WHITE}; font-size: 12px; }}")
-            msg.exec_()
+            _show_message_box(self, QMessageBox.Warning, "Report Error",
+                              f"Could not generate report:\n{err_str}")
             
         self._report_worker.finished.connect(on_finished)
         self._report_worker.error.connect(on_error)
@@ -2838,8 +2975,8 @@ class HolterMainWindow(QDialog):
             self._edit_event_panel.set_session_dir(self.session_dir)
         if hasattr(self, '_events_panel'):
             self._events_panel.set_session_dir(self.session_dir)
-        if hasattr(self, '_edit_strips_panel'):
-            self._edit_strips_panel.set_session_dir(self.session_dir)
+        if hasattr(self, '_edit_segments_panel'):
+            self._edit_segments_panel.set_session_dir(self.session_dir)
         if writer and not hasattr(self, '_status_bar'):
             self._status_bar = HolterStatusBar(self, target_hours=self._duration_hours)
             self._status_bar.stop_requested.connect(self._stop_recording)
@@ -2859,8 +2996,8 @@ class HolterMainWindow(QDialog):
             self._edit_event_panel.set_session_dir(self.session_dir)
         if hasattr(self, '_events_panel'):
             self._events_panel.set_session_dir(self.session_dir)
-        if hasattr(self, '_edit_strips_panel'):
-            self._edit_strips_panel.set_session_dir(self.session_dir)
+        if hasattr(self, '_edit_segments_panel'):
+            self._edit_segments_panel.set_session_dir(self.session_dir)
         if getattr(self, "_replay_engine", None) and self._replay_engine.is_playing():
             self._replay_engine.pause()
         if hasattr(self, "_replay_panel"):

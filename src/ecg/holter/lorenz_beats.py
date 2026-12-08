@@ -1,0 +1,185 @@
+"""Lorenz (RR scatter) points of a recording, one per beat, with the class
+the filter buttons of both Lorenz plots (REPLAY and the LORENZ tab) use.
+
+A point is beat n: x = RR(n), the interval that ends on it, y = RR(n+1), the
+interval to the very next beat -- always the real next beat, whatever filter
+is on (the old plots filtered the RRs first and then paired each with the
+next one of the same class: a PVC's RR with the RR of a PVC minutes later).
+
+The beats are the PVC / PAC detector's (ectopic_beats_detector -- the same
+beats as the report's VE / SVE, the Template cards and Full Disclosure), not
+the live 5 s chunks' labels (a healthy human recording read 124 S there, 13
+here). The class of a beat (beat_class), first rule that holds -- the way
+a clinical Holter counts (2026-12-04, the user's choice):
+  P      a paced beat (detector 'P': a pacing spike made it) -- before the
+         segment rules: the pacing spikes themselves made the segment
+         detector read a paced rhythm as Unidentified (muscle noise) or AF
+         (2026-11-27_14-23-01 / 14-38-41)
+  Other  inside an auto Ventricular Fibrillation segment (waves, not beats)
+  X      artifact: a beat inside an auto "Artifact" segment -- the Full
+         Disclosure Artifact label (50 / 60 Hz mains). The user's choice
+         (2026-12-04): X Total is those beats, and they are not counted
+         again as N / V / S (before, they were both: 1529 X on 2026-11-28
+         15:04:51, 1520 of them in the total as N too)
+  U      unidentified: a complex whose QRS could not be read (detector 'Q')
+         or any beat inside an auto "Unidentified" segment (muscle noise,
+         a test signal, a lead off) -- the Unidentified label has these.
+         The detector calls a beat there 'N' when its shape is the
+         dominant beat's (since 2026-12-08, for the HRV NN run); here it
+         is still U
+  V      a PVC (detector 'V') or a beat of an auto Ventricular Tachycardia
+         -- every beat of a VT run is a ventricular beat
+  S      a PAC (detector 'S') or a beat of an auto SVT segment -- every beat
+         of an SVT run is a supraventricular ectopic beat
+  AF     a beat of an auto Atrial Fibrillation / Atrial Flutter segment
+         (a rhythm, its beats are not SVE)
+  N      a normal beat (detector 'N') anywhere else (sinus rhythm, sinus
+         brady / tachy, AV blocks, BBB: their QRS is the conducted one)
+  Other  anything else
+"Other" points are left out of the plots (and the RR trend) altogether. The
+summary numbers (report_generator.recording_stats: OVERVIEW / REPLAY / the
+report) count the same classes: V Total = V, S Total = S, X Total = X,
+Total = N + V + S + AF + P (X, U and VFib left out).
+Results are read from the saved analysis (recording_analysis); None when it
+is not there, and the plots then keep their old live-chunk points.
+"""
+
+import os
+from typing import List, Optional, Tuple
+
+CLASS_NAMES = {
+    'N': 'normal (sinus)', 'S': 'supraventricular', 'V': 'ventricular', 'P': 'paced',
+    'AF': 'AF / atrial flutter', 'X': 'artifact', 'U': 'unidentified', 'Other': 'other',
+}
+
+_U_LABELS = ('Unidentified',)
+_X_LABELS = ('Artifact',)        # the Full Disclosure Artifact label (50 / 60 Hz mains)
+_VF_LABELS = ('Ventricular Fibrillation',)
+_VT_LABELS = ('Ventricular Tachycardia',)
+_SVT_LABELS = ('Supraventricular Tachycardia (SVT)',)
+_AF_LABELS = ('Atrial Fibrillation', 'Atrial Flutter')
+
+
+def _spans(segments, labels):
+    out = []
+    for s in segments or []:
+        if str(s.get('label', '')) in labels:
+            try:
+                out.append((float(s['start_sec']), float(s['end_sec'])))
+            except (KeyError, TypeError, ValueError):
+                continue
+    return out
+
+
+def _inside(t: float, spans) -> bool:
+    return any(a <= t <= b for a, b in spans)
+
+
+def beat_classes(beats, segments) -> List[str]:
+    """The class of every beat of `beats` (the PVC / PAC detector's, in
+    their order) against the auto `segments` (with the doctor's label
+    changes): the rules in the module docstring."""
+    u_spans = _spans(segments, _U_LABELS)
+    x_spans = _spans(segments, _X_LABELS)
+    vf_spans = _spans(segments, _VF_LABELS)
+    vt_spans = _spans(segments, _VT_LABELS)
+    svt_spans = _spans(segments, _SVT_LABELS)
+    af_spans = _spans(segments, _AF_LABELS)
+
+    def classify(b) -> str:
+        t = float(b.get('timestamp', 0.0) or 0.0)
+        lab = str(b.get('label', 'N'))
+        if lab == 'P':
+            return 'P'
+        if _inside(t, vf_spans):
+            return 'Other'
+        if _inside(t, x_spans):
+            return 'X'
+        if lab == 'Q' or _inside(t, u_spans):
+            return 'U'
+        if lab == 'V' or _inside(t, vt_spans):
+            return 'V'
+        if lab == 'S' or _inside(t, svt_spans):
+            return 'S'
+        if _inside(t, af_spans):
+            return 'AF'
+        if lab == 'N':
+            return 'N'
+        return 'Other'
+    return [classify(b) for b in beats or []]
+
+
+def saved_beat_classes(session_dir: str):
+    """(beats sorted by time, their classes) of the recording in
+    `session_dir` from its saved PVC / PAC beats and auto segments (the
+    doctor's label changes included); None when they are not saved."""
+    if not session_dir:
+        return None
+    path = os.path.join(session_dir, 'recording.ecgh')
+    if not os.path.exists(path):
+        return None
+    try:
+        from .auto_segment_arrthymia_detection import get_cached_detection
+        from .ectopic_beats_detector import get_cached_ectopic_beats
+        from .auto_segment_edits import apply_edits_to_segments
+        beats = get_cached_ectopic_beats(path)
+        # the doctor's label changes count (auto_segment_edits)
+        segments = apply_edits_to_segments(get_cached_detection(path), session_dir)
+    except Exception as e:
+        print(f"[Lorenz] Could not read the saved beats: {e}")
+        return None
+    if beats is None or segments is None:
+        return None
+    beats = sorted(beats, key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
+    return beats, beat_classes(beats, segments)
+
+
+def lorenz_points(session_dir: str) -> Optional[List[Tuple[float, float, float, str]]]:
+    """[(t of beat n (s), RR(n) ms, RR(n+1) ms, class)] of every beat that
+    has a beat before and after it; None when the recording's PVC / PAC beats
+    or auto segments are not saved."""
+    got = saved_beat_classes(session_dir)
+    if got is None:
+        return None
+    beats, classes = got
+    times = [float(b.get('timestamp', 0.0) or 0.0) for b in beats]
+    points = []
+    for n in range(1, len(beats) - 1):
+        rr = (times[n] - times[n - 1]) * 1000.0
+        rr_next = (times[n + 1] - times[n]) * 1000.0
+        if rr <= 0 or rr_next <= 0:
+            continue
+        cls = classes[n]
+        if cls == 'Other':
+            # not shown (VFib waves): no button for them and their white
+            # cloud hid the real beats. (An unreadable 'Q' complex is U.)
+            # The other points keep their real next beat (the times above).
+            continue
+        points.append((times[n], rr, rr_next, cls))
+    return points
+
+
+def plot_range(values) -> Tuple[float, float]:
+    """The plots' axis range: 5th..95th percentile of the shown RRs, at least
+    1000 ms wide, 50 ms margin (as before)."""
+    import numpy as np
+    lo = float(np.percentile(values, 5))
+    hi = float(np.percentile(values, 95))
+    if hi - lo < 250:
+        center = float(np.median(values))
+        lo, hi = center - 500.0, center + 500.0
+    return max(0.0, lo - 50.0), hi + 50.0
+
+
+def plot_data(points, filter_key: str):
+    """(xs, ys, classes, rr_points, x_range, empty_text) for LorenzCanvas.
+    set_data: the points of the filter's class (all of them for "all").
+    With none: empty lists and the text the canvas shows ("No ventricular
+    beats") -- never the other classes' points in their place."""
+    shown = [p for p in points if filter_key == 'all' or p[3] == filter_key]
+    if not shown:
+        name = CLASS_NAMES.get(filter_key, filter_key)
+        return [], [], [], [], None, (f"No {name} beats" if filter_key != 'all' else "No RR data")
+    xs = [p[1] for p in shown]
+    ys = [p[2] for p in shown]
+    return xs, ys, [p[3] for p in shown], [(p[0], p[1], p[3]) for p in shown], plot_range(xs + ys), None

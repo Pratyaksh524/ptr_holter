@@ -46,8 +46,32 @@ from ..holter_helpers import (
 
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas
 
+def _episode_avg_hr(beat_times, start_sec: float, end_sec: float) -> Optional[float]:
+    """Average HR (bpm) of an episode from the Full Disclosure beats inside it:
+    beat-to-beat pairs counted / the time they span (as the report's HR)."""
+    import bisect
+    i = bisect.bisect_left(beat_times, start_sec)
+    j = bisect.bisect_right(beat_times, end_sec)
+    inside = beat_times[i:j]
+    if len(inside) < 2 or inside[-1] <= inside[0]:
+        return None
+    return 60.0 * (len(inside) - 1) / (inside[-1] - inside[0])
+
+
 # 12. HOLTER AF ANALYSIS PANEL
 class HolterAFPanel(QWidget):
+    # Remove / Remove All / "Analysis Af/AF" changed which AF episodes the
+    # recording keeps (HolterMainWindow redraws OVERVIEW / REPLAY's AF rows)
+    episodes_changed = pyqtSignal()
+
+    # deleted_auto_segments.json entries this tab wrote (Full Disclosure's
+    # own deletions carry no such tag), so "Analysis Af/AF" brings back only
+    # what was removed here
+    _REMOVED_TAG = "AF tab"
+    # copies of the manual AF episodes removed here: manual_segments.json
+    # loses them, so they are kept to be put back
+    _REMOVED_MANUAL_FILE = "af_tab_removed.json"
+
     def __init__(self, parent=None, session_dir: str = ""):
         super().__init__(parent)
         self.session_dir = session_dir
@@ -96,11 +120,40 @@ class HolterAFPanel(QWidget):
         title_row.addWidget(self._count_badge)
         left_layout.addLayout(title_row)
 
-        cols = ["Start time", "Duration", "Type"]
+        # Summary of the listed episodes (same sums as the report's
+        # Atrial Fibrillation / Flutter box: total, longest, burden).
+        stats = QGridLayout()
+        stats.setHorizontalSpacing(8)
+        stats.setVerticalSpacing(8)
+        self._af_stats = {}
+        for i, (key, lbl) in enumerate([("count", "AF / AFL"), ("total", "TOTAL TIME"),
+                                        ("longest", "LONGEST"), ("burden", "BURDEN")]):
+            tile = QFrame()
+            tile.setObjectName("afStatTile")
+            tile.setStyleSheet(f"QFrame#afStatTile{{background:{UI_PANEL_ALT};border:1px solid {UI_BORDER};"
+                               f"border-radius:8px;}}")
+            tile_l = QVBoxLayout(tile)
+            tile_l.setContentsMargins(12, 6, 12, 6)
+            tile_l.setSpacing(1)
+            cap = QLabel(lbl)
+            cap.setStyleSheet(f"color:{UI_MUTED};font-size:9px;font-weight:700;letter-spacing:1px;"
+                              f"border:none;background:transparent;")
+            val = QLabel("--")
+            val.setStyleSheet(f"color:{UI_TEXT};font-size:16px;font-weight:bold;border:none;background:transparent;")
+            tile_l.addWidget(cap)
+            tile_l.addWidget(val)
+            stats.addWidget(tile, 0, i)
+            self._af_stats[key] = val
+        left_layout.addLayout(stats)
+
+        cols = ["#", "Start time", "Duration", "Type", "Avg HR", "Source"]
         self._af_table = QTableWidget(0, len(cols))
         self._af_table.setHorizontalHeaderLabels(cols)
-        self._af_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self._af_table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        hdr = self._af_table.horizontalHeader()
+        for c, mode in enumerate([QHeaderView.ResizeToContents, QHeaderView.Stretch, QHeaderView.ResizeToContents,
+                                  QHeaderView.Stretch, QHeaderView.ResizeToContents, QHeaderView.ResizeToContents]):
+            hdr.setSectionResizeMode(c, mode)
+        hdr.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self._af_table.setAlternatingRowColors(True)
         self._af_table.setShowGrid(False)
         self._af_table.setStyleSheet(_table_style())
@@ -124,12 +177,27 @@ class HolterAFPanel(QWidget):
         self._no_items_lbl = no_items
         self._af_table.viewport().installEventFilter(self)
 
-        # Actions: step through events, remove.
+        # Actions: step through events, remove one / all, and bring back
+        # what was removed here ("Analysis Af/AF": greyed out until then).
+        # None of them needs "Auto Arrhythmia Detection" to have been run.
         nav_row = QHBoxLayout()
         nav_row.setSpacing(6)
-        for lbl in ["Prev Event", "Next Event", "Remove All", "Remove"]:
+        for lbl in ["Prev Event", "Next Event", "Remove All", "Remove", "Analysis Af/AF"]:
             btn = QPushButton(lbl)
             btn.setStyleSheet(_style_btn())
+            btn.setCursor(Qt.PointingHandCursor)
+            if lbl == "Prev Event":
+                btn.clicked.connect(lambda _=False: self._step_episode(-1))
+            elif lbl == "Next Event":
+                btn.clicked.connect(lambda _=False: self._step_episode(1))
+            elif lbl == "Remove All":
+                btn.clicked.connect(lambda _=False: self._remove_all_episodes())
+            elif lbl == "Remove":
+                btn.clicked.connect(lambda _=False: self._remove_selected_episode())
+            else:
+                btn.clicked.connect(lambda _=False: self._restore_removed_episodes())
+                btn.setEnabled(False)
+                self._restore_btn = btn
             nav_row.addWidget(btn, 1)
         left_layout.addLayout(nav_row)
         layout.addWidget(left, 2)
@@ -145,7 +213,16 @@ class HolterAFPanel(QWidget):
 
         ecg_ttl = QLabel("12-Lead ECG")
         ecg_ttl.setStyleSheet(_card_title_style())
-        right_layout.addWidget(ecg_ttl)
+        ttl_row = QHBoxLayout()
+        ttl_row.setSpacing(8)
+        ttl_row.addWidget(ecg_ttl)
+        ttl_row.addStretch(1)
+        self._episode_chip = QLabel("")
+        self._episode_chip.setStyleSheet(f"color:{UI_MUTED};font-size:11px;font-weight:bold;background:{UI_PANEL_ALT};"
+                                         f"border:1px solid {UI_BORDER};border-radius:6px;padding:3px 10px;")
+        self._episode_chip.hide()
+        ttl_row.addWidget(self._episode_chip)
+        right_layout.addLayout(ttl_row)
 
         scroll_area = QScrollArea()
         scroll_area.setWidgetResizable(True)
@@ -222,7 +299,13 @@ class HolterAFPanel(QWidget):
 
     def set_replay_engine(self, engine):
         self._replay_engine = engine
+        # the folder of the recording the engine plays: the panel is built
+        # once, and session_dir from then was another (or no) recording's
+        path = getattr(getattr(engine, "_reader", None), "path", None)
+        if path:
+            self.session_dir = os.path.dirname(os.path.abspath(path))
         self._auto_segments_ready_for = None
+        self._shown_af_start = None      # another recording: its first episode is selected
         self._refresh_af_events()
 
     def update_from_metrics(self, metrics_list: list, duration_sec: float = 0):
@@ -247,7 +330,10 @@ class HolterAFPanel(QWidget):
 
     def _load_auto_af_segments(self) -> list:
         """AF/AFlutter episodes auto-detected and merged on the replay engine
-        (same source Full Disclosure's segment overlay draws from)."""
+        (same source Full Disclosure's segment overlay draws from), less the
+        ones in deleted_auto_segments.json (removed here or deleted in Full
+        Disclosure; the report leaves those out too). Not gated by the
+        "Auto Arrhythmia Detection" button."""
         segments = []
         engine = self._replay_engine
         if engine is None:
@@ -259,12 +345,14 @@ class HolterAFPanel(QWidget):
             if self._auto_segments_pending_for is not engine:
                 try:
                     from ..auto_segment_arrthymia_detection import (
-                        apply_auto_segments_to_engine, detect_arrhythmias_async, get_cached_detection,
+                        detect_arrhythmias_async, get_cached_detection,
                     )
+                    # with the doctor's label changes (auto_segment_edits)
+                    from ..auto_segment_edits import apply_auto_segments_with_edits as _apply_with_edits
                     path = getattr(getattr(engine, "_reader", None), "path", None)
                     cached = get_cached_detection(path) if path else None
                     if cached is not None or not path:
-                        apply_auto_segments_to_engine(engine, segments=cached)
+                        _apply_with_edits(engine, segments=cached)
                         self._auto_segments_ready_for = engine
                     else:
                         self._auto_segments_pending_for = engine
@@ -272,7 +360,7 @@ class HolterAFPanel(QWidget):
                         def _on_ready(segs, eng=engine):
                             if self._replay_engine is not eng:
                                 return
-                            apply_auto_segments_to_engine(eng, segments=segs)
+                            _apply_with_edits(eng, segments=segs)
                             self._auto_segments_ready_for = eng
                             self._auto_segments_pending_for = None
                             self._refresh_af_events()
@@ -283,17 +371,40 @@ class HolterAFPanel(QWidget):
                     self._auto_segments_ready_for = engine
             if self._auto_segments_ready_for is not engine:
                 return segments  # still analysing; stored live labels aren't shown meanwhile
+        deleted = self._read_json_list(self._session_file("deleted_auto_segments.json"))
         for ev in (getattr(engine, "_structured_events", []) or []):
             if ev.get("end_timestamp") is None:
                 continue
-            af_type = self._af_type_from_label(ev.get("label", ev.get("type", "")))
+            if "manual" in str(ev.get("source", "")).lower():
+                continue  # manual ones come from manual_segments.json below
+            label = str(ev.get("label", ev.get("type", "")))
+            af_type = self._af_type_from_label(label)
             if af_type is None:
                 continue
             start_sec = float(ev.get("timestamp", 0.0) or 0.0)
             end_sec = float(ev.get("end_timestamp", start_sec) or start_sec)
-            if end_sec > start_sec:
-                segments.append({"start_sec": start_sec, "end_sec": end_sec, "type": af_type})
+            if end_sec > start_sec and not self._is_deleted(deleted, start_sec, end_sec, label):
+                segments.append({"start_sec": start_sec, "end_sec": end_sec, "type": af_type,
+                                 "label": label,
+                                 "source": "Auto (Edited)" if ev.get("edited") else "Auto"})
         return segments
+
+    @staticmethod
+    def _is_deleted(deleted: list, start_s: float, end_s: float, label: str) -> bool:
+        """The report's rule for a deleted auto segment
+        (report_generator._load_auto_segment_events): an entry of
+        deleted_auto_segments.json overlapping it by > 0.5 s, or within 1 s
+        at both ends, whose label is in its label or the other way round."""
+        lbl = str(label or "").strip().lower()
+        for ds in deleted:
+            ds_start = float(ds.get("start_sec", 0.0) or 0.0)
+            ds_end = float(ds.get("end_sec", ds_start) or ds_start)
+            ds_lbl = str(ds.get("label", "")).strip().lower()
+            overlap = max(0.0, min(end_s, ds_end) - max(start_s, ds_start))
+            if overlap > 0.5 or (abs(start_s - ds_start) < 1.0 and abs(end_s - ds_end) < 1.0):
+                if ds_lbl in lbl or lbl in ds_lbl:
+                    return True
+        return False
 
     def _load_manual_af_segments(self) -> list:
         """AF/AFlutter episodes manually marked on Full Disclosure (persisted
@@ -313,10 +424,169 @@ class HolterAFPanel(QWidget):
                     start_sec = float(seg.get("start_sec", 0.0) or 0.0)
                     end_sec = float(seg.get("end_sec", start_sec) or start_sec)
                     if end_sec > start_sec:
-                        segments.append({"start_sec": start_sec, "end_sec": end_sec, "type": af_type})
+                        # "entry": the file's own dict, to remove / keep it as is
+                        segments.append({"start_sec": start_sec, "end_sec": end_sec, "type": af_type,
+                                         "label": str(seg.get("label", "")), "source": "Manual",
+                                         "entry": seg})
         except Exception as e:
             print(f"[HolterAFPanel] Error loading manual segments: {e}")
         return segments
+
+    # ---- Remove / Remove All / "Analysis Af/AF" ---------------------------
+    # Saved in the recording's own files, the ones Full Disclosure and the
+    # report read: an auto episode goes into deleted_auto_segments.json
+    # (tagged _REMOVED_TAG), a manual one leaves manual_segments.json (its
+    # copy kept in _REMOVED_MANUAL_FILE). "Analysis Af/AF" undoes only these,
+    # never a Full Disclosure deletion (that has its own Undo).
+
+    def _session_file(self, name: str) -> Optional[str]:
+        return os.path.join(self.session_dir, name) if self.session_dir else None
+
+    @staticmethod
+    def _read_json_list(path: Optional[str]) -> list:
+        if not path or not os.path.exists(path):
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, list) else []
+        except (OSError, ValueError) as e:
+            print(f"[HolterAFPanel] Could not read {os.path.basename(path)}: {e}")
+            return []
+
+    @staticmethod
+    def _write_json_list(path: Optional[str], items: list) -> None:
+        """Write the list; an empty one removes the file (as Full
+        Disclosure's Undo does for deleted_auto_segments.json)."""
+        if not path:
+            return
+        try:
+            if items:
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(items, f, indent=2)
+            elif os.path.exists(path):
+                os.remove(path)
+        except OSError as e:
+            print(f"[HolterAFPanel] Could not write {os.path.basename(path)}: {e}")
+
+    @staticmethod
+    def _same_manual(a: dict, b: dict) -> bool:
+        """Full Disclosure's rule for one manual segment (_delete_segment):
+        start and end within 0.01 s and the same label."""
+        return (abs(float(a.get("start_sec", 0) or 0) - float(b.get("start_sec", 0) or 0)) < 0.01
+                and abs(float(a.get("end_sec", 0) or 0) - float(b.get("end_sec", 0) or 0)) < 0.01
+                and a.get("label") == b.get("label"))
+
+    def _remove_episodes(self, episodes: list) -> None:
+        if not episodes or not self.session_dir:
+            return
+        del_path = self._session_file("deleted_auto_segments.json")
+        manual_path = self._session_file("manual_segments.json")
+        kept_path = self._session_file(self._REMOVED_MANUAL_FILE)
+        deleted = self._read_json_list(del_path)
+        manual = self._read_json_list(manual_path)
+        kept = self._read_json_list(kept_path)
+        for seg in episodes:
+            if seg.get("source") == "Manual":
+                entry = seg.get("entry") or {}
+                manual = [m for m in manual if not self._same_manual(m, entry)]
+                kept.append(entry)
+            else:
+                deleted.append({"start_sec": seg["start_sec"], "end_sec": seg["end_sec"],
+                                "label": seg.get("label") or seg["type"],
+                                "removed_in": self._REMOVED_TAG})
+        self._write_json_list(del_path, deleted)
+        if any(seg.get("source") == "Manual" for seg in episodes):
+            try:
+                with open(manual_path, "w", encoding="utf-8") as f:
+                    json.dump(manual, f, indent=2)   # [] stays a file, as Full Disclosure keeps it
+            except OSError as e:
+                print(f"[HolterAFPanel] Could not write manual_segments.json: {e}")
+        self._write_json_list(kept_path, kept)
+        print(f"[HolterAFPanel] Removed {len(episodes)} AF / AFL episode(s)")
+
+    def _remove_selected_episode(self):
+        rows = self._af_table.selectionModel().selectedRows()
+        if not rows or not self._af_rows:
+            return
+        row = rows[0].row()
+        if not 0 <= row < len(self._af_rows):
+            return
+        self._remove_episodes([self._af_rows[row]])
+        self._after_episodes_changed(select_row=row)
+
+    def _remove_all_episodes(self):
+        if not self._af_rows:
+            return
+        n = len(self._af_rows)
+        # the app's message box (readable Yes / No; the static one took this
+        # panel's stylesheet)
+        from .holter_hrv import themed_message_box
+        answer = themed_message_box(
+            self, QMessageBox.Question, "Remove All",
+            f"Remove all {n} AF / Atrial Flutter episode{'s' if n != 1 else ''} of this recording?\n"
+            "They can be brought back with \"Analysis Af/AF\".",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        self._remove_episodes(list(self._af_rows))
+        self._after_episodes_changed(select_row=0)
+
+    def _restore_removed_episodes(self):
+        """"Analysis Af/AF": every episode removed in this tab back --
+        its deleted_auto_segments.json entries out, its manual ones back into
+        manual_segments.json (one already there again is not added twice)."""
+        if not self.session_dir:
+            return
+        del_path = self._session_file("deleted_auto_segments.json")
+        manual_path = self._session_file("manual_segments.json")
+        kept_path = self._session_file(self._REMOVED_MANUAL_FILE)
+        deleted = self._read_json_list(del_path)
+        self._write_json_list(del_path, [d for d in deleted if d.get("removed_in") != self._REMOVED_TAG])
+        kept = self._read_json_list(kept_path)
+        if kept:
+            manual = self._read_json_list(manual_path)
+            manual += [k for k in kept if not any(self._same_manual(m, k) for m in manual)]
+            manual.sort(key=lambda m: float(m.get("start_sec", 0) or 0))
+            try:
+                with open(manual_path, "w", encoding="utf-8") as f:
+                    json.dump(manual, f, indent=2)
+            except OSError as e:
+                print(f"[HolterAFPanel] Could not write manual_segments.json: {e}")
+                return  # the copies stay kept, the button stays active
+        self._write_json_list(kept_path, [])
+        print("[HolterAFPanel] Removed AF / AFL episodes brought back")
+        self._after_episodes_changed(select_row=None)
+
+    def _has_removed_episodes(self) -> bool:
+        """Something removed in this tab is still out: a tagged entry in
+        deleted_auto_segments.json (Full Disclosure's "Auto Arrhythmia
+        Detection" run clears that file, and with it these), or a kept manual
+        copy not back in manual_segments.json."""
+        if not self.session_dir:
+            return False
+        if any(d.get("removed_in") == self._REMOVED_TAG
+               for d in self._read_json_list(self._session_file("deleted_auto_segments.json"))):
+            return True
+        kept = self._read_json_list(self._session_file(self._REMOVED_MANUAL_FILE))
+        if not kept:
+            return False
+        manual = self._read_json_list(self._session_file("manual_segments.json"))
+        return any(not any(self._same_manual(m, k) for m in manual) for k in kept)
+
+    def _after_episodes_changed(self, select_row: Optional[int]):
+        """Redraw the list after a remove / bring back; `select_row`: the
+        row to show next (the one after the removed one, or the last), None
+        keeps the shown episode. OVERVIEW / REPLAY are told."""
+        if select_row is not None:
+            self._shown_af_start = None
+        self._refresh_af_events()
+        if select_row is not None and self._af_rows:
+            row = min(select_row, len(self._af_rows) - 1)
+            if row > 0:
+                self._af_table.selectRow(row)
+                self._on_af_row_clicked(row, 0)
+        self.episodes_changed.emit()
 
     def _recording_start_timestamp(self) -> Optional[float]:
         engine = self._replay_engine
@@ -342,6 +612,10 @@ class HolterAFPanel(QWidget):
 
         self._af_table.setRowCount(len(segments))
         self._count_badge.setText(f"{len(segments)} episode" + ("" if len(segments) == 1 else "s"))
+        self._update_af_stats(segments)
+        # "Analysis Af/AF" only while something removed here is still out
+        self._restore_btn.setEnabled(self._has_removed_episodes())
+        beat_times = self._full_disclosure_beats() if segments else None
         if segments:
             self._no_items_lbl.hide()
             for i, seg in enumerate(segments):
@@ -352,14 +626,100 @@ class HolterAFPanel(QWidget):
                 else:
                     start_str = _sec_to_hms(start_sec)
                 duration_str = _sec_to_hms(duration_sec)
-                for j, val in enumerate([start_str, duration_str, seg["type"]]):
+                hr = _episode_avg_hr(beat_times, start_sec, seg["end_sec"]) if beat_times else None
+                source = seg.get("source", "Auto")
+                for j, val in enumerate([str(i + 1), start_str, duration_str, seg["type"],
+                                         f"{hr:.0f} bpm" if hr else "--", source]):
                     item = QTableWidgetItem(val)
-                    item.setForeground(QColor(COL_WHITE))
-                    if j == 0:
+                    muted = j == 0 or (j == 5 and source == "Auto") or (j == 4 and not hr)
+                    item.setForeground(QColor(UI_MUTED if muted else COL_WHITE))
+                    if j == 1:
                         item.setData(Qt.UserRole, start_sec)
                     self._af_table.setItem(i, j, item)
+            self._select_af_row_after_refresh(segments)
         else:
             self._no_items_lbl.show()
+            self._shown_af_start = None
+            self._episode_chip.hide()
+
+    def _update_af_stats(self, segments):
+        """The tiles: AF / AFL episodes, their total and longest time, and
+        the burden (total / recording) -- "--" with no episode, as the
+        report's "-"."""
+        n_af = sum(1 for s in segments if s["type"] == "Atrial Fibrillation")
+        n_afl = sum(1 for s in segments if s["type"] == "Atrial Flutter")
+        durations = [max(0.0, s["end_sec"] - s["start_sec"]) for s in segments]
+        engine = self._replay_engine
+        rec = self._duration_sec or float(getattr(engine, "duration_sec", 0.0) or 0.0)
+        self._af_stats["count"].setText(f"{n_af} / {n_afl}")
+        if durations:
+            total = sum(durations)
+            self._af_stats["total"].setText(_sec_to_hms(total))
+            self._af_stats["longest"].setText(_sec_to_hms(max(durations)))
+            self._af_stats["burden"].setText(f"{100.0 * total / rec:.2f}%" if rec > 0 else "--")
+        else:
+            for key in ("total", "longest", "burden"):
+                self._af_stats[key].setText("--")
+
+    def _full_disclosure_beats(self):
+        """The Full Disclosure strip's beat times (s) saved with the
+        recording's analysis; None when they are not saved (Avg HR "--")."""
+        if not self.session_dir:
+            return None
+        try:
+            from ..report_generator import _full_disclosure_beat_times
+            return _full_disclosure_beat_times(self.session_dir, compute=False)
+        except Exception as e:
+            print(f"[HolterAFPanel] Full Disclosure beats unavailable: {e}")
+            return None
+
+    def _step_episode(self, step: int):
+        """Prev / Next Event: the episode before / after the selected one
+        (the first when none is), its waves on the right."""
+        n = len(self._af_rows)
+        if not n:
+            return
+        rows = self._af_table.selectionModel().selectedRows()
+        cur = rows[0].row() if rows else -1
+        new = 0 if cur < 0 else max(0, min(n - 1, cur + step))
+        self._af_table.selectRow(new)
+        self._on_af_row_clicked(new, 0)
+
+    def _update_episode_chip(self, row: int):
+        """Over the 12 leads, which episode the waves are from: 'Episode 2
+        of 3 . Atrial Flutter . 13:56:26 -> 13:57:01 . first 10 s shown'."""
+        if row < 0 or row >= len(self._af_rows):
+            self._episode_chip.hide()
+            return
+        seg = self._af_rows[row]
+        start = self._recording_start_timestamp()
+
+        def at(sec):
+            if start:
+                return datetime.fromtimestamp(start + sec).strftime('%H:%M:%S')
+            return _sec_to_hms(sec)
+        shown = min(10.0, seg["end_sec"] - seg["start_sec"])
+        self._episode_chip.setText(f"Episode {row + 1} of {len(self._af_rows)}  \u00b7  {seg['type']}  \u00b7  "
+                                   f"{at(seg['start_sec'])} \u2192 {at(seg['end_sec'])}  \u00b7  "
+                                   f"first {shown:.0f} s shown")
+        self._episode_chip.show()
+
+    def _select_af_row_after_refresh(self, segments):
+        """After the table is filled: the episode whose waves are on the
+        right stays selected when it is still listed; otherwise (the tab's
+        first fill, another recording) the first episode is selected and its
+        waves are loaded -- was nothing selected and the right side showing
+        whatever second the replay stood on (at 13:54:02, 1 s before the
+        first AF of 2026-11-12_13-54-02, it only looked like AF)."""
+        shown = getattr(self, "_shown_af_start", None)
+        if shown is not None:
+            for i, seg in enumerate(segments):
+                if abs(float(seg["start_sec"]) - shown) < 1e-6:
+                    self._af_table.selectRow(i)
+                    self._update_episode_chip(i)
+                    return
+        self._af_table.selectRow(0)
+        self._on_af_row_clicked(0, 0)
 
     def _on_af_row_clicked(self, row: int, _col: int):
         if row < 0 or row >= len(self._af_rows):
@@ -373,11 +733,22 @@ class HolterAFPanel(QWidget):
             end_sec = min(float(getattr(engine, "duration_sec", start_sec + 10.0)), start_sec + 10.0)
             data = reader.read_range(start_sec, end_sec)
             if isinstance(data, np.ndarray) and data.ndim == 2 and data.shape[1] > 0:
-                self.set_replay_frame(data)
+                self._show_frame(data)
+                self._shown_af_start = start_sec
+                self._update_episode_chip(row)
         except Exception as e:
             print(f"[HolterAFPanel] Error loading AF strip: {e}")
 
     def set_replay_frame(self, data):
+        """The replay's current frame (HolterMainWindow._broadcast_replay_frame).
+        Ignored while an AF episode's waves are shown (_shown_af_start): the
+        replay frame arriving after the tab opened replaced the selected
+        episode's waves with whatever second the replay stood on."""
+        if getattr(self, "_shown_af_start", None) is not None:
+            return
+        self._show_frame(data)
+
+    def _show_frame(self, data):
         if data is None or data.shape[0] < 1: return
         N = data.shape[1]
         fs = 500.0

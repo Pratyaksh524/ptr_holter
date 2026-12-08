@@ -224,3 +224,35 @@ def load_annotations(session_dir: str) -> List[Dict[str, object]]:
         except Exception:
             continue
     return result
+
+
+def load_annotation_rows(session_dir: str) -> List[Dict[str, object]]:
+    """Every row of the annotations table (the clinician labels EDIT EVENT
+    saves), all columns, as dicts -- [] when there is no database or table.
+    Kept aside before clear_annotations() when the doctor's changes are
+    discarded (recording_analysis.discard_doctor_changes)."""
+    db_path = events_db_path(session_dir)
+    if not os.path.exists(db_path):
+        return []
+    try:
+        with _connect(db_path) as conn:
+            rows = conn.execute("SELECT * FROM annotations ORDER BY timestamp ASC, id ASC").fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [dict(row) for row in rows]
+
+
+def clear_annotations(session_dir: str) -> None:
+    """Delete every row of the annotations table. The recording's live
+    metrics and events (the other tables) stay as recorded."""
+    db_path = events_db_path(session_dir)
+    if not os.path.exists(db_path):
+        return
+    conn = _connect(db_path)
+    try:
+        conn.execute("DELETE FROM annotations")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
+    finally:
+        conn.close()

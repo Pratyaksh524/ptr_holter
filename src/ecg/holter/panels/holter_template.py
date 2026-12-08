@@ -40,8 +40,11 @@ from ..holter_helpers import (
     UI_SUCCESS, UI_TEXT, UI_WARNING, _class_matches_filter, _find_latest_completed_session,
     _format_system_time, _get_recording_start_end_times, _metrics_duration_sec,
     _normalize_beat_class, _normalize_patient_info, _resolve_recordings_dir, _sec_to_hms,
-    _show_message_box, _style_active_btn, _style_btn, _style_filter_btn, _table_style, _template_filter_key,
+    _style_active_btn, _style_btn, _style_filter_btn, _table_style, _template_filter_key,
 )
+# the app's message box with readable buttons (holter_helpers' kept the OK
+# black on #0B1220 under this panel's stylesheet)
+from .holter_hrv import themed_message_box as _show_message_box
 
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas
 
@@ -468,8 +471,8 @@ def _ectopic_cards(ectopic_beats, segments, af_spans, all_spans, reader=None):
     Count: the detector's V / S beats outside the AF / AFL / Unidentified
     segments (a beat there is on that card, as for every other label). The
     detector itself already leaves noise unclassified ('Q': Artifact other
-    than 50 / 60 Hz mains, Unidentified, VFib, clipped leads), and a beat in
-    a VT segment is not V. A PVC under mains hum stays a PVC, as on the
+    than 50 / 60 Hz mains, VFib, clipped leads; inside Unidentified it calls
+    no V / S, only N or 'Q'), and a beat in a VT segment is not V. A PVC under mains hum stays a PVC, as on the
     strip. RR / QRS: the detector's own per beat.
     The card's beat: the first with a clean view window (_cleanest_view) of
     those whose window touches no auto segment, then those whose window
@@ -660,18 +663,92 @@ def _build_template_rows(metrics_list, segments=None, reader=None, ectopic_beats
     return out
 
 # 8. HOLTER TEMPLATE PANEL (template gallery)
+# The card classes, (label, menu title), in order -- one list for the card's
+# class box, the right-click "Template properties", the "Merge template" type
+# and the filter buttons (2026-12-08, the user: "sync ko sabko"). Tachy /
+# Brady (the auto rate cards, _rate_class) added; the Merge list's own
+# Atrial Fibrillation (Q) / Atrial Flutter (R) / Blocked PAC (O) went: R and O
+# fell under Other, and no other list had them.
+_CARD_CLASSES = (
+    ("N", "Normal (N)"),
+    ("S", "Atrial Premature (S)"),
+    ("V", "Ventricular Premature (V)"),
+    ("P", "Paced (P)"),
+    ("AF", "Atrial Fibrillation (AF)"),
+    ("X", "Artifact (X)"),
+    ("Tachy", "Tachycardia (Tachy)"),
+    ("Brady", "Bradycardia (Brady)"),
+    ("Other", "Other"),
+    ("Unidentified", "Unidentified"),
+)
+
+# -- TEMPLATE look: one colour per beat class, as the Lorenz plots draw them
+# (Tachy / Brady: no Lorenz class, their own colours since 2026-12-08) --
+_TEMPLATE_CLASS_COLORS = {"all": "#2F80ED", "N": "#00D215", "S": "#FF3333", "V": "#FF9900", "P": "#00E5FF",
+                          "AF": "#FFD700", "X": "#888888", "Tachy": "#FF4FA3", "Brady": "#3D7BFF",
+                          "Other": "#9AAECB", "unidentified": "#C878FF"}
+
+
+def _card_class(label) -> str:
+    """The class (filter button, colour) of a card label: Unidentified,
+    Tachy and Brady their own -- Tachy / Brady were under Other until
+    2026-12-08 (the user) --, else _template_filter_key's (AF for AF / AFL /
+    F / Q, Other for Pause ...)."""
+    text = str(label or "").strip()
+    low = text.lower()
+    if low == "unidentified":
+        return "unidentified"
+    if low in ("tachy", "tachycardia"):
+        return "Tachy"
+    if low in ("brady", "bradycardia"):
+        return "Brady"
+    code = _template_filter_key(text)
+    return "AF" if code in ("F", "Q") else code
+
+
+def _template_class_color(label: str) -> str:
+    """The colour of a template label ("AF", "AFL", "Tachy", "Unidentified" ...)
+    by its class (_card_class, as the filter buttons group them)."""
+    return _TEMPLATE_CLASS_COLORS.get(_card_class(label), _TEMPLATE_CLASS_COLORS["Other"])
+
+
+def _template_filter_style(active: bool, color: str) -> str:
+    """A filter button: tinted with its class colour when on."""
+    c = QColor(color)
+    if active:
+        return (f"QPushButton{{background:rgba({c.red()},{c.green()},{c.blue()},60);color:#FFFFFF;"
+                f"border:1px solid {color};border-radius:7px;padding:3px 10px;font-size:11px;font-weight:bold;}}")
+    return ("QPushButton{background:#13213A;color:#C9D4E5;border:1px solid #243552;border-radius:7px;"
+            "padding:3px 10px;font-size:11px;font-weight:bold;}"
+            f"QPushButton:hover{{border:1px solid {color};color:#FFFFFF;}}")
+
+
+def _template_dot_icon(color: str):
+    from PyQt5.QtGui import QIcon
+    pm = QPixmap(10, 10)
+    pm.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(color))
+    painter.drawEllipse(1, 1, 8, 8)
+    painter.end()
+    return QIcon(pm)
+
+
 class _TemplateMetricCard(QFrame):
     def __init__(self, title: str, value: str = "", accent: str = COL_GREEN, parent=None):
         super().__init__(parent)
         self.setObjectName("tpMetricCard")
-        self.setStyleSheet(f"QFrame#tpMetricCard{{background:{UI_PANEL};border:1px solid {UI_BORDER};border-left:3px solid {UI_ACCENT};border-radius:8px;}}")
+        self.setStyleSheet(f"QFrame#tpMetricCard{{background:{UI_PANEL_ALT};border:1px solid {UI_BORDER};border-left:3px solid {accent};border-radius:8px;}}")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setContentsMargins(12, 7, 12, 7)
         layout.setSpacing(2)
-        lbl = QLabel(title)
-        lbl.setStyleSheet(f"color:{UI_MUTED};font-size:10px;font-weight:700;border:none;background:transparent;")
+        lbl = QLabel(title.upper())
+        lbl.setStyleSheet(f"color:{UI_MUTED};font-size:9px;font-weight:700;letter-spacing:1px;border:none;background:transparent;")
         self.value = QLabel(value)
-        self.value.setStyleSheet(f"color:{UI_TEXT};font-size:16px;font-weight:800;border:none;background:transparent;")
+        self.value.setTextFormat(Qt.AutoText)       # Beat distribution shows coloured class chips
+        self.value.setStyleSheet(f"color:{UI_TEXT};font-size:17px;font-weight:800;border:none;background:transparent;")
         layout.addWidget(lbl)
         layout.addWidget(self.value)
 
@@ -778,9 +855,12 @@ class TemplateCardWidget(QFrame):
         self.id_edit.setFixedWidth(70)
         self.id_edit.setPlaceholderText("T ID")
         self.class_combo = _NoWheelComboBox()
-        # Options: N, S, V, P, AF, X, Other, Unidentified (was Unconfirmed;
-        # Unidentified = the auto detector's no-readable-signal stretches)
-        self.class_combo.addItems(["N", "S", "V", "P", "AF", "X", "Other", "Unidentified"])
+        # Options: _CARD_CLASSES -- N, S, V, P, AF, X, Tachy, Brady, Other,
+        # Unidentified (was Unconfirmed; Unidentified = the auto detector's
+        # no-readable-signal stretches; Tachy / Brady -- the auto rate cards'
+        # labels -- always in the list since 2026-12-08, the user: before only
+        # on such a card)
+        self.class_combo.addItems([code for code, _ in _CARD_CLASSES])
         self.class_combo.setFixedWidth(95)  # wide enough for "Unidentified"
         self.count_pill = QLabel("0 beats")
         self.count_pill.setAlignment(Qt.AlignCenter)
@@ -1001,6 +1081,57 @@ class TemplateCardWidget(QFrame):
         else:
             self.thumb.set_data([], [])
 
+
+def _ask_item(parent, title: str, label: str, items: List[str]):
+    """One of `items` picked in the app's theme -- the Merge template type
+    (2026-12-08, the user: "text no visible"). QInputDialog.getItem took this
+    panel's dark background and kept black text and the platform's buttons:
+    its label, list and OK / Cancel could not be read. The same small dialog
+    as the HRV tab's template name (holter_hrv._ask_text). Returns (item, ok)
+    as QInputDialog.getItem."""
+    from .holter_hrv import _dialog_style
+    dlg = QDialog(parent)
+    dlg.setWindowTitle(title)
+    dlg.setWindowFlags(dlg.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+    dlg.setStyleSheet(
+        f"QDialog {{ background:{UI_PANEL}; }}" + _dialog_style()
+        + f"QComboBox {{ background:{UI_PANEL_ALT}; color:{UI_TEXT}; border:1px solid {UI_BORDER};"
+          f" border-radius:6px; padding:4px 8px; font-size:12px; min-height:20px; }}"
+          f"QComboBox:hover, QComboBox:focus, QComboBox:on {{ border-color:{UI_ACCENT}; }}"
+          f"QComboBox QAbstractItemView {{ background:{UI_PANEL}; color:{UI_TEXT}; border:1px solid {UI_BORDER};"
+          f" selection-background-color:#1E3A5F; selection-color:{UI_TEXT}; outline:0; }}")
+    lay = QVBoxLayout(dlg)
+    lay.setContentsMargins(18, 16, 18, 16)
+    lay.setSpacing(10)
+    lay.addWidget(QLabel(label))
+    combo = QComboBox()
+    combo.addItems(list(items))
+    combo.setMinimumWidth(280)
+    combo.setCursor(Qt.PointingHandCursor)
+    # the open list styled on itself, its rows by a styled delegate: the
+    # platform's own rows kept dark text with a bright blue / orange focus row
+    from PyQt5.QtWidgets import QStyledItemDelegate
+    combo.setItemDelegate(QStyledItemDelegate(combo))
+    combo.view().setStyleSheet(
+        f"QAbstractItemView {{ background:{UI_PANEL}; color:{UI_TEXT}; border:1px solid {UI_BORDER}; outline:0; }}"
+        f"QAbstractItemView::item {{ color:{UI_TEXT}; }}"
+        f"QAbstractItemView::item:hover, QAbstractItemView::item:selected {{ background:#1E3A5F; color:#FFFFFF; }}")
+    lay.addWidget(combo)
+    row = QHBoxLayout()
+    row.addStretch(1)
+    ok_btn, cancel_btn = QPushButton('OK'), QPushButton('Cancel')
+    for b in (ok_btn, cancel_btn):
+        b.setCursor(Qt.PointingHandCursor)
+        row.addWidget(b)
+    ok_btn.setDefault(True)
+    ok_btn.clicked.connect(dlg.accept)
+    cancel_btn.clicked.connect(dlg.reject)
+    lay.addLayout(row)
+    dlg._combo = combo
+    ok = dlg.exec_() == QDialog.Accepted
+    return combo.currentText(), ok
+
+
 class HolterBeatTemplatePanel(QWidget):
     seek_requested = pyqtSignal(float)
 
@@ -1042,16 +1173,20 @@ class HolterBeatTemplatePanel(QWidget):
         stats.setHorizontalSpacing(8)
         stats.setVerticalSpacing(8)
         self._stat_cards = {
-            "total": _TemplateMetricCard("Total beats", "0", COL_TEXT),
-            "templates": _TemplateMetricCard("Templates", "0", COL_TEXT),
+            "total": _TemplateMetricCard("Total beats", "0", "#8B9BB4"),
+            "templates": _TemplateMetricCard("Templates", "0", "#2F80ED"),
             # beats on the Unidentified card(s) (was "Unconfirmed": cards not viewed)
-            "unidentified": _TemplateMetricCard("Unidentified", "0", UI_WARNING),
-            "beat_distribution": _TemplateMetricCard("Beat distribution", "N: 0", UI_TEXT),
+            "unidentified": _TemplateMetricCard("Unidentified", "0", _TEMPLATE_CLASS_COLORS["unidentified"]),
+            "beat_distribution": _TemplateMetricCard("Beat distribution", "N: 0", "#16C172"),
         }
         stats.addWidget(self._stat_cards["total"], 0, 0)
         stats.addWidget(self._stat_cards["templates"], 0, 1)
         stats.addWidget(self._stat_cards["unidentified"], 0, 2)
         stats.addWidget(self._stat_cards["beat_distribution"], 0, 3)
+        stats.setColumnStretch(0, 1)
+        stats.setColumnStretch(1, 1)
+        stats.setColumnStretch(2, 1)
+        stats.setColumnStretch(3, 3)       # the class chips need the room
         layout.addLayout(stats)
 
         filter_row = QHBoxLayout()
@@ -1068,6 +1203,8 @@ class HolterBeatTemplatePanel(QWidget):
             ("P", "P"),
             ("AF", "AF"),
             ("X", "X"),
+            ("Tachy", "Tachy"),         # 2026-12-08 (the user): were under Other
+            ("Brady", "Brady"),
             ("Other", "Other"),
             # was "Unconfirmed" (cards marked not viewed); now the cards of
             # the auto detector's Unidentified segments (see _build_template_rows)
@@ -1084,11 +1221,16 @@ class HolterBeatTemplatePanel(QWidget):
                 "P": "Show paced templates",
                 "AF": "Show atrial fibrillation/flutter templates",
                 "X": "Show artifact templates",
+                "Tachy": "Show tachycardia templates",
+                "Brady": "Show bradycardia templates",
                 "Other": "Show uncategorized templates",
                 "unidentified": "Show the Unidentified template (signal with no readable P / QRS / T)",
             }.get(key, text))
             btn.setFixedHeight(28)
-            btn.setStyleSheet(_style_filter_btn(active=(key == "all")))
+            btn.setCursor(Qt.PointingHandCursor)
+            if key != "all":
+                btn.setIcon(_template_dot_icon(_TEMPLATE_CLASS_COLORS.get(key, "#FFFFFF")))
+            btn.setStyleSheet(_template_filter_style(key == "all", _TEMPLATE_CLASS_COLORS.get(key, "#FFFFFF")))
             btn.clicked.connect(lambda checked=False, k=key: self._set_filter(k))
             self._filter_buttons[key] = btn
             filter_row.addWidget(btn)
@@ -1229,7 +1371,9 @@ class HolterBeatTemplatePanel(QWidget):
             return None
         cached = get_cached_detection(path)
         if cached is not None:
-            return cached
+            # with the doctor's label changes (auto_segment_edits)
+            from ..auto_segment_edits import apply_edits_to_segments
+            return apply_edits_to_segments(cached, os.path.dirname(os.path.abspath(path)))
         if getattr(self, "_segments_pending_path", None) != path:
             self._segments_pending_path = path
 
@@ -1288,22 +1432,13 @@ class HolterBeatTemplatePanel(QWidget):
         return str(row.get("template_key") or row.get("template_id") or row.get("label") or "")
 
     def _filtered_rows(self):
+        """The cards of the chosen filter button: All, or those whose label's
+        class (_card_class) is the button's -- Unidentified, Tachy and Brady
+        only under their own button, not Other."""
         filtered = []
         for row in self._template_rows:
             label = str(row.get("label", "N") or "N").strip() or "N"
-            code = _template_filter_key(label)
-            
-            if self._current_filter == "all":
-                filtered.append(row)
-            elif self._current_filter == "unidentified" and label == "Unidentified":
-                filtered.append(row)
-            elif label == "Unidentified":
-                continue        # only under All and Unidentified, not Other
-            elif self._current_filter == "AF" and code in {"AF", "F", "Q"}:
-                filtered.append(row)
-            elif self._current_filter == "Other" and code == "Other":
-                filtered.append(row)
-            elif self._current_filter in {"N", "V", "S", "P", "X"} and code == self._current_filter:
+            if self._current_filter == "all" or _card_class(label) == self._current_filter:
                 filtered.append(row)
         return filtered
 
@@ -1319,7 +1454,7 @@ class HolterBeatTemplatePanel(QWidget):
         self._stat_cards["templates"].value.setText(str(len(self._template_rows)))
         self._stat_cards["unidentified"].value.setText(f"{int(unidentified):,}")
 
-        preferred = ["N", "S", "V", "P", "AF", "X", "Unidentified"]
+        preferred = [code for code, _ in _CARD_CLASSES if code != "Other"]
         dist_parts = []
         for key in preferred:
             value = int(label_totals.pop(key, 0) or 0)
@@ -1329,7 +1464,23 @@ class HolterBeatTemplatePanel(QWidget):
             value = int(label_totals.get(key, 0) or 0)
             if value > 0:
                 dist_parts.append(f"{key}: {value:,}")
-        self._stat_cards["beat_distribution"].value.setText("  ".join(dist_parts) if dist_parts else "No beat classes")
+        # the class chips in their class colours (same names and order as before)
+        chips = []
+        for part in dist_parts:
+            name, _, num = part.partition(": ")
+            chips.append(f"<span style='color:{_template_class_color(name)};'>&#9679;</span>&nbsp;"
+                         f"<span style='color:#C9D4E5;font-weight:700;'>{name}</span>&nbsp;"
+                         f"<span style='color:#FFFFFF;font-weight:800;'>{num}</span>")
+        self._stat_cards["beat_distribution"].value.setText(
+            "&nbsp;&nbsp;&nbsp;".join(chips) if chips else "No beat classes")
+        # each filter button shows how many beats it holds (the rows _filtered_rows would give)
+        _names = {"all": "All", "unidentified": "Unidentified"}
+        _saved_filter = self._current_filter
+        for _k, _btn in getattr(self, "_filter_buttons", {}).items():
+            self._current_filter = _k
+            _n = sum(int(r.get("count", 0) or 0) for r in self._filtered_rows())
+            _btn.setText(f"{_names.get(_k, _k)}  {_n:,}")
+        self._current_filter = _saved_filter
 
     def _set_selected_keys(self, keys):
         ordered = []
@@ -1440,7 +1591,7 @@ class HolterBeatTemplatePanel(QWidget):
             for k, btn in self._filter_buttons.items():
                 is_active = (k == key)
                 btn.setChecked(is_active)
-                btn.setStyleSheet(_style_filter_btn(active=is_active))
+                btn.setStyleSheet(_template_filter_style(is_active, _TEMPLATE_CLASS_COLORS.get(k, "#FFFFFF")))
             self._refresh_stats()
             self._render_cards()
         except Exception as e:
@@ -1497,7 +1648,9 @@ class HolterBeatTemplatePanel(QWidget):
         keys = list(keys or self._selected_template_keys)
         if not keys:
             return
-        if QMessageBox.question(self, "Delete templates", f"Delete {len(keys)} selected template(s)?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+        if _show_message_box(self, QMessageBox.Question, "Delete templates",
+                             f"Delete {len(keys)} selected template(s)?",
+                             QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         key_set = set(keys)
         self._template_rows = [row for row in self._template_rows if self._row_key(row) not in key_set]
@@ -1509,32 +1662,11 @@ class HolterBeatTemplatePanel(QWidget):
         self._render_cards()
 
     def _confirm_delete_templates(self, count: int) -> bool:
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Question)
-        box.setWindowTitle("Delete templates")
-        box.setText(f"Delete {count} selected template(s)?")
-        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
-        box.setDefaultButton(QMessageBox.No)
-        box.setStyleSheet(f"""
-            QMessageBox {{ background: {UI_PANEL}; }}
-            QMessageBox QLabel {{ color: {UI_TEXT}; font-size: 12px; background: transparent; }}
-            QMessageBox QPushButton {{
-                background: {UI_PANEL_ALT};
-                color: {UI_TEXT};
-                border: 1px solid {UI_BORDER};
-                border-radius: 6px;
-                padding: 6px 14px;
-                min-width: 64px;
-            }}
-            QMessageBox QPushButton:hover {{
-                background: #1A2C49;
-                border-color: {UI_ACCENT};
-            }}
-            QMessageBox QPushButton:pressed {{
-                background: {UI_PANEL_ALT};
-            }}
-        """)
-        return box.exec_() == QMessageBox.Yes
+        # the app's message box (holter_hrv.themed_message_box): this box's own
+        # 'QMessageBox QPushButton' style did not reach its Yes / No
+        return _show_message_box(self, QMessageBox.Question, "Delete templates",
+                                 f"Delete {count} selected template(s)?",
+                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
     def _merge_selected_templates(self, keys=None):
         keys = list(keys or self._selected_template_keys)
         key_set = set(keys)
@@ -1552,17 +1684,6 @@ class HolterBeatTemplatePanel(QWidget):
             )
             return
         
-        options = [
-            ("Normal", "N"),
-            ("Atrial Premature", "S"),
-            ("Ventricular Premature", "V"),
-            ("Artifact", "X"),
-            ("Atrial Fibrillation", "Q"),
-            ("Atrial Flutter", "R"),
-            ("Blocked PAC", "O"),
-            ("Paced", "P"),
-            ("Other", "Other"),
-        ]
         labels = []
         for row in rows:
             label = str(row.get("label", "N") or "N").strip() or "N"
@@ -1571,11 +1692,13 @@ class HolterBeatTemplatePanel(QWidget):
         if len(labels) == 1:
             merged_label = labels[0]
         else:
-            items = [f"{name} ({code})" if code != "Other" else name for name, code in options]
-            choice, ok = QInputDialog.getItem(self, "Merge template", "Choose the merged template type:", items, 0, False)
+            # the card classes (_CARD_CLASSES, as the card's class box); the
+            # app's own dialog: QInputDialog's text could not be read (_ask_item)
+            titles = {title: code for code, title in _CARD_CLASSES}
+            choice, ok = _ask_item(self, "Merge template", "Choose the merged template type:", list(titles))
             if not ok:
                 return
-            merged_label = choice[choice.rfind("(") + 1:-1] if "(" in choice and choice.endswith(")") else choice
+            merged_label = titles.get(choice, choice)
         base = dict(rows[0])
         total_count = sum(int(row.get("count", 0) or 0) for row in rows)
         rr_values = []
@@ -1664,12 +1787,18 @@ class HolterBeatTemplatePanel(QWidget):
             pass
 
     def _open_lorenz_plots(self, card):
+        """The card menu's "Lorenz plots": the LORENZ tab (2026-12-08, the
+        user; was REPLAY), the replay moved to the template's first beat as
+        before. Found by its panel: holter_ui's tab name aliases send
+        'lorenz' to REPLAY."""
         host = self.window()
         if host is None:
             return
         try:
-            if hasattr(host, "_focus_tab"):
-                host._focus_tab("REPLAY")
+            tabs = getattr(host, "_tabs", None)
+            lorenz = getattr(host, "_lorenz_tab_panel", None)
+            if tabs is not None and lorenz is not None and tabs.indexOf(lorenz) >= 0:
+                tabs.setCurrentWidget(lorenz)
             row = self._row_for_key(str(getattr(card, "_template_key", "") or ""))
             if row is not None:
                 self.seek_requested.emit(float(row.get("first_timestamp", 0.0) or 0.0))
@@ -1686,17 +1815,9 @@ class HolterBeatTemplatePanel(QWidget):
         menu = QMenu(self)
         menu.setStyleSheet(f"QMenu {{ background: {UI_PANEL}; color: {UI_TEXT}; border: 1px solid {UI_BORDER}; padding: 6px; }} QMenu::item {{ padding: 6px 20px 6px 18px; border-radius: 4px; }} QMenu::item:selected {{ background: #1E3A5F; color: {UI_TEXT}; }} QMenu::separator {{ height: 1px; background: {UI_BORDER}; margin: 6px 4px; }}")
         prop_menu = menu.addMenu("Template properties")
-        # Options: N, S, V, P, AF, X, Other, Unidentified (was Unconfirmed)
-        for title, code in [
-            ("Normal (N)", "N"),
-            ("Atrial Premature (S)", "S"),
-            ("Ventricular Premature (V)", "V"),
-            ("Paced (P)", "P"),
-            ("Atrial Fibrillation (AF)", "AF"),
-            ("Artifact (X)", "X"),
-            ("Other", "Other"),
-            ("Unidentified", "Unidentified")
-        ]:
+        # Options: _CARD_CLASSES, as the card's class box and Merge template
+        # (Unidentified was Unconfirmed; Tachy / Brady since 2026-12-08)
+        for code, title in _CARD_CLASSES:
             action = prop_menu.addAction(title)
             action.triggered.connect(lambda checked=False, c=code: self._apply_template_label(target_keys, c))
         func_menu = menu.addMenu("Function")
@@ -1901,8 +2022,10 @@ class HolterBeatTemplatePanel(QWidget):
 
             for idx, row in enumerate(filtered):
                 label = str(row.get("label", "N") or "N").strip() or "N"
-                label_code = label[:1].upper() if label else "N"
-                accent = {"N": "#2D9CDB", "V": "#F2994A", "S": "#E2B93B", "F": "#7F8C8D", "Q": "#B06CFD", "R": "#A97FFF", "O": "#F2C94C", "P": "#56CCF2", "X": "#EB5757"}.get(label_code, UI_BORDER)
+                # every card the same plain border (was a colour by the label's
+                # first letter: V orange, Other yellow, N blue ...); hover and
+                # selection still light it blue
+                accent = UI_BORDER
                 card = TemplateCardWidget(accent=accent)
                 rr = row.get("rr", []) or []
                 qrs = row.get("qrs", []) or []

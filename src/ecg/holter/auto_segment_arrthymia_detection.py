@@ -63,24 +63,33 @@ def _savgol_11_3(x: np.ndarray) -> np.ndarray:
 # Detection takes ~50s on a 23-minute recording and was being run again by
 # every caller (AF panel on load, Full Disclosure on open, report). Results
 # are cached in memory for this process and on disk next to the recording,
-# keyed on the recording file's size/mtime and a hash of the ecg package's
-# source, so any change to the recording or to detection code recomputes.
+# keyed on the recording file's size/mtime and a hash of the detection code,
+# so any change to the recording or to detection code recomputes.
 _CACHE_FILENAME = 'auto_segments_cache.json'
 _memory_cache: Dict[str, List[Dict[str, Any]]] = {}
 _code_fingerprint_value: Optional[str] = None
 
 
 def _code_fingerprint() -> str:
-    """Hash of every .py file of the ecg package (cache_fingerprint.
-    ecg_tree_fingerprint). A frozen build has no .py files: there it is the
-    hash of the sources the build was made from, shipped with it
-    (cache_fingerprint.frozen_build_fingerprint), so a closed and reopened
-    exe reuses the saved result. '' when neither can be read: the disk cache
-    is then skipped, since nothing would say whether a saved result is stale."""
+    """Hash of the code the auto segments and the PVC / PAC beats depend on:
+    this file and ectopic_beats_detector.py and every ecg file they import,
+    lazy imports included (cache_fingerprint.code_fingerprint; 24 of the 81
+    files on 2026-11-19 -- no report, UI or panel file). Was the hash of
+    every .py file of the package (ecg_tree_fingerprint): a change to the
+    report or the UI threw these results away and every recording was
+    analysed again on its next opening (~7 min for 87 min of recording).
+    A frozen build has no .py files: there it is the hash of the sources the
+    build was made from, shipped with it (cache_fingerprint.
+    frozen_build_fingerprint), so a closed and reopened exe reuses the saved
+    result. '' when neither can be read: the disk cache is then skipped,
+    since nothing would say whether a saved result is stale."""
     global _code_fingerprint_value
     if _code_fingerprint_value is None:
-        from .cache_fingerprint import ecg_tree_fingerprint, frozen_build_fingerprint
-        _code_fingerprint_value = ecg_tree_fingerprint() or frozen_build_fingerprint()
+        from .cache_fingerprint import code_fingerprint
+        here = os.path.dirname(os.path.abspath(__file__))
+        _code_fingerprint_value = code_fingerprint([
+            os.path.join(here, 'auto_segment_arrthymia_detection.py'),
+            os.path.join(here, 'ectopic_beats_detector.py')])
     return _code_fingerprint_value
 
 
@@ -349,14 +358,25 @@ def _available_memory_bytes() -> tuple:
         return None, None
 
 
-def _window_loop_job(path: str, first_window: int, stop_window: int) -> Dict[str, Any]:
+def _window_loop_job(path: str, first_window: int, stop_window: int,
+                     pacing_spikes: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     from .file_format import ECGHFileReader
     with ECGHFileReader(path) as reader:
-        return _detect_arrhythmias_uncached(reader, None, _window_job=(first_window, stop_window))
+        return _detect_arrhythmias_uncached(reader, None, _window_job=(first_window, stop_window),
+                                            _pacing_spikes=pacing_spikes or [])
 
 
-def _start_parallel_window_loop(reader, total_duration: float):
-    """Submit the window loop's jobs to a process pool, or None to run it serially."""
+# A window-loop job is handed the pacing spikes this far around its own
+# windows (its reads reach 30 s beyond them: the conduction-lead fallback).
+_PARALLEL_SPIKE_MARGIN_SEC = 60.0
+
+
+def _start_parallel_window_loop(reader, total_duration: float,
+                                pacing_spikes: Optional[List[Dict[str, Any]]] = None):
+    """Submit the window loop's jobs to a process pool, or None to run it
+    serially. Each job gets the pacing spikes around its windows
+    (ectopic_beats_detector.find_pacing_spikes), so a worker does not search
+    the whole recording for them again."""
     path = getattr(reader, 'path', None)
     if not path or not os.path.isfile(path) or total_duration < _PARALLEL_MIN_DURATION_SEC:
         return None
@@ -374,8 +394,14 @@ def _start_parallel_window_loop(reader, total_duration: float):
         from concurrent.futures import ProcessPoolExecutor
         n_windows = int(math.ceil(total_duration / _PARALLEL_WINDOW_STEP_SEC))
         pool = ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context('spawn'))
+
+        def _job_spikes(first, stop):
+            t0 = first * _PARALLEL_WINDOW_STEP_SEC - _PARALLEL_SPIKE_MARGIN_SEC
+            t1 = stop * _PARALLEL_WINDOW_STEP_SEC + _PARALLEL_SPIKE_MARGIN_SEC
+            return [sp for sp in pacing_spikes or [] if t0 <= float(sp['t']) <= t1]
         futures = [
-            pool.submit(_window_loop_job, path, first, min(first + _PARALLEL_JOB_WINDOWS, n_windows))
+            pool.submit(_window_loop_job, path, first, min(first + _PARALLEL_JOB_WINDOWS, n_windows),
+                        _job_spikes(first, min(first + _PARALLEL_JOB_WINDOWS, n_windows)))
             for first in range(0, n_windows, _PARALLEL_JOB_WINDOWS)
         ]
         print(f"[Auto Arrhythmia Detect] {n_windows} windows in {len(futures)} jobs on {workers} processes")
@@ -441,6 +467,18 @@ _asystole_async_jobs: Dict[str, Dict[str, Any]] = {}
 # brief dropout/artifact blip.
 _ASYSTOLE_MIN_SEC = 3.0
 _PVC_SAME_BEAT_SEC = 0.15   # a PVC-detector beat this close to an R peak is that beat (_is_pvc)
+# A 10 s window with this many pacing spikes that made a beat (ventricular
+# capture or atrial pacing, ectopic_beats_detector.find_pacing_spikes) or more
+# is a paced window: its beats were made by the pacemaker, so the window rules
+# (AV blocks, AF / Flutter, VT / VFib, SVT, bundle branch blocks) do not judge
+# it, as a noisy window. An AV-sequential paced rhythm's atrial-spike-to-QRS
+# delay read as First-degree AV Block (2026-11-27 14:44:52-14:45:01). Paced
+# beats are shown as beats (the Full Disclosure label), not as a segment.
+_PACED_WINDOW_MIN_SPIKES = 3
+# The QRS of a paced beat is within this of its spike (ventricular: at once;
+# atrial / AV sequential: after the programmed AV delay, ~150-300 ms): the
+# plain Bradycardia pass does not count an RR touching [spike, spike + this].
+_PACED_BEAT_AFTER_SPIKE_SEC = 0.35
 
 
 def _asystole_disk_cache_path(path: str) -> str:
@@ -809,6 +847,7 @@ def _detect_arrhythmias_uncached(
     reader,
     progress_callback: Optional[Callable[[int], None]] = None,
     _window_job: Optional[tuple] = None,
+    _pacing_spikes: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Auto-detect arrhythmias and rate-based rhythm segments (Sinus Tachycardia / Sinus Bradycardia)
@@ -820,6 +859,8 @@ def _detect_arrhythmias_uncached(
         _window_job: internal, set only in a worker process of the parallel
             window loop (see _start_parallel_window_loop): (first, stop)
             window indices; returns those windows' raw votes, not segments.
+        _pacing_spikes: internal, the pacing spikes a worker is handed (its
+            range's); None: found here for the whole recording.
 
     Returns:
         List of detected arrhythmia segments with:
@@ -836,6 +877,27 @@ def _detect_arrhythmias_uncached(
         from ecg.pan_tompkins import pan_tompkins
     except ImportError:
         from ..pan_tompkins import pan_tompkins
+
+    # Every rule below reads the recording without its pacing spikes
+    # (ectopic_beats_detector.PacingSpikesRemovedReader; a recording without
+    # spikes is read exactly as before). A spike is a ~10 mV pulse in one
+    # sample: Pan-Tompkins took atrial spikes for beats (RR 196 / 552 ms, an
+    # atrial paced rhythm called Atrial Fibrillation at 2026-11-27
+    # 14:23:43-14:24:06), and its energy at every frequency made the
+    # muscle-noise check (p_reliability.muscle_noise_spans) call every paced
+    # stretch Unidentified. Without the spikes that check is unchanged and
+    # still finds real muscle noise (2026-11-12 14:04:22-14:05:18).
+    _all_pacing_spikes = []
+    try:
+        from .ectopic_beats_detector import PacingSpikesRemovedReader, without_pacing_spikes
+        reader = without_pacing_spikes(reader, _pacing_spikes)
+        if isinstance(reader, PacingSpikesRemovedReader):
+            _all_pacing_spikes = reader.spikes
+    except Exception as e:
+        print(f"[Auto Arrhythmia Detect] Pacing spikes not taken out: {e}")
+    # times of the spikes that made a beat, for the paced-window gate
+    _paced_spike_times = np.array(sorted(float(sp['t']) for sp in _all_pacing_spikes
+                                         if sp.get('kind') in ('V', 'A')), dtype=float)
 
     # SVT rate bound for this patient (_SVT_DEFAULT_MIN_HR without an age).
     _svt_age_hr = _svt_age_min_hr(reader)
@@ -924,7 +986,7 @@ def _detect_arrhythmias_uncached(
     # and runs alongside the whole-recording pass (see _PARALLEL_* above).
     _parallel_window_handle = None
     if _window_job is None:
-        _parallel_window_handle = _start_parallel_window_loop(reader, total_duration)
+        _parallel_window_handle = _start_parallel_window_loop(reader, total_duration, _all_pacing_spikes)
 
     # ------------------------------------------------------------------
     # 1. Detect all R-peaks across the entire recording using best rhythm lead
@@ -1018,7 +1080,9 @@ def _detect_arrhythmias_uncached(
     # (2026-11-12_09-49-20), 2 Tachycardia on one with runs of PVCs
     # (2026-11-12_11-19-27), 2 Sinus Arrhythmia on one with single PVCs
     # (2026-11-06_15-18-05). Whole-recording pass only (a window-loop worker
-    # does not run those rules).
+    # does not run those rules). The list holds the PVC detector's paced
+    # beats as well (pvc_times_for_segments): a paced beat is no conducted
+    # sinus beat either -- its "PR" is the pacemaker's programmed delay.
     _pvc_arr = np.array([])
     if _window_job is None:
         try:
@@ -3489,8 +3553,13 @@ def _detect_arrhythmias_uncached(
                             window_is_noisy = _signal_quality.compute_sqi(core_signal) < _sqi_min
                     except Exception:
                         window_is_noisy = False
+                # A paced window is not judged either (_PACED_WINDOW_MIN_SPIKES).
+                window_is_paced = False
+                if _paced_spike_times.size:
+                    _pa, _pb = np.searchsorted(_paced_spike_times, [current_time, window_end])
+                    window_is_paced = int(_pb - _pa) >= _PACED_WINDOW_MIN_SPIKES
 
-                if not window_is_noisy and best_lead_idx < padded_array.shape[0]:
+                if not window_is_noisy and not window_is_paced and best_lead_idx < padded_array.shape[0]:
                     padded_signal = np.asarray(padded_array[best_lead_idx], dtype=float)
                     if len(padded_signal) > 50:
                         # Union R-peaks detected across the top few
@@ -5887,6 +5956,14 @@ def _detect_arrhythmias_uncached(
     #     measured in the segment (F-wave autocorrelation, 170-250 ms, as the
     #     AFib / Flutter edge refinement);
     #   - its QRS correlates >= 0.90 with the segment's (same conduction).
+    #     The QRS pieces (the segment's and the beat's) have their straight-
+    #     line tilt removed first, as the F-wave pieces do: a baseline step
+    #     inside the 120 ms QRS piece otherwise reads as a different QRS
+    #     (seen: Flutter 3:1 then 2:1, 2026-11-28 15:21:54, baseline wander
+    #     ending at that beat -- -0.55 mV before the QRS, +0.07 mV after --
+    #     QRS 0.83 with the mean only removed, 0.93 with the tilt removed,
+    #     every other beat 1.00 either way; the 0.83 stopped the chain and
+    #     the 2:1 Flutter to 15:22:01 was left as plain Tachycardia).
     # Extended only when at least _FLUTTER_CONT_MIN_BEATS beats in a row
     # pass; it ends at the last beat that passes.
     # backward=True runs the same test from the segment's start into the
@@ -5923,6 +6000,15 @@ def _detect_arrhythmias_uncached(
             s = x[i0:i1]
             return s - float(np.mean(s))
 
+        def _snip_untilted(t, w0, w1):
+            # _snip with its straight-line tilt removed too (the QRS pieces;
+            # see the QRS test in the comment above)
+            s = _snip(t, w0, w1)
+            if s is None:
+                return None
+            n = np.arange(len(s))
+            return s - np.polyval(np.polyfit(n, s, 1), n)
+
         def _corr(a, b):
             na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
             return float(np.dot(a, b)) / (na * nb) if na > 0 and nb > 0 else -1.0
@@ -5948,7 +6034,7 @@ def _detect_arrhythmias_uncached(
             return None
         cycle = float(np.median(lags))
         after_ref = [s for s in (_snip(p, 0.06, 0.34) for p in ref_peaks) if s is not None]
-        qrs_ref = [s for s in (_snip(p, -0.06, 0.06) for p in ref_peaks) if s is not None]
+        qrs_ref = [s for s in (_snip_untilted(p, -0.06, 0.06) for p in ref_peaks) if s is not None]
         if len(after_ref) < 4 or len(qrs_ref) < 4:
             return None
         after_tpl = np.median(np.asarray(after_ref), axis=0)
@@ -5970,7 +6056,7 @@ def _detect_arrhythmias_uncached(
         for p0, p1 in pairs:
             rr = p1 - p0
             k = rr / cycle
-            s_after, s_qrs = _snip(p0, 0.06, 0.34), _snip(p0, -0.06, 0.06)
+            s_after, s_qrs = _snip(p0, 0.06, 0.34), _snip_untilted(p0, -0.06, 0.06)
             if (rr < 0.36 or s_after is None or s_qrs is None
                     or not 2 <= round(k) <= 5 or abs(k - round(k)) > 0.10
                     or _corr(s_after, after_tpl) < 0.90 or _corr(s_qrs, qrs_tpl) < 0.90):
@@ -7645,7 +7731,13 @@ def _detect_arrhythmias_uncached(
     # a healthy subject's breathing, 2026-10-29_16-36-56, 9 labels. Over all
     # data every Tachycardia taken out was a 2-RR one (MIT 15, INCART 31,
     # simulator / human 10), longer runs kept (a 2-RR head or tail cut off).
-    # Bradycardia is left as it was.
+    # A Bradycardia RR that touches a paced beat does not count either (the
+    # pacing spikes that made a beat, _paced_spike_times; a PVC still does,
+    # as before): a pacemaker pacing below 60 bpm -- its programmed lower
+    # rate, a sleep rate -- is the paced beats' label, no Bradycardia
+    # segment, as a paced rhythm above 100 bpm is no Tachycardia (paced
+    # beats are in _pvc_arr). The paced windows' rules are skipped
+    # (_PACED_WINDOW_MIN_SPIKES), so no segment there blocked it before.
     try:
         rhythm_spans = [
             (float(s['start_sec']), float(s['end_sec'])) for s in final_segments
@@ -7659,9 +7751,13 @@ def _detect_arrhythmias_uncached(
         # end used to be joined to).
         rhythm_spans.extend(_first_cut_ranges)
         plain_brady_peaks = brady_r_peaks if len(all_rr_ms) >= 3 else all_r_peaks
+        # each capture spike blocks the RRs on both sides of the beat it made
+        # (its QRS is within _PACED_BEAT_AFTER_SPIKE_SEC); no spike: as before
+        _brady_blocked = rhythm_spans + [(float(t), float(t) + _PACED_BEAT_AFTER_SPIKE_SEC)
+                                         for t in _paced_spike_times]
         final_segments.extend(_plain_rate_segments(
             plain_brady_peaks, lambda hr: _PLAIN_BRADY_HR[0] < hr < _PLAIN_BRADY_HR[1],
-            2.5, 'Bradycardia', '#20B2AA', rhythm_spans, make_time_strs))
+            2.5, 'Bradycardia', '#20B2AA', _brady_blocked, make_time_strs))
         _tachy_blocked = rhythm_spans + [(float(t) - 0.05, float(t) + 0.05) for t in _pvc_arr]
         final_segments.extend(_plain_rate_segments(
             all_r_peaks, lambda hr: hr > _PLAIN_TACHY_HR,
