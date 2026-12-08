@@ -19,9 +19,10 @@ Screens:
  12. HolterAFPanel            - AF episode browser
  13. HolterSTPanel            - ST tendency per channel
  14. HolterEditEventPanel     - Edit events with strip thumbnails
- 15. HolterEditStripsPanel    - Edit strips (max HR, min HR, sinus max/min thumbnails)
+ 15. HolterEditSegmentsPanel  - Edit segments (max HR, min HR, sinus max/min thumbnails)
  16. HolterReportTablePanel   - Hour-by-hour report table
- 17. HolterMainWindow         - Orchestrates all panels in tabbed layout
+ 17. HolterUtilitiesPanel     - UTILITIES tab, right of HRV: QT Dispersion (to come) / Sleep Apnea screening
+ 18. HolterMainWindow         - Orchestrates all panels in tabbed layout
 """
 
 import os
@@ -406,41 +407,15 @@ def _table_style():
 
 
 def _show_message_box(parent, icon, title, text, buttons=QMessageBox.Ok, default_button=QMessageBox.NoButton):
-    msg_box = QMessageBox(parent)
-    msg_box.setIcon(icon)
-    msg_box.setWindowTitle(title)
-    msg_box.setText(text)
-    msg_box.setStandardButtons(buttons)
-    msg_box.setDefaultButton(default_button)
-    # Set dark theme style with white text
-    msg_box.setStyleSheet(f"""
-        QMessageBox {{
-            background-color: {UI_PANEL};
-        }}
-        QMessageBox QLabel {{
-            color: {UI_TEXT};
-            background-color: transparent;
-        }}
-        QMessageBox QPushButton {{
-            background-color: {UI_PANEL_ALT};
-            color: #FFFFFF;
-            border: 1px solid {UI_BORDER};
-            border-radius: 5px;
-            padding: 7px 20px;
-            min-width: 70px;
-            font-weight: bold;
-        }}
-        QMessageBox QPushButton:hover {{
-            background-color: #1A2C49;
-            color: #FFFFFF;
-        }}
-        QMessageBox QPushButton:pressed {{
-            background-color: {UI_BORDER};
-            color: #FFFFFF;
-        }}
-    """)
-    return msg_box.exec_()
-    return msg_box.exec_()
+    """The app's message box (panels.holter_hrv.themed_message_box): its own
+    'QMessageBox QPushButton' style did not reach the buttons under a
+    styled parent -- the OK read black on #0B1220 (2026-12-04)."""
+    from .panels.holter_hrv import themed_message_box
+    return themed_message_box(parent, icon, title, text, buttons, default_button)
+
+
+# EDIT SEGMENTS' segment strip length, seconds (the user's default, 2026-12-07)
+_SEGMENT_STRIP_SEC = 7.0
 
 
 def _sec_to_hms(s: float) -> str:
@@ -855,7 +830,7 @@ class HolterStartDialog(QDialog):
         info['name'] = info.get('patient_name', 'Unknown')
         info['Org.'] = info.get('org', '')
         if not info.get('patient_name'):
-            QMessageBox.warning(self, "Missing Name", "Please enter the patient name.")
+            _show_message_box(self, QMessageBox.Warning, "Missing Name", "Please enter the patient name.")
             return
         dur_text = self._duration.currentText()
         if dur_text == "24 hours": self._result_duration = 24
@@ -1147,11 +1122,12 @@ from .panels.holter_af import HolterAFPanel
 from .panels.holter_events import HolterEventsPanel
 from .panels.holter_st import HolterSTPanel
 from .panels.holter_edit_event import HolterEditEventPanel
-from .panels.holter_edit_strips import HolterEditStripsPanel
+from .panels.holter_edit_segments import HolterEditSegmentsPanel
 from .panels.holter_report_table import HolterReportTablePanel
 from .panels.holter_recordings import HolterRecordManagementPanel
 from .panels.holter_preview import HolterInsightPanel
 from .panels.holter_hrv import HolterHRVPanel
+from .panels.holter_utilities import HolterUtilitiesPanel
 from .panels.holter_record_settings import HolterRecordSettingsPanel
 
 # -----------------------------------------------------------------------------
@@ -1332,7 +1308,7 @@ class HolterMainWindow(QDialog):
             'af analysis': 'af analysis',
             'st tendency': 'st tendency',
             'edit event': 'edit event',
-            'edit strips': 'edit strips',
+            'edit segments': 'edit segments',
             'report table': 'report table',
             'hrv': 'hrv',
             'recordings': 'recordings',
@@ -1539,9 +1515,9 @@ class HolterMainWindow(QDialog):
         elif key in {'tend. chart', 'st tendency'}:
             self._focus_tab('ST TENDENCY')
         elif key in {'edit event', 'pace spike', 'add event'}:
-            self._focus_tab('EDIT EVENT')
-        elif key == 'edit strips':
-            self._focus_tab('EDIT STRIPS')
+            self._focus_tab('EDIT PAC/PVC EVENTS')
+        elif key == 'edit segments':
+            self._focus_tab('EDIT SEGMENTS')
         elif key == 'report table':
             self._focus_tab('REPORT TABLE')
         elif key == 'hrv':
@@ -1904,7 +1880,7 @@ class HolterMainWindow(QDialog):
                 painter.drawLine(15, 5, 19, 9)
                 painter.drawLine(3, 21, 7, 20)
 
-            elif tab_type == "EDIT STRIPS":
+            elif tab_type == "EDIT SEGMENTS":
                 # Strip scissors / edit
                 painter.setPen(QPen(QColor('#8D6E63'), 1.8))
                 painter.drawRect(4, 6, 16, 12)
@@ -1929,6 +1905,13 @@ class HolterMainWindow(QDialog):
                 path.cubicTo(13, 5, 16, 4, 18, 6)
                 path.cubicTo(21, 10, 18, 14, 12, 19)
                 painter.drawPath(path)
+
+            elif tab_type == "UTILITIES":
+                # Toolbox icon
+                painter.setPen(QPen(QColor('#5C6BC0'), 1.8))
+                painter.drawRect(4, 9, 16, 11)
+                painter.drawRect(9, 5, 6, 4)
+                painter.drawLine(4, 13, 20, 13)
 
             elif tab_type == "RECORD SETTINGS":
                 # Gear icon
@@ -2017,7 +2000,7 @@ class HolterMainWindow(QDialog):
 
         # Histogram
         self._hist_panel = HolterHistogramPanel()
-        self._hist_panel.update_from_metrics(self._metrics_list)
+        self._hist_panel.update_from_metrics(self._metrics_list, session_dir=self.session_dir)   # detector beats (holter_histogram)
         self._hist_panel.seek_requested.connect(self._on_seek_requested)
         self._tabs.addTab(self._hist_panel, _make_icon("HISTOGRAM"), "HISTOGRAM")
 
@@ -2046,11 +2029,15 @@ class HolterMainWindow(QDialog):
         self._events_panel.set_session_dir(self.session_dir)
         self._events_panel.load_events(events, self._summary)
         self._events_panel.seek_requested.connect(self._on_seek_requested)
-        self._tabs.addTab(self._events_panel, _make_icon("EVENTS"), "EVENTS")
+        self._tabs.addTab(self._events_panel, _make_icon("EVENTS"), "PAC/PVC EVENTS")       # tab text renamed 2026-12-07 (user); the icon / focus key stays EVENTS
 
         # ST Tendency
         self._st_panel = HolterSTPanel(replay_engine=self._replay_engine)
         self._st_panel.update_from_metrics(self._metrics_list)
+        # a click on a lead's ST / T trend opens that moment in every tab
+        self._st_panel.seek_requested.connect(self._on_seek_requested)
+        # events removed / brought back, I / J / K confirmed: OVERVIEW / REPLAY again
+        self._st_panel.st_events_changed.connect(self._refresh_st_episodes)
         self._tabs.addTab(self._st_panel, _make_icon("ST TENDENCY"), "ST TENDENCY")
 
         # Edit Event
@@ -2058,14 +2045,14 @@ class HolterMainWindow(QDialog):
         self._edit_event_panel.set_session_dir(self.session_dir)
         self._edit_event_panel.load_events(events, self._summary)
         self._edit_event_panel.seek_requested.connect(self._on_seek_requested)
-        self._tabs.addTab(self._edit_event_panel, _make_icon("EDIT EVENT"), "EDIT EVENT")
+        self._tabs.addTab(self._edit_event_panel, _make_icon("EDIT EVENT"), "EDIT PAC/PVC EVENTS")       # tab text renamed 2026-12-07 (user); the icon / focus key stays EDIT EVENT
 
-        # Edit Strips
-        self._edit_strips_panel = HolterEditStripsPanel()
-        self._edit_strips_panel.set_session_dir(self.session_dir)
-        self._edit_strips_panel.seek_requested.connect(self._on_seek_requested)
-        self._edit_strips_panel.load_events(events, self._summary, self._metrics_list)
-        self._tabs.addTab(self._edit_strips_panel, _make_icon("EDIT STRIPS"), "EDIT STRIPS")
+        # Edit Segments
+        self._edit_segments_panel = HolterEditSegmentsPanel()
+        self._edit_segments_panel.set_session_dir(self.session_dir)
+        self._edit_segments_panel.seek_requested.connect(self._on_seek_requested)
+        self._edit_segments_panel.load_events(self._build_segment_events(), self._summary, self._metrics_list)
+        self._tabs.addTab(self._edit_segments_panel, _make_icon("EDIT SEGMENTS"), "EDIT SEGMENTS")       # tab text renamed 2026-12-07, the icon key / panel names 2026-12-08 (user)
 
         # Report Table
         self._report_table_panel = HolterReportTablePanel()
@@ -2081,6 +2068,11 @@ class HolterMainWindow(QDialog):
         self._hrv_panel = HolterHRVPanel()
         self._hrv_panel.update_hrv(self._metrics_list, self._summary, session_dir=self.session_dir)
         self._tabs.addTab(self._hrv_panel, _make_icon("HRV"), "HRV")
+
+        # Utilities (right of HRV): QT Dispersion (page to come) / Sleep Apnea side buttons
+        self._utilities_panel = HolterUtilitiesPanel()
+        self._utilities_panel.set_session(self.session_dir, (self._summary or {}).get('duration_sec', 0))
+        self._tabs.addTab(self._utilities_panel, _make_icon("UTILITIES"), "UTILITIES")
 
         # Record settings
         session_name = os.path.basename(os.path.normpath(self.session_dir)) if self.session_dir else 'Current session'
@@ -2241,7 +2233,7 @@ class HolterMainWindow(QDialog):
     def _broadcast_replay_frame(self, data, beat_annotations=None, start_sec=0.0):
         for panel in [getattr(self, p, None) for p in [
             '_replay_panel', '_lorenz_panel', '_hist_panel', '_af_panel',
-            '_st_panel', '_edit_event_panel', '_edit_strips_panel', '_events_panel',
+            '_st_panel', '_edit_event_panel', '_edit_segments_panel', '_events_panel',
             '_expert_panel', '_template_panel', '_hrv_panel',
             '_lorenz_tab_panel'
         ]]:
@@ -2360,8 +2352,57 @@ class HolterMainWindow(QDialog):
             self._events_panel.load_events(events, self._summary)
         if hasattr(self, '_edit_event_panel'):
             self._edit_event_panel.load_events(events, self._summary)
-        if hasattr(self, '_edit_strips_panel'):
-            self._edit_strips_panel.load_events(events, self._summary, self._metrics_list)
+        if hasattr(self, '_edit_segments_panel'):
+            self._edit_segments_panel.load_events(self._build_segment_events(), self._summary, self._metrics_list)
+
+    def _build_segment_events(self) -> list:
+        """EDIT SEGMENTS' list (2026-12-07, the user: segments, not the PVC /
+        PAC events): the auto and manual segment rows of the report's Event
+        Timeline (report_generator._build_timeline_events) -- auto segments
+        only after "Auto Arrhythmia Detection" was pressed (as Full
+        Disclosure; the doctor's label changes applied, deleted ones left
+        out), Asystole (not gated by that button) and manual segments. Its
+        Normal Sinus Rhythm rows and manual beat rows are left out (the
+        user, 2026-12-07: only auto and manual marked segments). A start
+        row and its end row become one row. Each row: 'timestamp' /
+        'start_sec', 'end_sec' (the segment's end), 'length_sec' (the
+        segment strip length, _SEGMENT_STRIP_SEC = 7 s by default, the
+        user's choice), 'label', 'source' 'Auto' | 'Manual'; sorted by
+        start."""
+        sd = self.session_dir
+        if not sd:
+            return []
+        try:
+            from .report_generator import _build_timeline_events
+            timeline = _build_timeline_events(sd, metrics=self._metrics_list or None)
+        except Exception as e:
+            print(f"[HolterUI] Could not build the segment list: {e}")
+            return []
+        kinds = (("Auto segment marked (", "Auto segment marked end (", 'Auto'),
+                 ("Segment manual marked (", "Segment manual marked end (", 'Manual'))
+        rows, ends = [], []
+        for ev in timeline:
+            lbl = str(ev.get('label', ''))
+            t = float(ev.get('timestamp', 0.0) or 0.0)
+            for start_pfx, end_pfx, source in kinds:
+                if lbl.startswith(end_pfx):
+                    ends.append((t, lbl[len(end_pfx):-1], source))
+                    break
+                if lbl.startswith(start_pfx):
+                    rows.append({'timestamp': t, 'start_sec': t, 'end_sec': t,
+                                 'label': lbl[len(start_pfx):-1], 'source': source})
+                    break
+        # each start takes the first unused end row of its label and source after it
+        used = set()
+        for r in rows:
+            for k, (t, name, source) in enumerate(ends):
+                if k not in used and name == r['label'] and source == r['source'] and t >= r['start_sec']:
+                    used.add(k)
+                    r['end_sec'] = t
+                    break
+        for r in rows:
+            r['length_sec'] = _SEGMENT_STRIP_SEC
+        return sorted(rows, key=lambda r: (r['start_sec'], r['source']))
 
     def _build_linked_events(self) -> list:
         events = []
@@ -2481,14 +2522,19 @@ class HolterMainWindow(QDialog):
         arrhythmia marks: ischemia_detection reads the recording itself and
         has nothing to do with the auto arrhythmia detection or its button.
         Uses the cached result; if there is none yet, the calculation runs in
-        the background and the rows ("-" meanwhile) fill in when it is done."""
+        the background and the rows ("-" meanwhile) fill in when it is done.
+        With the doctor's ST TENDENCY changes (events removed, ST at the
+        confirmed I / J / K); that tab calls this again when they change."""
         session_dir = getattr(self, 'session_dir', '') or ''
         ecgh_path = os.path.join(session_dir, 'recording.ecgh') if session_dir else ''
         st_eps, t_eps = None, None
         try:
             from .ischemia_detection import get_cached_ischemia, ischemia_async
+            # with the doctor's ST TENDENCY changes: events removed there,
+            # ST at the confirmed I / J / K (holter_st.apply_st_doctor_changes)
+            from .panels.holter_st import apply_st_doctor_changes
             if ecgh_path and os.path.exists(ecgh_path):
-                cached = get_cached_ischemia(ecgh_path)
+                cached = apply_st_doctor_changes(session_dir, get_cached_ischemia(ecgh_path))
                 if cached is not None:
                     st_eps = cached.get('st', [])
                     t_eps = cached.get('t', []) + cached.get('tall_t', [])
@@ -2500,6 +2546,7 @@ class HolterMainWindow(QDialog):
                     def _done(result, path=ecgh_path):
                         self._ischemia_pending = False
                         if getattr(self, 'session_dir', '') and                                 os.path.join(self.session_dir, 'recording.ecgh') == path:
+                            result = apply_st_doctor_changes(self.session_dir, result) or {}
                             self._st_episodes = result.get('st', [])
                             self._t_episodes = result.get('t', []) + result.get('tall_t', [])
                             self._st_info = result.get('st_info')
@@ -2569,7 +2616,7 @@ class HolterMainWindow(QDialog):
                 except Exception:
                     pass
         if hasattr(self, '_hist_panel'):
-            self._hist_panel.update_from_metrics(self._metrics_list)
+            self._hist_panel.update_from_metrics(self._metrics_list, session_dir=self.session_dir)
         if hasattr(self, '_lorenz_tab_panel'):
             self._lorenz_tab_panel.update_from_metrics(self._metrics_list, session_dir=self.session_dir)
         if hasattr(self, '_af_panel'):
@@ -2591,6 +2638,8 @@ class HolterMainWindow(QDialog):
         if hasattr(self, '_record_settings_panel'):
             self._record_settings_panel.set_recording_info(
                 self.session_dir, (self._summary or {}).get('duration_sec', 0))
+        if hasattr(self, '_utilities_panel'):
+            self._utilities_panel.set_session(self.session_dir, (self._summary or {}).get('duration_sec', 0))
         events = self._build_linked_events()
         if hasattr(self, '_events_panel'):
             self._events_panel.set_session_dir(self.session_dir)
@@ -2605,9 +2654,9 @@ class HolterMainWindow(QDialog):
         if hasattr(self, '_edit_event_panel'):
             self._edit_event_panel.set_session_dir(self.session_dir)
             self._edit_event_panel.load_events(events, self._summary)
-        if hasattr(self, '_edit_strips_panel'):
-            self._edit_strips_panel.set_session_dir(self.session_dir)
-            self._edit_strips_panel.load_events(events, self._summary, self._metrics_list)
+        if hasattr(self, '_edit_segments_panel'):
+            self._edit_segments_panel.set_session_dir(self.session_dir)
+            self._edit_segments_panel.load_events(self._build_segment_events(), self._summary, self._metrics_list)
         if hasattr(self, '_wave_panel'):
             self._wave_panel.set_live_source(self._live_source)
         if hasattr(self, '_record_mgmt_panel'):
@@ -2697,8 +2746,8 @@ class HolterMainWindow(QDialog):
             except Exception as e:
                 print(f"Failed to save patient.json: {e}")
 
-            QMessageBox.information(self, "Recording Complete",
-                                    f"Comprehensive ECG Analysis recording saved to:\n{summary.get('session_dir', '')}")
+            _show_message_box(self, QMessageBox.Information, "Recording Complete",
+                              f"Comprehensive ECG Analysis recording saved to:\n{summary.get('session_dir', '')}")
             # not opened: it waits in the recordings list, "Not analyzed"
             self._show_new_recording_in_list(summary.get('session_dir', ''))
 
@@ -2903,21 +2952,13 @@ class HolterMainWindow(QDialog):
             progress.close()
             if hasattr(self, '_insight_panel'):
                 self._insight_panel.load_pdf(path)
-            msg = QMessageBox(self)
-            msg.setWindowTitle("Report Generated")
-            msg.setText(f"Comprehensive ECG Analysis report saved:\n{path}")
-            msg.setIcon(QMessageBox.Information)
-            msg.setStyleSheet(f"QMessageBox {{ background: {COL_BLACK}; }} QLabel {{ color: {COL_WHITE}; font-size: 12px; }}")
-            msg.exec_()
-            
+            _show_message_box(self, QMessageBox.Information, "Report Generated",
+                              f"Comprehensive ECG Analysis report saved:\n{path}")
+
         def on_error(err_str):
             progress.close()
-            msg = QMessageBox(self)
-            msg.setWindowTitle("Report Error")
-            msg.setText(f"Could not generate report:\n{err_str}")
-            msg.setIcon(QMessageBox.Warning)
-            msg.setStyleSheet(f"QMessageBox {{ background: {COL_BLACK}; }} QLabel {{ color: {COL_WHITE}; font-size: 12px; }}")
-            msg.exec_()
+            _show_message_box(self, QMessageBox.Warning, "Report Error",
+                              f"Could not generate report:\n{err_str}")
             
         self._report_worker.finished.connect(on_finished)
         self._report_worker.error.connect(on_error)
@@ -2934,8 +2975,8 @@ class HolterMainWindow(QDialog):
             self._edit_event_panel.set_session_dir(self.session_dir)
         if hasattr(self, '_events_panel'):
             self._events_panel.set_session_dir(self.session_dir)
-        if hasattr(self, '_edit_strips_panel'):
-            self._edit_strips_panel.set_session_dir(self.session_dir)
+        if hasattr(self, '_edit_segments_panel'):
+            self._edit_segments_panel.set_session_dir(self.session_dir)
         if writer and not hasattr(self, '_status_bar'):
             self._status_bar = HolterStatusBar(self, target_hours=self._duration_hours)
             self._status_bar.stop_requested.connect(self._stop_recording)
@@ -2955,8 +2996,8 @@ class HolterMainWindow(QDialog):
             self._edit_event_panel.set_session_dir(self.session_dir)
         if hasattr(self, '_events_panel'):
             self._events_panel.set_session_dir(self.session_dir)
-        if hasattr(self, '_edit_strips_panel'):
-            self._edit_strips_panel.set_session_dir(self.session_dir)
+        if hasattr(self, '_edit_segments_panel'):
+            self._edit_segments_panel.set_session_dir(self.session_dir)
         if getattr(self, "_replay_engine", None) and self._replay_engine.is_playing():
             self._replay_engine.pause()
         if hasattr(self, "_replay_panel"):

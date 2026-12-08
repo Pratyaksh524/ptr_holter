@@ -46,6 +46,232 @@ from ..holter_helpers import (
 
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas, HolterRRTrendCanvas, HRTrendCanvas
 
+
+# What lead_strip_cell adds to its strip's height: 3 px margin + 1 px border,
+# top and bottom. The bottom Lead II strips are made this much shorter, so
+# their cell takes the height the bare strip had and nothing else moves.
+LEAD_CELL_EXTRA_PX = 8
+
+
+def lead_strip_cell(canvas: QWidget, lead_name: str) -> QFrame:
+    """`canvas` (an ECG strip) in one cell of this tab's look: a dark frame
+    with rounded corners, the strip filling it, and `lead_name` as a tag
+    over the strip's top-left corner (clicks go through it to the strip).
+    The 12-lead cells of the LORENZ tab and the bottom Lead II strips of the
+    LORENZ and Histogram tabs are built with it. The cell is
+    LEAD_CELL_EXTRA_PX taller than the strip."""
+    frame = QFrame()
+    frame.setObjectName("lzLeadFrame")
+    frame.setStyleSheet(f"QFrame#lzLeadFrame{{background:{COL_BLACK};border:1px solid {UI_BORDER};"
+                        f"border-radius:6px;}}")
+    frame_layout = QVBoxLayout(frame)
+    frame_layout.setContentsMargins(3, 3, 3, 3)
+    frame_layout.setSpacing(0)
+    frame_layout.addWidget(canvas)
+    tag = QLabel(lead_name, canvas)
+    tag.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+    tag.setStyleSheet(f"color:{COL_GREEN};font-weight:800;font-size:11px;"
+                      f"background:rgba(11,18,32,200);border:1px solid {COL_GREEN_DRK};"
+                      f"border-radius:4px;padding:1px 7px;")
+    tag.adjustSize()
+    tag.move(6, 5)
+    tag.raise_()
+    return frame
+
+
+class FreehandLorenzCanvas(LorenzCanvas):
+    """LorenzCanvas whose left-drag selection is a free-hand lasso: the line
+    follows the mouse, and on release it closes into that shape -- filled,
+    cyan outline -- and stays on the plot; the dots inside it are selected
+    (beats_selected, as before). When the line being drawn crosses itself or
+    comes within _CLOSE_PX of a point drawn before (the start too), the
+    shape closes right there, without waiting for the release: the loop from
+    that point on is the shape (the tail before it is dropped), no line is
+    drawn over the old one, and moving on until the release draws nothing.
+    No dashed closing line is shown while drawing. A click with no real line
+    selects the dots within _CLICK_RADIUS_PX of it, as the old ellipse's
+    smallest one did.
+    Was: an ellipse spanning the drag rectangle, gone on release
+    (LorenzCanvas._finalize_lasso_selection).
+    Used by the LORENZ, OVERVIEW and REPLAY scatters. It lives here and not
+    in holter_widgets.py: that file is part of the Full Disclosure beats
+    cache's code fingerprint, and any change there marks every recording
+    "Not analyzed" (PENDING_WORK item 3).
+    Only in the "complete" view: the time-sharing view draws 16 small plots
+    the selection has no map for, and keeps LorenzCanvas's ellipse."""
+
+    _LASSO_LINE = QColor(0, 220, 255)            # the old ellipse's outline colour
+    _LASSO_FILL = QColor(110, 110, 110, 90)      # grey, light enough to see the dots under it
+    _CLICK_RADIUS_PX = 5
+    _CLOSE_PX = 3          # the line this near an earlier point of itself closes the shape
+    _CLOSE_SKIP = 8        # ... not counting its last points (they are always that near)
+    _MIN_LOOP_PX = 6       # a closed loop smaller than this (jitter) does not count
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._lasso = []              # QPointF, widget pixels
+        self._lasso_drawing = False
+
+    def _clear_lasso(self):
+        self._lasso = []
+        self._lasso_drawing = False
+
+    # the shape is in pixels: anything that moves or replaces the dots drops it
+    def set_data(self, *args, **kwargs):
+        self._clear_lasso()
+        super().set_data(*args, **kwargs)
+
+    def wheelEvent(self, event):
+        self._clear_lasso()
+        super().wheelEvent(event)
+
+    def resizeEvent(self, event):
+        self._clear_lasso()
+        super().resizeEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        self._clear_lasso()
+        super().mouseDoubleClickEvent(event)
+
+    def _reclassify(self, new_class):
+        super()._reclassify(new_class)
+        self._clear_lasso()
+        self.update()
+
+    def _delete_selected(self):
+        super()._delete_selected()
+        self._clear_lasso()
+        self.update()
+
+    def mousePressEvent(self, event):
+        if self._display_mode != "complete" or event.button() != Qt.LeftButton:
+            super().mousePressEvent(event)
+            return
+        self._lasso = [QPointF(event.pos())]
+        self._lasso_drawing = True
+        self._selected_indices.clear()
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        if not self._lasso_drawing:
+            super().mouseMoveEvent(event)
+            return
+        p, last = QPointF(event.pos()), self._lasso[-1]
+        if abs(p.x() - last.x()) + abs(p.y() - last.y()) < 2:
+            return
+        loop = self._loop_closed_by(p)
+        if loop is not None:
+            # the line met itself: that loop is the shape, at once
+            self._lasso = loop
+            self._lasso_drawing = False
+            self._select_in_lasso()
+        else:
+            self._lasso.append(p)
+        self.update()
+
+    def _loop_closed_by(self, p):
+        """The closed loop when the new piece (last point -> p) crosses an
+        earlier piece of the line, or p comes within _CLOSE_PX of an earlier
+        point (the newest _CLOSE_SKIP not counted): the points from there to
+        p, as a list; None when it does not, or the loop is smaller than
+        _MIN_LOOP_PX across."""
+        pts = self._lasso
+        a = pts[-1]
+
+        def cross(o, u, v):
+            return (u.x() - o.x()) * (v.y() - o.y()) - (u.y() - o.y()) * (v.x() - o.x())
+
+        loop = None
+        # pieces k -> k+1 that do not touch the new one (the last one shares a)
+        for k in range(len(pts) - 2):
+            c, d = pts[k], pts[k + 1]
+            d1, d2 = cross(c, d, a), cross(c, d, p)
+            d3, d4 = cross(a, p, c), cross(a, p, d)
+            if ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0)) and d1 != d2 and d3 != d4:
+                t = d3 / (d3 - d4)          # where on c -> d
+                x = QPointF(c.x() + t * (d.x() - c.x()), c.y() + t * (d.y() - c.y()))
+                loop = [x] + pts[k + 1:] + [x]
+                break
+        if loop is None:
+            r2 = self._CLOSE_PX ** 2
+            for k in range(max(0, len(pts) - self._CLOSE_SKIP)):
+                q = pts[k]
+                if (q.x() - p.x()) ** 2 + (q.y() - p.y()) ** 2 <= r2:
+                    loop = pts[k:] + [p]
+                    break
+        if loop is None or len(loop) < 4:
+            return None
+        xs_ = [q.x() for q in loop]
+        ys_ = [q.y() for q in loop]
+        if max(xs_) - min(xs_) < self._MIN_LOOP_PX and max(ys_) - min(ys_) < self._MIN_LOOP_PX:
+            return None
+        return loop
+
+    def mouseReleaseEvent(self, event):
+        if not self._lasso_drawing or event.button() != Qt.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+        self._lasso_drawing = False
+        self._select_in_lasso()
+        self.update()
+
+    def _dot_positions(self):
+        """(px, py) of every dot where _paint_complete draws it (left margin
+        44 px). LorenzCanvas._compute_plot_coords, which its ellipse used,
+        takes 40 px, so its hit test sat 4 px left of the dots."""
+        w, h = self.width(), self.height()
+        left, top, right, bottom = 44, 16, 16, 28
+        plot_w = max(1, w - left - right)
+        plot_h = max(1, h - top - bottom)
+        x_min, x_max, y_min, y_max = self._get_axis_range()
+        rng_x = max(x_max - x_min, 1.0)
+        rng_y = max(y_max - y_min, 1.0)
+        xs, ys = self._get_plot_xy()
+        return [(int(left + (xv - x_min) / rng_x * plot_w), int(top + plot_h - (yv - y_min) / rng_y * plot_h))
+                for xv, yv in zip(xs, ys)]
+
+    def _select_in_lasso(self):
+        pts = self._lasso
+        dots = self._dot_positions()
+        xs_ = [p.x() for p in pts]
+        ys_ = [p.y() for p in pts]
+        if len(pts) < 3 or (max(xs_) - min(xs_) < 4 and max(ys_) - min(ys_) < 4):
+            # a click: the dots right under it
+            c, r2 = pts[0], self._CLICK_RADIUS_PX ** 2
+            sel = {i for i, (px, py) in enumerate(dots) if (px - c.x()) ** 2 + (py - c.y()) ** 2 <= r2}
+            self._lasso = []
+        else:
+            path = QPainterPath(pts[0])
+            for p in pts[1:]:
+                path.lineTo(p)
+            path.closeSubpath()
+            path.setFillRule(Qt.WindingFill)      # a loop drawn over itself still holds its inside
+            sel = {i for i, (px, py) in enumerate(dots) if path.contains(QPointF(px, py))}
+        self._selected_indices = sel
+        self.beats_selected.emit(list(sel))
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if len(self._lasso) < 2 or self._display_mode != "complete":
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        path = QPainterPath(self._lasso[0])
+        for p in self._lasso[1:]:
+            path.lineTo(p)
+        if self._lasso_drawing:
+            # the line so far (no dashed line back to the start)
+            painter.setPen(QPen(self._LASSO_LINE, 1.5))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(path)
+        else:
+            path.closeSubpath()
+            painter.setPen(QPen(self._LASSO_LINE, 1.5))
+            painter.setBrush(QBrush(self._LASSO_FILL))
+            painter.drawPath(path)
+        painter.end()
+
+
 # 11b. HOLTER LORENZ PANEL
 class HolterLorenzPanel(QWidget):
     seek_requested = pyqtSignal(float)
@@ -90,7 +316,7 @@ class HolterLorenzPanel(QWidget):
                                f"padding:2px 8px;")
         l_layout.addWidget(lz_title)
         
-        self.lorenz_canvas = LorenzCanvas()
+        self.lorenz_canvas = FreehandLorenzCanvas()     # free-hand lasso selection
         self.lorenz_canvas.beats_selected.connect(self._on_beats_selected)
         self.lorenz_canvas.beats_reclassified.connect(self._on_beats_reclassified)
         self.lorenz_canvas.beats_deleted.connect(self._on_beats_deleted)
@@ -203,15 +429,8 @@ class HolterLorenzPanel(QWidget):
             col = idx % 3   # 0-2 (3 columns)
 
             # One cell per lead: the strip fills the whole cell (its trace
-            # height scales with the canvas height), lead name as a tag on it.
-            lead_frame = QFrame()
-            lead_frame.setObjectName("lzLeadFrame")
-            lead_frame.setStyleSheet(f"QFrame#lzLeadFrame{{background:{COL_BLACK};border:1px solid {UI_BORDER};"
-                                     f"border-radius:6px;}}")
-            lead_frame_layout = QVBoxLayout(lead_frame)
-            lead_frame_layout.setContentsMargins(3, 3, 3, 3)
-            lead_frame_layout.setSpacing(0)
-
+            # height scales with the canvas height), lead name as a tag on it
+            # (lead_strip_cell).
             # ECG strip canvas for this lead - with show_annotations=False to hide N labels and numbers
             strip = ECGStripCanvas(height=60, color=COL_GREEN, pen_width=0.8, lead_name=lead_name, show_vertical_lines=False, show_annotations=False)
             strip.set_gain(1.0)
@@ -219,17 +438,7 @@ class HolterLorenzPanel(QWidget):
             strip.setMaximumHeight(16777215)
             strip.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             self._lead_strips[lead_name] = strip
-            lead_frame_layout.addWidget(strip)
-
-            # Lead label, drawn over the strip's top-left corner
-            lead_label = QLabel(lead_name, strip)
-            lead_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-            lead_label.setStyleSheet(f"color:{COL_GREEN};font-weight:800;font-size:11px;"
-                                     f"background:rgba(11,18,32,200);border:1px solid {COL_GREEN_DRK};"
-                                     f"border-radius:4px;padding:1px 7px;")
-            lead_label.adjustSize()
-            lead_label.move(6, 5)
-            lead_label.raise_()
+            lead_frame = lead_strip_cell(strip, lead_name)
 
             grid_layout.addWidget(lead_frame, row, col)
 
@@ -248,13 +457,16 @@ class HolterLorenzPanel(QWidget):
         
         layout.addWidget(mid_splitter, stretch=2)
 
-        # Bottom Section: ECG Strip
+        # Bottom Section: the Lead II strip (set_replay_frame) in a cell like
+        # the 12-lead cells above, its lead named on it; the cell has the
+        # height the bare strip had (_fit_to_height)
         self.ecg_canvas = ECGStripCanvas()
-        self.ecg_canvas.setFixedHeight(90)
-        layout.addWidget(self.ecg_canvas)
+        self.ecg_canvas.setFixedHeight(90 - LEAD_CELL_EXTRA_PX)
+        self._strip_frame = lead_strip_cell(self.ecg_canvas, "Lead II")
+        layout.addWidget(self._strip_frame)
 
-    # Full heights of the top RR trend and the bottom strip on a tall
-    # screen, and how far they may shrink on a short one.
+    # Full heights of the top RR trend and the bottom strip's cell (strip +
+    # frame) on a tall screen, and how far they may shrink on a short one.
     _RR_TREND_H = (70, 120)
     _BOTTOM_STRIP_H = (56, 90)
 
@@ -267,7 +479,7 @@ class HolterLorenzPanel(QWidget):
         lo, hi = self._RR_TREND_H
         self.rr_trend_canvas.setFixedHeight(int(round(lo + (hi - lo) * spare)))
         lo, hi = self._BOTTOM_STRIP_H
-        self.ecg_canvas.setFixedHeight(int(round(lo + (hi - lo) * spare)))
+        self.ecg_canvas.setFixedHeight(int(round(lo + (hi - lo) * spare)) - LEAD_CELL_EXTRA_PX)
         cont = getattr(self, '_lorenz_container', None)
         if cont is not None:
             self.lorenz_canvas.setMaximumHeight(max(160, min(450, cont.width() - 20)))
@@ -511,7 +723,7 @@ class HolterLorenzPanel(QWidget):
             else:
                 print(f"DEBUG: set_replay_frame - data.shape[0]={data.shape[0]} is less than 12 leads")
         
-        # Always update the bottom ECG strip
+        # Always update the bottom ECG strip (lead II)
         N = data.shape[1]
         x = np.linspace(0, N / 500.0, N) if N > 0 else []
         if N > 0:

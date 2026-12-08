@@ -85,7 +85,7 @@ class HolterEventsPanel(QWidget):
         # Title; on the right the event-type filter and how many rows show.
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
-        ev_title = QLabel("Events")
+        ev_title = QLabel("PAC/PVC Events")
         ev_title.setStyleSheet(_card_title_style())
         title_row.addWidget(ev_title)
         title_row.addStretch(1)
@@ -114,12 +114,12 @@ class HolterEventsPanel(QWidget):
         title_row.addWidget(self._count_badge)
         left_layout.addLayout(title_row)
 
-        cols = ["Event name", "Start Time", "Chan.", "Print Len.", "Source", "Conf."]
+        cols = ["Event name", "Start Time", "Chan.", "Source"]      # Print Len. / Conf. removed 2026-12-07 (user)
         self._ev_table = QTableWidget(0, len(cols))
         self._ev_table.setHorizontalHeaderLabels(cols)
         hdr = self._ev_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.Stretch)
-        for c, w in [(1, 140), (2, 90), (3, 110), (4, 140), (5, 90)]:
+        for c, w in [(1, 140), (2, 90), (3, 140)]:
             hdr.setSectionResizeMode(c, QHeaderView.Fixed)
             hdr.resizeSection(c, w)
         hdr.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
@@ -265,8 +265,7 @@ class HolterEventsPanel(QWidget):
         for i, ev in enumerate(filtered_events):
             t_str = _format_system_time(self._session_dir, ev['timestamp'])
             source = ev.get("source", "analysis")
-            conf = ev.get("confidence", 0.0)
-            for j, val in enumerate([ev['label'], t_str, "12", "7s", source, f"{float(conf or 0.0):.2f}"]):
+            for j, val in enumerate([ev['label'], t_str, "12", source]):
                 item = QTableWidgetItem(val)
                 # name and time in white; the per-row constants muted
                 item.setForeground(white if j < 2 else muted)
@@ -350,9 +349,7 @@ class HolterEventsPanel(QWidget):
         pos = visible.index(row) + 1 if row in visible else row + 1
         self._sel_name.setText(str(ev.get('label', '')))
         self._sel_time.setText(_format_system_time(self._session_dir, float(ev.get('timestamp', 0.0) or 0.0)))
-        conf = float(ev.get('confidence', 0.0) or 0.0)
-        self._sel_meta.setText(f"Event {pos:,} of {len(visible):,}  \u00b7  {ev.get('source', 'analysis')}"
-                               f"  \u00b7  Conf. {conf:.2f}")
+        self._sel_meta.setText(f"Event {pos:,} of {len(visible):,}  \u00b7  {ev.get('source', 'analysis')}")
 
     def _on_event_clicked(self, row, col):
         self._select_and_seek(row)

@@ -1,5 +1,5 @@
-"""Heart-rate focus points of a recording -- the EDIT STRIPS cards: Max / Min
-HR and Sinus Max / Min HR, each with the moment (s) it happens.
+"""Heart-rate focus points of a recording -- the EDIT SEGMENTS cards: Max /
+Min HR and Sinus Max / Min HR, each with the moment (s) it happens.
 
 Max / Min: the report's page-1 Heart Rate (report_generator._hr_min_avg_max):
 the Full Disclosure strip's own beats, 60 / RR of every beat pair, the pairs

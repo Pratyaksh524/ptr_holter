@@ -659,7 +659,7 @@ class HolterReplayEngine:
         total_pauses = sum(m.get('pauses', 0) for m in self._metrics)
         focus = derive_hr_focus_summary(self._metrics)
 
-        return {
+        summary = {
             'duration_sec': self.duration_sec,
             'total_beats': total_beats,
             'avg_hr': round(float(np.mean(hr_values)), 1) if hr_values else 0.0,
@@ -700,6 +700,22 @@ class HolterReplayEngine:
             'sve_beats': int(beat_class_totals.get('SVE', 0)),
             'template_count': max(template_counts) if template_counts else 0,
         }
+        summary.update(self._nn_hrv())
+        return summary
+
+    def _nn_hrv(self) -> dict:
+        """The HRV figures from the NN intervals of the PVC / PAC detector's
+        beats (panels.holter_hrv.nn_summary: Task Force; band powers in ms^2), for an
+        analysed recording -- what OVERVIEW, REPLAY, the cards and the report
+        show. Without saved beats (a live recording, not analysed) {}: the
+        live worker's figures above stay (every RR it found, PVCs included;
+        band powers in s^2)."""
+        try:
+            from .panels.holter_hrv import nn_summary
+            return nn_summary(self.ecgh_path, self.duration_sec) or {}
+        except Exception as e:
+            print(f"[Replay] NN HRV not computed: {e}")
+            return {}
 
     #    Helpers                                                                 
 

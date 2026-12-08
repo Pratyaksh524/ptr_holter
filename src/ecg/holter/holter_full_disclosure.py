@@ -307,6 +307,287 @@ class HorizontalOnlyScrollArea(QScrollArea):
         event.accept()
 
 
+class LeadOverviewStrip(QWidget):
+    """The strip above the time scrollbar: lead II over a stretch
+    OVERVIEW_FACTOR times the strips' window, with a box over the part the
+    strips show (as the reference Holter's own overview strip). The stretch
+    stays put while the box moves inside it, and moves only when the time
+    scrollbar / wheel takes the box past its edge (set_view); it is read
+    again only then (debounced). Clicking moves the box there and dragging
+    it scrubs, both inside the stretch; the wheel scrolls --
+    each through the dialog's own time-scrollbar path (on_press / on_seek /
+    on_release / on_wheel), so the strips, labels and overlays update exactly
+    as they do from the scrollbar. Reads the recording only; draws nothing
+    over the strips and changes no state of its own outside it."""
+
+    OVERVIEW_FACTOR = 4.0       # the stretch shown: 4 x the window -> the box is a quarter
+    STRIP_HEIGHT = 72           # px, as the reference software's strip
+    _MARGIN_X = 8
+    _RELOAD_MS = 120
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(self.STRIP_HEIGHT)
+        self.setMouseTracking(False)
+        self.setCursor(Qt.PointingHandCursor)
+        self._reader = None
+        self._lead = None
+        self._lead_name = 'II'
+        self._t0 = None             # recording start (epoch s), for the clock time
+        self._total = 0.0
+        self._view = (0.0, 10.0)    # (start, window) of the strips
+        self._span = None           # (start, end) of the stretch drawn
+        self._env = None            # (lo, hi) per pixel column, already in px
+        self._env_key = None
+        self._mode = 'dark'
+        self._drag = None           # grab offset (s) inside the box while dragging
+        self.on_press = None
+        self.on_seek = None
+        self.on_release = None
+        self.on_wheel = None
+        self._reload_timer = QTimer(self)
+        self._reload_timer.setSingleShot(True)
+        self._reload_timer.timeout.connect(self._reload)
+
+    def set_source(self, reader, start_time=None):
+        self._reader = reader
+        names = list(getattr(reader, 'lead_names', []) or [])
+        self._lead = names.index('II') if 'II' in names else (0 if names else None)
+        self._lead_name = names[self._lead] if self._lead is not None else ''
+        self._t0 = start_time
+        self._env = self._env_key = self._span = None
+        self.update()
+
+    def set_theme(self, mode: str):
+        self._mode = mode
+        self.update()
+
+    def set_view(self, start_sec: float, window_sec: float, total_sec: float):
+        """The strips' window moved / changed (from _update_canvases). As a
+        clinical Holter's overview strip: the stretch stays where it is and
+        only the box moves inside it; the stretch moves only when the box
+        would leave it (the time scrollbar, its arrows or the wheel took the
+        window past an edge) -- then just far enough that the box sits at
+        that edge, so it follows the scroll -- and never on its own (a drag
+        released at the end of the strip leaves it in place). A new window
+        length (the time tabs) or the first view centres a stretch of the
+        new length on the box."""
+        self._view = (float(start_sec), max(0.1, float(window_sec)))
+        self._total = max(0.0, float(total_sec))
+        span_len = min(self._total, self._view[1] * self.OVERVIEW_FACTOR)
+        v0, v1 = self._view[0], self._view[0] + self._view[1]
+        new = None
+        if self._span is None or abs((self._span[1] - self._span[0]) - span_len) > 1e-6:
+            new = v0 + self._view[1] / 2.0 - span_len / 2.0
+        elif v0 < self._span[0] - 1e-6:
+            new = v0                                  # box at the left edge
+        elif v1 > self._span[1] + 1e-6:
+            new = v1 - span_len                       # box at the right edge
+        if new is not None:
+            new = max(0.0, min(new, self._total - span_len))
+            self._span = (new, new + span_len)
+            self._reload_timer.start(self._RELOAD_MS)
+        elif self._env_key is not None and self._env_key[-1] != self._source_settings():
+            self._reload_timer.start(self._RELOAD_MS)   # the strips' filter settings changed
+        self.update()
+
+    def _plot_rect(self):
+        return QRect(self._MARGIN_X, 2, max(10, self.width() - 2 * self._MARGIN_X), self.height() - 4)
+
+    def set_filter_source(self, get_canvas):
+        """`get_canvas()`: the Full Disclosure strip of the same lead. Its
+        display filter is run on the stretch shown here, with that strip's
+        own settings (see _filtered), so both show the same wave."""
+        self._filter_source = get_canvas
+
+    def _source_settings(self):
+        """The lead's Full Disclosure strip settings that shape its wave:
+        sampling rate, baseline wander removal on / off and the spans it is
+        bridged across, inverted."""
+        src = None
+        try:
+            src = self._filter_source() if getattr(self, '_filter_source', None) else None
+        except Exception:
+            src = None
+        if src is None:
+            return None
+        spans = tuple((round(float(a), 3), round(float(b), 3))
+                      for a, b in (getattr(src, '_baseline_mask_spans_sec', None) or []))
+        return (float(getattr(src, '_fs', 500.0) or 500.0), bool(getattr(src, '_baseline_filter_on', False)),
+                spans, bool(getattr(src, '_inverted', False)))
+
+    def _filtered(self, x, before, after, start_sec, settings):
+        """`x` through the Full Disclosure strip's own display filter --
+        ECGStripCanvas.set_data on a hidden canvas with the strip's settings:
+        mains (adaptive 50 Hz + 3rd harmonic + notches), the two-stage median
+        baseline wander removal (with its spans), 0.5 Hz high-pass, 3-point
+        median, 25 Hz Gaussian -- with the real samples around the stretch as
+        its padding, as the strip pads with the samples around its page. The
+        same function, so a change to the strip's filter shows here too."""
+        if settings is None:
+            return x
+        fs, bw_on, spans, _inv = settings
+        if getattr(self, '_filter_canvas', None) is None:
+            self._filter_canvas = ECGStripCanvas(None, height=10, show_vertical_lines=False,
+                                                 show_annotations=False, show_rr_numbers=False,
+                                                 draw_background=False)
+        c = self._filter_canvas
+        c._fs = fs
+        c._baseline_filter_on = bw_on
+        c._baseline_mask_spans_sec = list(spans)
+        c.set_data(np.arange(x.size), np.asarray(x, dtype=np.float32), start_sec=start_sec,
+                   context_before=before, context_after=after)
+        out = np.asarray(c._data, dtype=float)
+        return out if out.size == x.size else x
+
+    def _reload(self):
+        """Lead II of the stretch through the Full Disclosure strip's display
+        filter (_filtered) -> per-pixel min / max (the wave drawn)."""
+        if self._reader is None or self._lead is None or self._span is None:
+            return
+        r = self._plot_rect()
+        settings = self._source_settings()
+        key = (round(self._span[0], 3), round(self._span[1], 3), r.width(), r.height(), settings)
+        if key == self._env_key:
+            return
+        before = after = None
+        try:
+            ctx0 = max(0.0, self._span[0] - 2.0)
+            ctx1 = min(self._total or self._span[1], self._span[1] + 2.0)
+            fs_r = float(getattr(self._reader, 'fs', 500) or 500)
+            ctx = self._reader.read_range(ctx0, ctx1)
+            lead_in = int(self._span[0] * fs_r) - int(ctx0 * fs_r)
+            n = int((self._span[1] - self._span[0]) * fs_r)
+            row = np.asarray(ctx[self._lead], dtype=float)
+            if row.size >= lead_in + n > lead_in:
+                x, before, after = row[lead_in:lead_in + n], row[:lead_in], row[lead_in + n:]
+            else:
+                x = np.asarray(self._reader.read_range(self._span[0], self._span[1])[self._lead], dtype=float)
+        except Exception:
+            x = np.zeros(0)
+        if x.size < 4:
+            self._env, self._env_key = None, key
+            self.update()
+            return
+        try:
+            x = self._filtered(x, before, after, self._span[0], settings)
+        except Exception as e:
+            print(f"[Full Disclosure] Overview strip filter: {e}")
+        x = x - float(np.median(x))
+        if settings is not None and settings[3]:
+            x = -x                                  # the strips' Invert
+        cols = r.width()
+        edges = np.linspace(0, x.size, cols + 1).astype(int)
+        edges = np.minimum(edges, x.size - 1)
+        lo = np.minimum.reduceat(x, edges[:-1])
+        hi = np.maximum.reduceat(x, edges[:-1])
+        amp = float(np.percentile(np.abs(x), 99.5)) or 1.0
+        half = r.height() * 0.42
+        scale = half / max(amp, 300.0)      # >= ~0.26 mV of headroom: a flat stretch stays flat
+        mid = r.top() + r.height() / 2.0
+        self._env = (np.clip(mid - hi * scale, r.top(), r.bottom()), np.clip(mid - lo * scale, r.top(), r.bottom()))
+        self._env_key = key
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._span is not None:
+            self._reload_timer.start(self._RELOAD_MS)
+
+    def _sec_to_x(self, sec):
+        r = self._plot_rect()
+        s0, s1 = self._span
+        return r.left() + (sec - s0) / max(1e-9, s1 - s0) * r.width()
+
+    def _x_to_sec(self, x):
+        r = self._plot_rect()
+        s0, s1 = self._span
+        return s0 + (x - r.left()) / max(1, r.width()) * (s1 - s0)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        graph = self._mode == 'graph'
+        p.fillRect(self.rect(), QColor('#FFFFFF' if graph else COL_BLACK))
+        p.setPen(QPen(QColor('#F3A5AF' if graph else '#2A4268'), 1))
+        p.drawRect(self.rect().adjusted(0, 0, -1, -1))
+        r = self._plot_rect()
+        if self._env is not None and self._span is not None:
+            top, bot = self._env
+            p.setPen(QPen(QColor('#1A1A1A' if graph else COL_GREEN), 1))
+            x0 = r.left()
+            for i in range(len(top)):
+                p.drawLine(x0 + i, int(top[i]), x0 + i, int(max(bot[i], top[i] + 1)))
+        if self._span is not None and self._span[1] > self._span[0]:
+            bx0 = self._sec_to_x(self._view[0])
+            bx1 = self._sec_to_x(self._view[0] + self._view[1])
+            box = QRect(int(round(bx0)), 3, max(4, int(round(bx1 - bx0))), self.height() - 7)
+            p.fillRect(box, QColor(230, 74, 94, 40) if graph else QColor(255, 255, 255, 38))
+            p.setPen(QPen(QColor('#E64A5E' if graph else '#3B8EF0'), 1.5))
+            p.drawRect(box)
+        txt = QColor('#990000' if graph else COL_GREEN)
+        p.setPen(txt)
+        f = p.font()
+        f.setPointSize(9)
+        f.setBold(True)
+        p.setFont(f)
+        if self._lead_name:
+            p.drawText(r.left() + 4, 16, self._lead_name)
+        if self._span is not None:
+            if self._t0:
+                stamp = datetime.fromtimestamp(self._t0 + self._span[0]).strftime('%H:%M:%S')
+            else:
+                s = int(self._span[0])
+                stamp = f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+            p.drawText(r.left() + 4, self.height() - 7, stamp)
+        p.end()
+
+    # --- mouse: click / drag the box, wheel -- all through the dialog's scrollbar path
+    def _seek_to(self, start_sec):
+        """The box to `start_sec`, kept inside the stretch shown (a click or
+        drag never moves the stretch itself -- set_view)."""
+        if self.on_seek is None:
+            return
+        lo = self._span[0] if self._span is not None else 0.0
+        hi = (self._span[1] if self._span is not None else self._total) - self._view[1]
+        start_sec = max(lo, min(start_sec, hi))
+        start_sec = max(0.0, min(start_sec, max(0.0, self._total - self._view[1])))
+        self.on_seek(start_sec)
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton or self._span is None:
+            return super().mousePressEvent(event)
+        t = self._x_to_sec(event.pos().x())
+        if self.on_press:
+            self.on_press()
+        if self._view[0] <= t <= self._view[0] + self._view[1]:
+            self._drag = t - self._view[0]          # grabbed the box where it was clicked
+        else:
+            self._drag = self._view[1] / 2.0        # the box centres on the click, then follows
+            self._seek_to(t - self._drag)
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._drag is None or self._span is None:
+            return super().mouseMoveEvent(event)
+        t = self._x_to_sec(event.pos().x())
+        self._seek_to(t - self._drag)
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if self._drag is None:
+            return super().mouseReleaseEvent(event)
+        self._drag = None
+        if self.on_release:
+            self.on_release()       # the stretch stays where it is (set_view)
+        event.accept()
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if delta and self.on_wheel:
+            self.on_wheel(delta / 120.0)
+        event.accept()
+
+
 # The labels a doctor can give a manually marked segment, grouped as the
 # right-click menu shows them (_show_segment_context_menu) and as the
 # label's own arrow menu lists them (_show_relabel_menu). The stored label
@@ -1608,6 +1889,19 @@ class HolterFullDisclosureDialog(QDialog):
         self.time_scrollbar.valueChanged.connect(self._on_scrollbar_moved)
         self.time_scrollbar.sliderPressed.connect(self._on_scrollbar_pressed)
         self.time_scrollbar.sliderReleased.connect(self._on_scrollbar_released)
+
+        # Lead II overview strip above the time scrollbar (LeadOverviewStrip):
+        # its click / drag / wheel go through the scrollbar's own handlers.
+        self._overview_strip = LeadOverviewStrip(self)
+        self._overview_strip.set_source(self._reader, getattr(self._reader, 'start_time', None))
+        self._overview_strip.on_press = self._on_scrollbar_pressed
+        self._overview_strip.on_seek = lambda s: self.time_scrollbar.setValue(int(round(s * 100)))
+        self._overview_strip.on_release = self._on_scrollbar_released
+        self._overview_strip.on_wheel = self._consume_wheel_notches
+        # its wave through the lead II strip's own display filter and settings
+        self._overview_strip.set_filter_source(
+            lambda: next((c for c in self._canvases if getattr(c, 'lead_name', '') == 'II'), None))
+        layout.addWidget(self._overview_strip)
         layout.addWidget(self.time_scrollbar)
 
         bot_bar = QFrame()
@@ -2407,6 +2701,8 @@ class HolterFullDisclosureDialog(QDialog):
             self._vertical_line_overlay.update()
         if hasattr(self, '_segment_overlay') and self._segment_overlay is not None:
             self._segment_overlay.update()
+        if getattr(self, '_overview_strip', None) is not None:
+            self._overview_strip.set_theme(mode)
 
     # ------------------------------------------------------------------
     # Segment context menu + labeling
@@ -3143,36 +3439,23 @@ class HolterFullDisclosureDialog(QDialog):
         # Other options
         add_strip_action = QAction("Add/Print Strip(space)", self)
         menu.addAction(add_strip_action)
-        
-        interval_action = QAction("Interval reanalysis", self)
-        menu.addAction(interval_action)
-        
-        add_afib_action = QAction("Add AFib Evt.", self)
-        menu.addAction(add_afib_action)
-        
-        add_af_action = QAction("Add AF Evt.", self)
-        menu.addAction(add_af_action)
+        # (Interval reanalysis, Add AFib / AF Evt., Set as starting / ending,
+        # equal interval bulkinsert beats: taken out 2026-12-08, the user --
+        # none of them did anything)
         
         menu.addSeparator()
         
-        amplitude_action = QAction("Amplitude Ruler", self)
+        # The two rulers do what the bottom bar's "Measuring Ruler" /
+        # "Parallel Ruler" buttons do (2026-12-08, the user): the same
+        # _set_tool_mode -- the button lights up, picking the active one
+        # again turns it off.
+        amplitude_action = QAction("Measuring Ruler", self)
+        amplitude_action.triggered.connect(lambda _=False: self._set_tool_mode(TOOL_RULER, self.btn_ruler))
         menu.addAction(amplitude_action)
         
         parallel_action = QAction("Parallel Ruler", self)
+        parallel_action.triggered.connect(lambda _=False: self._set_tool_mode(TOOL_CALIPER, self.btn_caliper))
         menu.addAction(parallel_action)
-        
-        menu.addSeparator()
-        
-        set_start_action = QAction("Set as starting", self)
-        menu.addAction(set_start_action)
-        
-        set_end_action = QAction("Set as ending", self)
-        menu.addAction(set_end_action)
-        
-        menu.addSeparator()
-        
-        equal_interval_action = QAction("equal interval bulkinsert beats", self)
-        menu.addAction(equal_interval_action)
         
         menu.addSeparator()
         
@@ -4469,12 +4752,15 @@ class HolterFullDisclosureDialog(QDialog):
         (pqrst_measure.measure_beats), shown only where they can be read for
         the frame's rhythm (pqrst_measure.summarize): '--' for a value that
         is not measurable -- no P in AFib / Flutter / VFib / VT / SVT /
-        Third-degree AV Block, no QRS / QT in VFib, fewer than 75% of the
+        Third-degree AV Block, no QRS / QT in VFib, no QT in Atrial Flutter
+        (the F waves hide the T end), fewer than 75% of the
         beats measured or their spread too wide, a noisy frame or one with
         no heart signal (the same waveform on every lead; QRS is still
         shown there in a Ventricular Tachycardia segment) -- and the PR
         range in Mobitz I. Rhythms are the auto-marked segments in the frame
-        (only once "Auto Arrhythmia Detection" has been clicked). PVC beats
+        (only once "Auto Arrhythmia Detection" has been clicked), and its
+        Atrial Flutter segments, auto or manual, also before the click
+        (auto_segment_edits.rhythm_spans; 2026-12-08). PVC beats
         (ectopic_beats_detector 'V') are left out when >= 2 other beats
         remain, so the values are the dominant beats'. Called on every
         scroll / window change. Display only."""
@@ -4530,6 +4816,21 @@ class HolterFullDisclosureDialog(QDialog):
                         continue
                     if event_start <= end_sec and event_end >= start_sec:
                         rhythms.append(str(event.get('label', event.get('type', '')) or ''))
+            # Atrial Flutter decides the QT (pqrst_measure.NO_QT_RHYTHMS: the
+            # F waves hide the T end -- QT 560 ms read at 15:20:01 of
+            # 2026-11-28_15-04-51) and the PR whether or not the button has
+            # been clicked: it only shows the marks. Auto (the doctor's
+            # changes, less the deleted) and manual segments.
+            try:
+                from .auto_segment_edits import rhythm_spans
+                from .pqrst_measure import NO_QT_RHYTHMS
+                ecgh = getattr(self._engine, 'ecgh_path', None) or getattr(reader, 'path', None)
+                if ecgh:
+                    for s, e, lbl in rhythm_spans(os.path.dirname(os.path.abspath(ecgh)), NO_QT_RHYTHMS):
+                        if s <= end_sec and e >= start_sec:
+                            rhythms.append(lbl)
+            except Exception as e:
+                print(f"[Full Disclosure] Flutter segments for PR/QRS/QT: {e}")
 
             values = summarize(beats, rhythms, status, narrow_qrs_non_ecg=True)
 
@@ -4989,6 +5290,8 @@ class HolterFullDisclosureDialog(QDialog):
         # update_extras (see _process_scroll_update).
         self.lbl_time.setText(f"Time:  {self._engine._sec_to_hms(eff_dur)}")
         self._update_time_and_arrhythmia_labels(start_sec, end_sec)
+        if getattr(self, '_overview_strip', None) is not None:
+            self._overview_strip.set_view(start_sec, self._window_sec, eff_dur)
 
         read_end_sec = min(end_sec, eff_dur)
         
@@ -5674,29 +5977,12 @@ class HolterToolHandlers:
             dialog.exec_()
         else:
             from PyQt5.QtWidgets import QMessageBox
-            message_box = QMessageBox(parent)
-            message_box.setIcon(QMessageBox.Warning)
-            message_box.setWindowTitle("No Data")
-            message_box.setText("No valid replay engine found for Full Disclosure.")
-            message_box.setStyleSheet("""
-                QMessageBox {
-                    background-color: #2b2b2b;
-                }
-                QMessageBox QLabel {
-                    color: white;
-                }
-                QMessageBox QPushButton {
-                    color: white;
-                    background-color: #2b2b2b;
-                    border: 1px solid #555555;
-                    padding: 5px 18px;
-                    min-width: 55px;
-                }
-                QMessageBox QPushButton:hover {
-                    background-color: #444444;
-                }
-            """)
-            message_box.exec_()
+            # the app's message box (panels.holter_hrv.themed_message_box):
+            # this box's own 'QMessageBox QPushButton' style did not reach its
+            # OK under the styled parent
+            from .panels.holter_hrv import themed_message_box
+            themed_message_box(parent, QMessageBox.Warning, "No Data",
+                               "No valid replay engine found for Full Disclosure.")
     
     @staticmethod
     def handle_goto_template(parent):

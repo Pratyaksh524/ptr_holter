@@ -519,8 +519,11 @@ class HolterAFPanel(QWidget):
         if not self._af_rows:
             return
         n = len(self._af_rows)
-        answer = QMessageBox.question(
-            self, "Remove All",
+        # the app's message box (readable Yes / No; the static one took this
+        # panel's stylesheet)
+        from .holter_hrv import themed_message_box
+        answer = themed_message_box(
+            self, QMessageBox.Question, "Remove All",
             f"Remove all {n} AF / Atrial Flutter episode{'s' if n != 1 else ''} of this recording?\n"
             "They can be brought back with \"Analysis Af/AF\".",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)

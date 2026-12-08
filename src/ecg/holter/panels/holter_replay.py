@@ -48,6 +48,7 @@ from ..holter_helpers import (
 
 from ..tool_engine import ECGToolEngine
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas, HolterRRTrendCanvas, HRTrendCanvas
+from .holter_lorenz import FreehandLorenzCanvas
 
 # 6. HOLTER REPLAY PANEL
 from ..ischemia_detection import ST_DEPRESSION, ST_ELEVATION, format_st_summary, format_t_wave_summary
@@ -243,7 +244,7 @@ class HolterReplayPanel(QWidget):
         lorenz_ttl = QLabel("RR Scatter (Lorenz)")
         lorenz_ttl.setStyleSheet(_card_title_style())
         lw_l.addWidget(lorenz_ttl)
-        self._lorenz_canvas = LorenzCanvas(parent=left_wrap)
+        self._lorenz_canvas = FreehandLorenzCanvas(parent=left_wrap)     # free-hand lasso selection (holter_lorenz)
         lw_l.addWidget(self._lorenz_canvas, 3)
         lorenz_filter_row = QHBoxLayout()
         lorenz_filter_row.setSpacing(4)
@@ -802,7 +803,8 @@ class HolterReplayPanel(QWidget):
         )
 
         if not summary and not patient_info:
-            QMessageBox.information(self, "Patient information", "No recording is loaded.")
+            from .holter_hrv import themed_message_box     # readable OK (the static box took the panel's style)
+            themed_message_box(self, QMessageBox.Information, "Patient information", "No recording is loaded.")
             return
 
         session_name = os.path.basename(session_dir) if session_dir else "Current session"
@@ -1496,7 +1498,9 @@ class HolterReplayPanel(QWidget):
         st_depression_str = format_st_summary(st_episodes, ST_DEPRESSION, multiline=True, info=st_info)
 
         return [
-            ("Total NNs", str(total_beats)),
+            # every beat (as OVERVIEW's "Total"); was "Total NNs", but the
+            # count is all beats, not the NN intervals (the HRV tab's NNs)
+            ("Total", str(total_beats)),
             ("AVG HR", f"{avg_hr:.0f} bpm"),
             ("Max HR", f"{max_hr:.0f} bpm"),
             ("Min HR", f"{min_hr:.0f} bpm"),
