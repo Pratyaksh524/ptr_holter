@@ -1397,25 +1397,27 @@ class HolterBeatTemplatePanel(QWidget):
         return None
 
     def _ectopic_beats(self, reader):
-        """ectopic_beats_detector's beats for the recording (the V / S cards),
-        or None while that detection is still running (it then rebuilds the
-        cards when done). A result delivered without a cache entry (the
-        detection failed) is kept for this recording, so the rebuild does not
-        start it again."""
+        """ectopic_beats_detector's beats for the recording (the V / S cards;
+        the doctor's beat labels applied, beat_label_edits), or None while
+        that detection is still running (it then rebuilds the cards when
+        done). A result delivered without a cache entry (the detection
+        failed) is kept for this recording, so the rebuild does not start it
+        again."""
         path = getattr(reader, "path", None) if reader is not None else None
         if not path:
             return None
         try:
-            from ..ectopic_beats_detector import detect_ectopic_beats_async, get_cached_ectopic_beats
+            from ..ectopic_beats_detector import detect_ectopic_beats_async
+            from ..beat_label_edits import apply_beat_edits, edited_cached_beats
         except Exception as e:
             print(f"[Template] PVC / PAC detection unavailable: {e}")
             return None
-        cached = get_cached_ectopic_beats(path)
+        cached = edited_cached_beats(path)
         if cached is not None:
             return cached
         done = getattr(self, "_ectopic_result", None)
         if done is not None and done[0] == path:
-            return done[1]
+            return apply_beat_edits(done[1], os.path.dirname(os.path.abspath(path)))
         if getattr(self, "_ectopic_pending_path", None) != path:
             self._ectopic_pending_path = path
 

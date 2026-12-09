@@ -164,6 +164,7 @@ _DOCTOR_FILES = (
     'manual_segments.json',                  # Full Disclosure: segments marked by hand
     'deleted_auto_segments.json',            # auto segments removed (Full Disclosure, AF ANALYSIS)
     'relabeled_auto_segments.json',          # auto segments given another label (auto_segment_edits)
+    'beat_label_edits.json',                 # detector beats given another label (beat_label_edits, HISTOGRAM tiles)
     'auto_arrhythmia_marking_enabled.json',  # "Auto Arrhythmia Detection" pressed
     'af_tab_removed.json',                   # manual AF removed in AF ANALYSIS (its restore copy)
     'hrv_events.json',                       # HRV Event: periods inserted, rows removed, its Conclusion
@@ -187,7 +188,8 @@ def _json_list_len(path: str) -> int:
 
 def doctor_changes(session_dir: str) -> dict:
     """How many of each change the doctor has saved on the recording:
-    manual beats / segments, auto segments relabelled / removed, "Auto
+    manual beats / segments, auto segments relabelled / removed, detector
+    beats relabelled (HISTOGRAM tiles), "Auto
     Arrhythmia Detection" on, EDIT EVENT labels, the HRV Event table's
     edits (rows removed / periods inserted / Conclusion: hrv_events.json),
     the ST TENDENCY tab's changes (confirmed I / J / K, events removed,
@@ -201,6 +203,7 @@ def doctor_changes(session_dir: str) -> dict:
         'manual_beats': j('manual_beats.json'),
         'manual_segments': j('manual_segments.json'),
         'relabelled': j('relabeled_auto_segments.json'),
+        'beats_relabelled': j('beat_label_edits.json'),
         'removed': j('deleted_auto_segments.json'),
         'auto_detection_on': bool(is_auto_marking_enabled(session_dir)),
         'edit_event_labels': len(load_annotation_rows(session_dir)),

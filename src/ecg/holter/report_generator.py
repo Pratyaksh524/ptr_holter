@@ -821,8 +821,8 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
     path = os.path.join(session_dir or '', 'recording.ecgh')
     if not session_dir or not os.path.exists(path):
         return None
-    from .ectopic_beats_detector import get_cached_ectopic_beats
-    beats = get_cached_ectopic_beats(path)
+    from .beat_label_edits import edited_cached_beats
+    beats = edited_cached_beats(path)       # with the doctor's beat labels (beat_label_edits)
     if beats is None:
         return None
     beats = sorted(beats, key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
@@ -1627,8 +1627,15 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             if os.path.exists(_ecgh):
                 _rd = ECGHFileReader(_ecgh)
                 try:
-                    _ectopic_raw = detect_ectopic_beats(_rd)
+                    # with the doctor's beat labels (beat_label_edits); the
+                    # 'edited' mark carried over to the pattern beats (same
+                    # order), for beat_classes below
+                    from .beat_label_edits import apply_beat_edits
+                    _ectopic_raw = apply_beat_edits(detect_ectopic_beats(_rd), session_dir)
                     _grid_beats = pattern_beats(_ectopic_raw, _grid_metrics)
+                    for _g, _r in zip(_grid_beats, _ectopic_raw):
+                        if _r.get('edited'):
+                            _g['edited'] = True
                     _grid_beats_from_detector = True
                     # the auto segments that detection ran with (cached by it),
                     # whether or not "Auto Arrhythmia Detection" was clicked:

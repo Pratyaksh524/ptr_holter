@@ -41,14 +41,14 @@ from ..holter_helpers import (
     UI_ACCENT, UI_ACCENT_HOVER, UI_BG, UI_BORDER, UI_CARD, UI_MUTED, UI_PANEL, UI_PANEL_ALT,
     UI_SUCCESS, UI_TEXT, UI_WARNING, _class_matches_filter, _find_latest_completed_session,
     _format_system_time, _get_recording_start_end_times, _metrics_duration_sec,
-    _normalize_beat_class, _normalize_patient_info, _resolve_recordings_dir, _sec_to_hms,
+    _normalize_beat_class, _normalize_patient_info, _recording_start_time, _resolve_recordings_dir, _sec_to_hms,
     _style_active_btn, _style_btn, _style_filter_btn, _table_style, _template_filter_key,
     _card_style, _card_title_style, _overview_table_style,
 )
 
 from ..tool_engine import ECGToolEngine
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas, HolterRRTrendCanvas, HRTrendCanvas
-from .holter_lorenz import FreehandLorenzCanvas
+from .holter_lorenz import FreehandLorenzCanvas, RRTrendCanvas
 
 # 6. HOLTER REPLAY PANEL
 from ..ischemia_detection import ST_DEPRESSION, ST_ELEVATION, format_st_summary, format_t_wave_summary
@@ -193,8 +193,9 @@ class HolterReplayPanel(QWidget):
             summary_layout.addWidget(tile, 1)
         layout.addWidget(summary_frame)
 
-        #    HR trend mini-chart (40h-48h of data at a glance)   
-        self._hr_trend_canvas = HolterRRTrendCanvas(title="Heart Rate Trend (full recording)")
+        # the full recording's heart rate (RR / HR buttons) in 1 min chunks
+        # on a 48 h axis (holter_lorenz.RRTrendCanvas)
+        self._hr_trend_canvas = RRTrendCanvas(title="Heart Rate Trend (full recording)")
         self._hr_trend_canvas.setFixedHeight(126)
         layout.addWidget(self._hr_trend_canvas)
         # Keep these as dummy attrs so update_lorenz doesn't crash
@@ -1232,31 +1233,24 @@ class HolterReplayPanel(QWidget):
         else:
             self._lorenz_canvas.set_data([], [])
         if hasattr(self, "_rr_trend_full"):
-            trend_points = [(t, rr) for t, rr, _cls in filtered_points] if len(filtered_points) >= 2 else [(t, rr) for t, rr, _cls in rr_points]
-            if self._rr_mode == "HR":
-                # Keep the trend consistent with the summary card.  Raw RR
-                # data can contain a short, rejected interval (for example
-                # 200 ms -> 300 bpm), while the summary's max HR is based on
-                # cleaned per-beat values. Do not plot those rejected values.
-                valid_hr_max = max(
-                    (float(m.get("hr_max", 0.0) or 0.0) for m in metrics_list),
-                    default=0.0,
-                )
-                hr_points = []
-                for t, rr in trend_points:
-                    if rr <= 0:
-                        continue
-                    hr = 60000.0 / rr
-                    if valid_hr_max <= 0.0 or hr <= valid_hr_max + 0.5:
-                        hr_points.append((t, hr))
-                trend_points = hr_points
-            self._rr_trend_full.set_points(trend_points)
-            # Only update zoom canvas separately if it's a different widget (OVERVIEW panel has two separate canvases;
-            # the REPLAY panel aliases both to the same _hr_trend_canvas -- calling set_points on it twice would
-            # overwrite the full data with the recent subset)
-            if hasattr(self, "_rr_trend_zoom") and self._rr_trend_zoom is not self._rr_trend_full:
-                recent = trend_points[-1200:] if len(trend_points) > 1200 else trend_points
-                self._rr_trend_zoom.set_points(recent)
+            # the trend: the full recording's R-R (heart rate in HR mode, the
+            # canvas's set_mode) in 1 min chunks on a 48 h axis -- every R-R
+            # between two read beats of the saved beats (holter_lorenz.
+            # RRTrendCanvas); the live chunks' R-Rs only while none are saved.
+            # Not the class filter above: a trend is the whole rhythm (until
+            # 2026-12-09 it followed the filter, and in HR mode dropped the
+            # heart rates over the chunks' hr_max). _rr_trend_zoom is this
+            # same canvas here.
+            sd = getattr(self, '_lorenz_session_dir', None)
+            got = None
+            if sd and beat_points is not None:
+                from ..lorenz_beats import saved_beat_classes
+                got = saved_beat_classes(sd)
+            start_epoch = _recording_start_time(sd) if sd else None
+            if got is not None:
+                self._rr_trend_full.set_beats(got[0], got[1], start_epoch)
+            else:
+                self._rr_trend_full.set_points([(t, rr) for t, rr, _cls in rr_points], start_epoch)
         self._update_overview_table(metrics_list, rr_n)
             
     def set_replay_frame(self, data, beat_annotations=None, start_sec=0.0):

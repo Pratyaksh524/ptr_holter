@@ -46,7 +46,6 @@ from ..holter_helpers import (
 )
 
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas
-from .holter_lorenz import LEAD_CELL_EXTRA_PX, lead_strip_cell
 
 # 11. HOLTER HISTOGRAM PANEL
 def _rank_btn_style(active: bool) -> str:
@@ -94,21 +93,52 @@ _HIST_TYPES = OrderedDict([
 
 # The beat filters (the clinical Holter's; 2026-12-08, the user): an
 # interval counts as the class of the beat that ends it (a PVC's coupling
-# interval is a VE interval) -- key -> (name, tooltip); Other = every other
-# label (the detector's Q).
+# interval is a VE interval) -- key -> (name, tooltip). The class is the
+# report's and the Lorenz plots' (lorenz_beats.beat_classes; 2026-12-09, the
+# user: "Common" was the detector's N label, so it also had the AF / AFL,
+# SVT, VT, Artifact and Unidentified beats the report counts apart -- 845 of
+# 2810 were normal beats on 2026-11-28 15:04:51), so a filter's intervals
+# are the report's beats of that class. Other = the beats the report's Total
+# leaves out: unreadable (Q) and the beats of Artifact, Unidentified and
+# Ventricular Fibrillation segments.
 _BEAT_FILTERS = OrderedDict([
-    ("N", ("Common", "Normal (N) beats")),
-    ("S", ("SVE", "Supraventricular ectopic (S) beats")),
-    ("V", ("VE", "Ventricular ectopic (V) beats")),
+    ("N", ("Normal (N)", "Normal beats: sinus rhythm, sinus brady / tachy, AV block, bundle branch block, "
+                         "atrial tachycardia -- not those of AF / AFL, SVT, VT, Artifact or Unidentified "
+                         "segments (the report's N)")),
+    ("S", ("SVE", "Supraventricular ectopic beats: PACs (S) and every beat of an SVT run (the report's SVE)")),
+    ("V", ("VE", "Ventricular ectopic beats: PVCs (V) and every beat of a VT run (the report's VE)")),
     ("P", ("Paced", "Paced (P) beats")),
-    ("O", ("Other", "Beats the detector could not classify (Q: noise, signal not readable)")),
+    ("AF", ("AF / AFL", "The beats of Atrial Fibrillation / Atrial Flutter segments -- a rhythm, not ectopic beats "
+                        "(the report's AF)")),
+    ("O", ("Other", "Not in the report's Total: unreadable beats (Q) and the beats of Artifact, "
+                    "Unidentified and Ventricular Fibrillation segments")),
 ])
-_BEAT_FILTERS_ON = ("N", "S", "V", "P")     # ticked at the start (Other off: the histogram as before)
+_BEAT_FILTERS_ON = ("N", "S", "V", "P", "AF")   # ticked at the start (Other off: the report's Total)
+# a beat class (lorenz_beats) -> its beat filter; the others (X, U, Other) Other
+_FILTER_OF_CLASS = {'N': 'N', 'S': 'S', 'V': 'V', 'P': 'P', 'AF': 'AF'}
+# a detector label -> the class it gives a beat outside the segments
+_CLASS_OF_LABEL = {'N': 'N', 'S': 'S', 'V': 'V', 'P': 'P', 'Q': 'U'}
+# a class a segment gave a beat (not its label's) -> the segment, on the tile
+_SEGMENT_OF_CLASS = {'V': 'VT', 'S': 'SVT', 'AF': 'AF / AFL', 'X': 'Artifact', 'U': 'Unidentified',
+                     'Other': 'VFib'}
+# the files the classes read besides the beats (the auto segments, the
+# doctor's segment labels): when they change the classes are read again
+_SEGMENT_FILES = ("auto_segments_cache.json", "relabeled_auto_segments.json")
 
 
-def _beat_class(label: str) -> str:
-    """The beat filter (_BEAT_FILTERS) of a detector label."""
-    return label if label in ("N", "S", "V", "P") else "O"
+def _files_state(session_dir: str, names) -> Optional[tuple]:
+    """(size, mtime) of each of the recording folder's files `names` (None
+    for a missing one); None without a folder."""
+    if not session_dir:
+        return None
+    out = []
+    for name in names:
+        try:
+            st = os.stat(os.path.join(session_dir, name))
+            out.append((st.st_size, st.st_mtime_ns))
+        except OSError:
+            out.append(None)
+    return tuple(out)
 
 
 def _hist_bin_edges(lo, hi, step):
@@ -374,7 +404,7 @@ class RRHistogramCanvas(QWidget):
 _TILE_COLS = 4
 _TILE_H = 92                    # px, one tile
 _TILE_GAP = 8                   # px between tiles
-_TILE_LEAD = 'II'               # the tiles' lead at the start (the strip under them is Lead II too)
+_TILE_LEAD = 'II'               # the tiles' lead at the start
 # the Lead box (2026-12-08, the user's phase 3): one of the 12, or three one under the other
 _TILE_LEAD_CHOICES = ('I', 'II', 'III', 'aVR', 'aVL', 'aVF', 'V1', 'V2', 'V3', 'V4', 'V5', 'V6', 'II + V1 + V5')
 _TILE_LEAD_SETS = {'II + V1 + V5': ('II', 'V1', 'V5')}
@@ -386,8 +416,10 @@ _TILE_HALF_SEC = (1.5, 6.0)     # a tile shows its beat +- the bar's longest R-R
                                 # so the beat before the one in the middle is on it
 _TILE_PAD_SEC = 2.0             # real samples read around a tile for the display filter
 _TILE_CACHE = 400               # tiles' waves kept
-# the LORENZ / TEMPLATE tabs' class colours; Q (signal not readable) grey
-_BEAT_COLORS = {'N': '#00D215', 'S': '#FF3333', 'V': '#FF9900', 'P': '#00E5FF', 'Q': '#888888'}
+# the LORENZ / TEMPLATE tabs' class colours; Q (signal not readable) grey;
+# AF the AF / AFL filter's (the LORENZ tab's AF gold)
+_BEAT_COLORS = {'N': '#00D215', 'S': '#FF3333', 'V': '#FF9900', 'P': '#00E5FF', 'Q': '#888888',
+                'AF': '#FFD700'}
 _TILE_MARK = '#8C7A1E'          # the beat ticks and the line through the tile's beat (dark yellow)
 _PREMATURITY_NN = 8             # normal R-R intervals a beat's prematurity is measured against
 _SIM_TEMPLATE_BEATS = 80        # normal beats, spread over the recording, the dominant beat is made of
@@ -509,11 +541,13 @@ class BeatTilesCanvas(QWidget):
     tile twice as tall; the strips' display filter, one fixed gain x
     set_gain) -- a dark yellow line through the beat, a tick at every beat
     on it, the QRS of an S / V / P / Q beat in its class colour --, the
-    beat's class top left, its R-R and heart rate at the bottom (60000 /
+    beat's class top left (a label the doctor changed with "(was Q)", the
+    detector's, after it), its R-R and heart rate at the bottom (60000 /
     R-R, whole bpm cut down as Dual mark writes it), the ranking's value top
     right (prematurity / similarity). Only the tiles on screen are read
     (kept, _TILE_CACHE). A click picks a tile (tile_clicked), a double-click
-    asks for its 12 leads (tile_double_clicked); the wheel and the scroll
+    asks for its 12 leads (tile_double_clicked), a right-click for its
+    label menu (tile_menu_requested); the wheel and the scroll
     bar scroll the rows; Left / Right go to the beat before / after, Up /
     Down a row, Page Up / Down a screen (the panel's _rr_step_beat).
     Overlay (set_overlay): the first _OVERLAY_MAX beats one over the other
@@ -522,10 +556,11 @@ class BeatTilesCanvas(QWidget):
 
     tile_clicked = pyqtSignal(int)
     tile_double_clicked = pyqtSignal(int)
+    tile_menu_requested = pyqtSignal(int, QPoint)     # tile, the click's global position
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._items = []                # per tile: {'t', 'rr', 'label', 'value'}
+        self._items = []                # per tile: {'t', 'rr', 'label', 'value', 'orig'}
         self._half = _TILE_HALF_SEC[0]
         self._cur = -1
         self._hover = -1
@@ -564,10 +599,19 @@ class BeatTilesCanvas(QWidget):
         self._beat_lab = list(beat_labels or [])
         self.update()
 
+    def set_labels(self, beat_labels):
+        """The beats' classes again (the doctor changed one; the same beats
+        and times): the ticks' colours, the overlay drawn again."""
+        self._beat_lab = list(beat_labels or [])
+        self._overlay_curves = self._overlay_pix = None
+        self.update()
+
     def set_tiles(self, items, half_sec: float, message: str = ""):
-        """The tiles in order (`items`: 't', 'rr' ms, 'label', 'value' text)
-        and the seconds shown each side of a tile's beat; `message` when
-        there are none."""
+        """The tiles in order (`items`: 't', 'rr' ms, 'label', 'value' text,
+        'orig': the detector's label of a beat the doctor relabelled, 'seg':
+        the segment that gave the beat its class ("VT", "AF / AFL", ...) --
+        both absent when not so) and the seconds shown each side of a tile's
+        beat; `message` when there are none."""
         self._items = list(items)
         self._half = float(half_sec)
         self._message = message
@@ -801,6 +845,14 @@ class BeatTilesCanvas(QWidget):
         lab = str(it.get('label') or '')
         p.setPen(QColor(_BEAT_COLORS.get(lab, UI_TEXT) if lab and lab != 'N' else UI_TEXT))
         p.drawText(QRect(r.left() + 4, r.top() + 3, 40, 14), Qt.AlignLeft | Qt.AlignTop, lab)
+        x = r.left() + 6 + p.fontMetrics().width(lab)
+        p.setPen(QColor(UI_MUTED))
+        if it.get('orig'):              # the doctor's label: the detector's after it
+            was = f"(was {it['orig']})"
+            p.drawText(QRect(x, r.top() + 3, 70, 14), Qt.AlignLeft | Qt.AlignTop, was)
+            x += p.fontMetrics().width(was) + 4
+        if it.get('seg'):               # the segment the beat's class is from (its filter's)
+            p.drawText(QRect(x, r.top() + 3, 110, 14), Qt.AlignLeft | Qt.AlignTop, f"\u00B7 {it['seg']}")
         p.setPen(QColor(UI_TEXT))
         p.drawText(QRect(r.left() + 4, r.bottom() - 16, 90, 14), Qt.AlignLeft | Qt.AlignBottom,
                    f"{rr:.0f} ms" if rr > 0 else "")
@@ -959,6 +1011,14 @@ class BeatTilesCanvas(QWidget):
             k = self._cur if self._overlay else self._tile_at(event.pos())
             if k >= 0:
                 self.tile_double_clicked.emit(k)
+
+    def contextMenuEvent(self, event):
+        # a right-click on a tile (the overlay: the chosen beat): its label menu
+        k = self._cur if self._overlay else self._tile_at(event.pos())
+        if k >= 0:
+            self.setFocus()
+            self.tile_menu_requested.emit(k, event.globalPos())
+        event.accept()
 
     def mouseMoveEvent(self, event):
         k = self._tile_at(event.pos())
@@ -1288,6 +1348,10 @@ class _SearchBeatsDialog(QDialog):
 
 class HolterHistogramPanel(QWidget):
     seek_requested = pyqtSignal(float)
+    # the doctor gave a beat another label (a tile's right-click menu,
+    # beat_label_edits): the main window reads the beats again for the
+    # other tabs and the summary numbers
+    beat_labels_changed = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1301,7 +1365,10 @@ class HolterHistogramPanel(QWidget):
         # the R-R histogram on top (_build_rr_chart)
         self._session_dir = ""
         self._rr_beats_key = None
-        self._rr_beats = None           # detector beats, or None
+        self._rr_raw_beats = None       # detector beats as saved, sorted, or None
+        self._rr_edits_key = None       # the doctor's beat labels' and the segments' files state
+        self._rr_beats = None           # detector beats with the doctor's labels, or None
+        self._rr_classes = []           # per beat of _rr_beats: its class (lorenz_beats.beat_classes)
         self._rr_intervals = []
         self._rr_bin_of = []
         self._rr_sel = None             # (first, last) bin -- the clicked one
@@ -1404,6 +1471,7 @@ class HolterHistogramPanel(QWidget):
         self._tiles = BeatTilesCanvas()
         self._tiles.tile_clicked.connect(self._on_tile_clicked)
         self._tiles.tile_double_clicked.connect(self._on_tile_double_clicked)
+        self._tiles.tile_menu_requested.connect(self._on_tile_menu)
         tiles_lay.addWidget(self._tiles)
         layout.addWidget(tiles_frame, 1)
 
@@ -1437,13 +1505,10 @@ class HolterHistogramPanel(QWidget):
             stats_layout.addWidget(tile, row, col)
             self._hist_stats[key] = v
         layout.addWidget(stats_frame)
-
-        # the Lead II strip (set_replay_frame), in a cell like the LORENZ
-        # tab's lead cells with its lead named on it; the cell keeps the
-        # 60 px the bare strip had
-        self._strip = ECGStripCanvas(height=60 - LEAD_CELL_EXTRA_PX)
-        self._strip_frame = lead_strip_cell(self._strip, "Lead II")
-        layout.addWidget(self._strip_frame)
+        # The Lead II strip under the HRV tiles (Replay's window) is taken
+        # out (2026-12-09, the user), and with it set_replay_frame: the main
+        # window sends Replay's frames only to panels that have it
+        # (_broadcast_replay_frame). Replay still goes to a chosen beat.
         self._set_rank_mode("rri")
 
     # The ranking buttons: what the tiles are sorted by, and its tooltip.
@@ -1639,9 +1704,9 @@ class HolterHistogramPanel(QWidget):
     def _nn_figures(self):
         """The whole recording's time-domain HRV from its NN intervals
         (holter_hrv.hrv_figures, recording_nn), worked out again when the
-        saved beats, the auto segments or the doctor's segment labels change
-        (the NNs leave out the AF / SVT / VT segments' beats); None without
-        saved beats."""
+        saved beats, the auto segments or the doctor's segment or beat labels
+        change (the NNs leave out the AF / SVT / VT segments' beats); None
+        without saved beats."""
         sd = getattr(self, '_session_dir', '') or ''
         if not sd:
             return None
@@ -1657,6 +1722,8 @@ class HolterHistogramPanel(QWidget):
                 stamp += (os.path.getmtime(os.path.join(sd, name)),)
             except OSError:
                 stamp += (None,)
+        from ..beat_label_edits import edits_state
+        stamp += (edits_state(sd),)
         if cached and cached[0] == stamp:
             return cached[1]
         fig = None
@@ -1670,30 +1737,23 @@ class HolterHistogramPanel(QWidget):
         self._nn_fig_cache = (stamp, fig)
         return fig
 
-    def set_replay_frame(self, data):
-        if data is None or data.shape[0] < 1:
-            return
-        N = data.shape[1]
-        x = np.linspace(0, N / 500.0, N) if N > 0 else []
-        if N > 0:
-            # lead II (the rows are in LEAD_NAMES order: I, II, ...), as on
-            # the LORENZ tab's bottom strip (until 2026-12-04 this strip
-            # showed row 0, lead I, without saying so)
-            ch_idx = 1 if data.shape[0] > 1 else 0
-            self._strip.set_data(x, data[ch_idx].copy())
-
     # ------------------------------------------------------------------
     # The histogram on top of the tab, as clinical Holter systems draw it:
     # every R-R interval of the recording -- the PVC / PAC detector's beats,
     # the ones Lorenz and the report use (the live 5 s chunks only while it
     # has none) -- as R-R Interval, RRI Ratio or Heart Rate (_HIST_TYPES,
     # the buttons top left) on a fixed axis, log count axis by default;
-    # only the ticked beat filters' classes (Common / SVE / VE / Paced /
-    # Other, bottom right; 2026-12-08, the user). Click a bar: its beats as
+    # only the ticked beat filters' classes (Normal (N) / SVE / VE / Paced /
+    # AF / AFL / Other, bottom right; 2026-12-08, the user) -- the report's
+    # beat classes (lorenz_beats.beat_classes; 2026-12-09, the user: it was
+    # the detector's label, "Common"). Click a bar: its beats as
     # tiles under it (BeatTilesCanvas) in the ranking's order, "Current:
-    # No.k/N", the strip and Replay on beat k; Prev / Next (Left / Right)
+    # No.k/N", Replay on beat k; Prev / Next (Left / Right)
     # or a click on a tile go through them. Search beats: the beats of an
     # R-R range, classes and time span as the tiles instead (_open_search).
+    # Right-click a tile: the doctor gives its beat another label (N / S /
+    # V / Q, beat_label_edits; 2026-12-09, the user), saved and read by
+    # every tab and the report (_on_tile_menu).
     # Dual mark: the other unit under the axis labels (bpm under R-R, ms
     # under heart rate), as the clinical Holter (2026-12-08, the user; it
     # was two clicks selecting every bin between them).
@@ -1788,48 +1848,79 @@ class HolterHistogramPanel(QWidget):
 
     def _rr_load_beats(self):
         """The detector's beats of the open recording, read once per saved
-        file (ectopic_beats_detector.get_cached_ectopic_beats); None when
-        not analysed or live."""
+        file (ectopic_beats_detector.get_cached_ectopic_beats), with the
+        doctor's beat labels (beat_label_edits), and their classes -- the
+        report's and the Lorenz plots' (lorenz_beats.beat_classes against
+        the auto segments with the doctor's segment labels; the labels'
+        alone when the segments are not saved). Both made again when the
+        beat labels or the segments change, the beats, a search, the
+        similarity and the 12-lead view kept; None when not analysed or
+        live."""
+        from ..beat_label_edits import apply_beat_edits, edits_state
         sd = self._session_dir
         cache = os.path.join(sd, "ectopic_beats_cache.json") if sd else ""
         try:
             key = (sd, os.path.getmtime(cache)) if cache and os.path.exists(cache) else (sd, None)
         except OSError:
             key = (sd, None)
-        if key == self._rr_beats_key:
+        new_file = key != self._rr_beats_key
+        edits = (edits_state(sd), _files_state(sd, _SEGMENT_FILES))
+        if not new_file and edits == self._rr_edits_key:
             return
-        self._rr_beats_key = key
-        self._rr_beats = None
-        self._stop_similarity()
-        self._prem = []
-        self._rr_search = self._search_last = None      # a search's times are its recording's
-        if self._lead12 is not None:
-            self._lead12.close()
-        if key[1] is not None:
+        if new_file:
+            self._rr_beats_key = key
+            self._rr_raw_beats = None
+            self._stop_similarity()
+            self._rr_search = self._search_last = None      # a search's times are its recording's
+            if self._lead12 is not None:
+                self._lead12.close()
+            if key[1] is not None:
+                try:
+                    from ..ectopic_beats_detector import get_cached_ectopic_beats
+                    beats = get_cached_ectopic_beats(os.path.join(sd, "recording.ecgh"))
+                    if beats:
+                        self._rr_raw_beats = sorted(beats, key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
+                except Exception as e:
+                    print(f"[Histogram] Could not read the beats: {e}")
+        self._rr_edits_key = edits
+        self._rr_beats = apply_beat_edits(self._rr_raw_beats, sd) if self._rr_raw_beats else None
+        segments = []
+        if self._rr_beats:
             try:
-                from ..ectopic_beats_detector import get_cached_ectopic_beats
-                beats = get_cached_ectopic_beats(os.path.join(sd, "recording.ecgh"))
-                if beats:
-                    self._rr_beats = sorted(beats, key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
+                from ..auto_segment_edits import edited_segments_for
+                segments = edited_segments_for(os.path.join(sd, "recording.ecgh")) or []
             except Exception as e:
-                print(f"[Histogram] Could not read the beats: {e}")
-        # the tiles' recording and beats; the beats' prematurity
+                print(f"[Histogram] Could not read the auto segments: {e}")
+        from ..lorenz_beats import beat_classes
+        self._rr_classes = beat_classes(self._rr_beats, segments) if self._rr_beats else []
+        # the tiles' recording and beats; the beats' prematurity (it reads
+        # the labels: the normal R-R before a beat). The similarity is not
+        # measured again on a label change: its dominant beat is the median
+        # of 80 normal beats, one label more or less hardly moves it.
         times = [float(b.get('timestamp', 0.0) or 0.0) for b in (self._rr_beats or [])]
         labels = [str(b.get('label', 'N')) for b in (self._rr_beats or [])]
         self._prem = beat_prematurity(times, labels)
-        self._tiles.set_recording(sd, times, labels)
-        if self._rank_mode == "similarity":
-            self._start_similarity()
+        if new_file:
+            self._tiles.set_recording(sd, times, labels)
+            if self._rank_mode == "similarity":
+                self._start_similarity()
+        else:
+            self._tiles.set_labels(labels)
 
     def _rr_build_intervals(self):
         """{'t' (its ending beat, s), 'rr' ms, 'label', 'cls' (its beat
-        filter, _beat_class; '' live), 'beat' (the ending beat's index in the
-        detector's beats), 'ratio' (rr / the R-R before it; None when that
-        one is not an interval here)} of every interval: consecutive
-        detector beats, the first not Q (after a Q beat no beat starts the
+        filter: the ending beat's class's, _FILTER_OF_CLASS; '' live), 'seg'
+        (the segment that gave the beat its class, when not its label: "VT",
+        "AF / AFL", "Artifact", ...; else absent), 'beat' (the ending beat's
+        index in the detector's beats), 'ratio' (rr / the R-R before it;
+        None when that one is not an interval here), 'orig' (the detector's
+        label when the doctor changed the ending beat's; else absent)} of
+        every interval: consecutive detector beats (with the doctor's
+        labels), the first not Q (after a Q beat no beat starts the
         interval); else the live chunks' RR (_build_points; 'beat' None)."""
         out = []
         if self._rr_beats:
+            classes = self._rr_classes
             prev = None                 # the interval before: (its ending beat, its R-R)
             for j in range(1, len(self._rr_beats)):
                 a, b = self._rr_beats[j - 1], self._rr_beats[j]
@@ -1838,8 +1929,14 @@ class HolterHistogramPanel(QWidget):
                 if la == 'Q' or rr <= 0:
                     continue
                 ratio = rr / prev[1] if prev is not None and prev[0] == j - 1 else None
-                out.append({'t': float(b['timestamp']), 'rr': rr, 'label': lb, 'cls': _beat_class(lb),
-                            'beat': j, 'ratio': ratio})
+                c = classes[j] if j < len(classes) else _CLASS_OF_LABEL.get(lb, 'Other')
+                iv = {'t': float(b['timestamp']), 'rr': rr, 'label': lb, 'cls': _FILTER_OF_CLASS.get(c, 'O'),
+                      'beat': j, 'ratio': ratio}
+                if c != _CLASS_OF_LABEL.get(lb, 'Other'):
+                    iv['seg'] = _SEGMENT_OF_CLASS.get(c, c)
+                if b.get('edited'):
+                    iv['orig'] = str(b.get('original_label', ''))
+                out.append(iv)
                 prev = (j, rr)
             return out
         last = None
@@ -1995,7 +2092,7 @@ class HolterHistogramPanel(QWidget):
     def _rr_apply_selection(self, keep_current: bool = False, seek: Optional[bool] = None):
         """The chosen bar's (or the search's) beats in the ranking's order
         (No.1 = the first tile); `keep_current` keeps the beat on screen
-        chosen, else No.1; Replay / the strip go to it when `seek` (default:
+        chosen, else No.1; Replay goes to it when `seek` (default:
         not keeping)."""
         if self._rr_sel is None and self._rr_search is None:
             return
@@ -2038,12 +2135,16 @@ class HolterHistogramPanel(QWidget):
         for i in self._rr_order:
             iv = self._rr_intervals[i]
             longest = max(longest, iv['rr'])
-            items.append({'t': iv['t'], 'rr': iv['rr'], 'label': iv.get('label', ''), 'value': self._value_text(i)})
+            it = {'t': iv['t'], 'rr': iv['rr'], 'label': iv.get('label', ''), 'value': self._value_text(i)}
+            for k in ('orig', 'seg'):
+                if iv.get(k):
+                    it[k] = iv[k]
+            items.append(it)
         half = min(_TILE_HALF_SEC[1], max(_TILE_HALF_SEC[0], longest / 1000.0 + 0.35))
         self._tiles.set_tiles(items, half, empty)
 
     def _on_tile_clicked(self, k: int):
-        """A tile: its beat chosen, Replay and the strip on it."""
+        """A tile: its beat chosen, Replay on it."""
         if 0 <= k < len(self._rr_order):
             self._rr_cur = k
             self._rr_show_current(seek=True)
@@ -2062,6 +2163,73 @@ class HolterHistogramPanel(QWidget):
         self._lead12.raise_()
         self._lead12.activateWindow()
 
+    def _on_tile_menu(self, k: int, global_pos):
+        """A right-click on a tile: its beat chosen (Replay on it) and the
+        labels a doctor can give it (beat_label_edits.LABELS: N / S / V / Q;
+        2026-12-09, the user), the current one ticked, and "Back to the
+        detector's label" when it was changed. None for the live chunks'
+        intervals (no detector beat)."""
+        if not (0 <= k < len(self._rr_order)) or not self._rr_beats or not self._session_dir:
+            return
+        j = self._rr_intervals[self._rr_order[k]].get('beat')
+        if j is None or not (0 <= j < len(self._rr_beats)):
+            return
+        self._rr_cur = k
+        self._rr_show_current(seek=True)
+        from ..beat_label_edits import LABELS
+        beat = self._rr_beats[j]
+        cur = str(beat.get('label', 'N'))
+        orig = str(beat.get('original_label', cur)) if beat.get('edited') else cur
+        t = float(beat.get('timestamp', 0.0) or 0.0)
+        when = _format_system_time(self._session_dir, t)
+        menu = QMenu(self)
+        # the app's menu style (TEMPLATE's card menu)
+        menu.setStyleSheet(f"QMenu {{ background: {UI_PANEL}; color: {UI_TEXT}; border: 1px solid {UI_BORDER}; padding: 6px; }}"
+                           f" QMenu::item {{ padding: 6px 20px 6px 18px; border-radius: 4px; }}"
+                           f" QMenu::item:selected {{ background: #1E3A5F; color: {UI_TEXT}; }}"
+                           f" QMenu::item:disabled {{ color: {UI_MUTED}; }}"
+                           f" QMenu::separator {{ height: 1px; background: {UI_BORDER}; margin: 6px 4px; }}")
+        head = menu.addAction(f"Beat {when}  ·  {cur}" + (f" (was {orig})" if orig != cur else ""))
+        head.setEnabled(False)
+        menu.addSeparator()
+        for lab, name in LABELS.items():
+            act = menu.addAction(f"{lab}    {name}" + ("   ✓" if lab == cur else ""))
+            act.triggered.connect(lambda _c=False, new=lab: self._relabel_beat(j, new))
+        if orig != cur:
+            menu.addSeparator()
+            back = menu.addAction(f"Back to the detector's label ({orig})")
+            back.triggered.connect(lambda _c=False: self._relabel_beat(j, orig))
+        menu.exec_(global_pos)
+
+    def _relabel_beat(self, j: int, new_label: str):
+        """Give detector beat j the label `new_label` (its own label: the
+        change taken back), saved with the recording (beat_label_edits);
+        the histogram, the tiles and the HRV tiles drawn again with it (the
+        beat on screen kept chosen), then the main window told
+        (beat_labels_changed) -- the other tabs and the summary numbers."""
+        if not self._rr_beats or not (0 <= j < len(self._rr_beats)):
+            return
+        beat = self._rr_beats[j]
+        cur = str(beat.get('label', 'N'))
+        if new_label == cur:
+            return
+        orig = str(beat.get('original_label', cur)) if beat.get('edited') else cur
+        t = float(beat.get('timestamp', 0.0) or 0.0)
+        from ..beat_label_edits import set_beat_label
+        if not set_beat_label(self._session_dir, t, orig, new_label):
+            from .holter_hrv import themed_message_box
+            themed_message_box(self, QMessageBox.Warning, "Beat label",
+                               "The new label could not be saved in the recording folder.")
+            return
+        print(f"[Histogram] Beat {_format_system_time(self._session_dir, t)} ({t:.3f} s) "
+              f"relabelled {cur} -> {new_label} (detector: {orig})")
+        self._rr_load_beats()
+        self._fill_stats()
+        self._rr_draw()
+        # the other tabs once this one is drawn (they take ~1 s for 37 min
+        # of recording, ~4 s for 14 h; the main window shows the wait cursor)
+        QTimer.singleShot(0, self.beat_labels_changed.emit)
+
     def _update_twelve_lead(self):
         """The 12-lead view on the chosen beat: its span the tiles' (the
         beat before on it too), the detector's beats there as badges."""
@@ -2075,7 +2243,10 @@ class HolterHistogramPanel(QWidget):
         beats = [(float(bt[j]), bl[j] if j < len(bl) else 'N') for j in range(lo, hi)]
         when = _format_system_time(self._session_dir, t) if self._session_dir else _sec_to_hms(t)
         rr = float(iv['rr'])
-        info = (f"{when}  \u00B7  {iv.get('label') or '-'}  \u00B7  RR {rr:.0f} ms  \u00B7  "
+        was = f" (was {iv['orig']})" if iv.get('orig') else ""
+        if iv.get('seg'):
+            was += f" \u00B7 {iv['seg']}"
+        info = (f"{when}  \u00B7  {iv.get('label') or '-'}{was}  \u00B7  RR {rr:.0f} ms  \u00B7  "
                 f"{int(60000.0 / rr + 1e-9) if rr > 0 else 0} bpm  \u00B7  No.{self._rr_cur + 1}/{len(self._rr_order)}")
         dlg.show_beat(os.path.join(self._session_dir, "recording.ecgh"), t, half, beats, info)
 
@@ -2108,7 +2279,7 @@ class HolterHistogramPanel(QWidget):
             self._update_twelve_lead()
         iv = self._rr_intervals[self._rr_order[self._rr_cur]]
         if seek and iv['t'] > 0:
-            self.seek_requested.emit(iv['t'])     # Replay and the strip, centred on it
+            self.seek_requested.emit(iv['t'])     # Replay, centred on it
 
     def _rr_update_head(self):
         parts = [f"Histogram Type: {_HIST_TYPES[self._hist_type][0]}"]
@@ -2126,5 +2297,9 @@ class HolterHistogramPanel(QWidget):
             iv = self._rr_intervals[self._rr_order[self._rr_cur]]
             when = _format_system_time(self._session_dir, iv['t']) if self._session_dir else _sec_to_hms(iv['t'])
             cls = f"  {iv['label']}" if iv.get('label') else ""
+            if iv.get('orig'):
+                cls += f" (was {iv['orig']})"
+            if iv.get('seg'):
+                cls += f" \u00B7 {iv['seg']}"
             ratio = f"  |  ratio {iv['ratio']:.2f}" if self._hist_type == "ratio" and iv.get('ratio') else ""
             self._rr_info.setText(f"No.{self._rr_cur + 1}/{len(self._rr_order)}  |  {when}{cls}  |  RR {iv['rr']:.0f} ms{ratio}")

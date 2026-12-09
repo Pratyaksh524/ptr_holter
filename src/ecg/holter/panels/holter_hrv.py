@@ -6,7 +6,7 @@
          TRIIDX, pNN50, Status; Insert / Reset / Remove under it;
   right: the selected period's NN histogram (0-2.0 s), its figures (NNs,
          Mean NN, TRIIDX, SDNN, SDANN, SDNNIDX, rMSSD, pNN50) and the
-         Conclusion box with Save as template (saves the Conclusion for the
+         Conclusion box with Save as conclusion (saves the Conclusion for the
          report).
 
 HRV-FD (the side button under HRV-TD): Entire (and inserted periods) with
@@ -33,12 +33,13 @@ The doctor's inserted periods, removed rows and Conclusion are kept in the
 recording's folder (hrv_events.json) -- a doctor change: Reanalysis moves it
 away with the others (recording_analysis._DOCTOR_FILES), so the recording
 analysed again shows the default rows. The Conclusion is saved as it is
-typed and by Save as template; the report prints it under the charts of its
-HRV SUMMARY REPORT page (load_hrv_conclusion). Until 2026-12-07 Save as
-template asked a name and kept the text as a template for every recording
-(hrv_conclusion_templates.json in the app's data folder) and Quote
-templates put one in; the user took Quote templates out, so Save as
-template saves this recording's Conclusion (that file is no longer read).
+typed and by Save as conclusion ("Save as template" until 2026-12-09, the
+user); the report prints it under the charts of its HRV SUMMARY REPORT page
+(load_hrv_conclusion). Until 2026-12-07 the button asked a name and kept the
+text as a template for every recording (hrv_conclusion_templates.json in the
+app's data folder) and Quote templates put one in; the user took Quote
+templates out, so the button saves this recording's Conclusion (that file is
+no longer read).
 """
 
 from __future__ import annotations
@@ -381,14 +382,15 @@ def not_sinus_spans(path: str) -> Optional[list]:
 
 def recording_nn(path: str) -> Optional[Dict[str, np.ndarray]]:
     """NN intervals of the recording at `path` (its .ecgh) from the saved
-    PVC / PAC beats, the beats of its AF / Flutter / SVT / VT / VFib / 3rd
+    PVC / PAC beats with the doctor's beat labels (beat_label_edits), the
+    beats of its AF / Flutter / SVT / VT / VFib / 3rd
     degree AV block segments left out (not_sinus_spans; all beats judged by their label when
     the segments are not saved); None when the beats are not saved for the
     current file and code (the recording not analysed, a live recording).
     Every HRV figure of the software comes from here."""
     try:
-        from ..ectopic_beats_detector import get_cached_ectopic_beats
-        beats = get_cached_ectopic_beats(path)
+        from ..beat_label_edits import edited_cached_beats
+        beats = edited_cached_beats(path)
     except Exception:
         return None
     if not beats:
@@ -1100,9 +1102,10 @@ class HolterHRVPanel(QWidget):
         tbtn = QVBoxLayout()
         tbtn.setSpacing(8)
         tbtn.addStretch(1)
-        # Save as template: the Conclusion saved for the report's HRV SUMMARY
-        # REPORT page ("Quote templates" taken out, 2026-12-07)
-        self._btn_save_tpl = QPushButton("Save as template")
+        # Save as conclusion: the Conclusion saved for the report's HRV SUMMARY
+        # REPORT page ("Quote templates" taken out, 2026-12-07; "Save as
+        # template" until 2026-12-09, the user)
+        self._btn_save_tpl = QPushButton("Save as conclusion")
         self._btn_save_tpl.setStyleSheet(_style_btn())
         self._btn_save_tpl.setCursor(Qt.PointingHandCursor)
         self._btn_save_tpl.setToolTip("Save the conclusion -- the report prints it on its HRV Summary page")
@@ -1572,23 +1575,23 @@ class HolterHRVPanel(QWidget):
 
     # -- Conclusion -> the report ---------------------------------------------
     def _on_save_template(self):
-        """Save as template: the Conclusion saved now (hrv_events.json, as
+        """Save as conclusion: the Conclusion saved now (hrv_events.json, as
         typing saves it after a moment) -- the report prints it on its HRV
         SUMMARY REPORT page (load_hrv_conclusion)."""
         text = self._conclusion_edit.toPlainText()
         if not text.strip():
-            _message(self, "Save as template", "Write the conclusion first.")
+            _message(self, "Save as conclusion", "Write the conclusion first.")
             return
         if not self._session_dir:
-            _message(self, "Save as template", "Open a recording first.")
+            _message(self, "Save as conclusion", "Open a recording first.")
             return
         self._save_timer.stop()
         self._conclusion = text
         if self._save_events():
-            _message(self, "Save as template",
+            _message(self, "Save as conclusion",
                      "Conclusion saved. The report prints it on the HRV Summary page.")
         else:
-            _message(self, "Save as template", f"Could not save the conclusion ({_EVENTS_FILE}).",
+            _message(self, "Save as conclusion", f"Could not save the conclusion ({_EVENTS_FILE}).",
                      QMessageBox.Warning)
 
     # -- the recording's own HRV edits ----------------------------------------
