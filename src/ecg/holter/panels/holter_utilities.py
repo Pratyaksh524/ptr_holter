@@ -80,7 +80,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from PyQt5.QtCore import QPointF, QRectF, QSize, QTimer, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PyQt5.QtGui import QBrush, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QAbstractItemView, QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
     QPlainTextEdit, QPushButton,
@@ -91,7 +91,7 @@ from ..holter_helpers import (
     UI_ACCENT, UI_BG, UI_BORDER, UI_MUTED, UI_PANEL, UI_PANEL_ALT, UI_TEXT, _card_style, _card_title_style,
     _format_system_time, _recording_start_time, _sec_to_hms, _style_btn, _table_style,
 )
-from ..theme import COL_BLACK, COL_GREEN, COL_GRID_MAJOR, COL_GRID_MINOR, COL_YELLOW
+from ..theme import COL_GREEN, COL_YELLOW
 from .holter_st import _TrendProgressDialog
 
 # (button text, icon kind, page title) -- top to bottom; the text breaks
@@ -456,12 +456,31 @@ def _fmt_dur(sec: float) -> str:
 # ---------------------------------------------------------------------------
 # Sleep Apnea page canvases
 # ---------------------------------------------------------------------------
+# The look of the UTILITIES charts, both pages (2026-12-09, the user, after
+# the clinical Holter's screens: "take only UI and color reference and style
+# reference, baaki jo logics hai vo intact"): black charts, dashed / dotted
+# grey grid lines, the RR bars of sinus beats a clinical green (the
+# module's green a little darker; the user, the same day: the earlier green
+# was right, not the clinical Holter's yellow) and of the other beats white,
+# the shown ECG window grey with a cyan outline, the ECG strip's head line
+# yellow, the QT histograms' bars steel blue, the heart rate's plot framed
+# cyan. What is drawn, where, and what a click does are as before.
+# Was: the module's #2B2B2B charts (theme.COL_BLACK), #00FF00 RR bars, a
+# cyan window, grey histogram bars.
 _SA_CANVAS_FONT = ("Segoe UI", 8)
-_SA_AXIS_COLOR = "#B0BEC5"
-_SA_OTHER_BEAT = "#9AAECB"       # bars of beats that are not sinus N
-_SA_EVENT_FILL = QColor(47, 128, 237, 70)     # UI_ACCENT, translucent
-_SA_WINDOW_FILL = QColor(0, 229, 255, 40)     # the shown ECG window
-_SA_WINDOW_LINE = "#00E5FF"
+_UT_BG = "#000000"                      # the charts' background
+_UT_TEXT = "#FFFFFF"                    # titles, lead and row names
+_SA_AXIS_COLOR = "#C3CBD6"              # axis numbers, axis lines and ticks
+_UT_GRID = QColor(128, 128, 128, 120)   # dashed / dotted grid lines
+_UT_GRID_FAINT = QColor(128, 128, 128, 60)
+_UT_FRAME = QColor(88, 88, 88)          # a plot's frame
+_UT_CYAN = "#00C8D7"                    # the shown window's outline, the heart rate's frame, the QT cursor
+_SA_N_BEAT = "#00CC00"                  # bars of sinus N beats (theme.COL_GREEN #00FF00 a little darker)
+_SA_OTHER_BEAT = "#E0E0E0"              # bars of beats that are not sinus N
+_SA_EVENT_FILL = QColor(47, 128, 237, 80)     # UI_ACCENT, translucent
+_SA_WINDOW_FILL = QColor(255, 255, 255, 40)   # the shown ECG window
+_SA_WINDOW_LINE = _UT_CYAN
+_SA_ECG_GRID = ("#242424", "#3A3A3A")   # the ECG strip's 1 mm / 5 mm lines
 
 
 def _time_axis_labels(start_epoch: Optional[float], duration: float):
@@ -507,7 +526,7 @@ class _SaHrTrendCanvas(QWidget):
         self._page = (0.0, 0.0)
         self.setFixedHeight(130)
         self.setCursor(Qt.PointingHandCursor)
-        self.setStyleSheet(f"background:{COL_BLACK};border:none;")
+        self.setStyleSheet(f"background:{_UT_BG};border:none;")
 
     def set_data(self, hr: np.ndarray, events: List[dict], start_epoch: Optional[float]):
         self._hr = np.asarray(hr, dtype=float)
@@ -532,9 +551,10 @@ class _SaHrTrendCanvas(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(COL_BLACK))
+        p.fillRect(self.rect(), QColor(_UT_BG))
         r = self._plot_rect()
         p.setFont(QFont(*_SA_CANVAS_FONT))
+        fm = p.fontMetrics()
         n = self._hr.size
         dur = float(max(1, n - 1))
 
@@ -544,14 +564,21 @@ class _SaHrTrendCanvas(QWidget):
         def py(bpm):
             return r.bottom() - (bpm / 200.0) * r.height()
 
+        # the bpm axis: dashed lines every 50 bpm, 0 / 100 / 200 ticked, "bpm"
+        # under the 200 (as the clinical Holter's)
+        p.setPen(QPen(_UT_GRID, 1, Qt.DashLine))
+        for bpm in (50, 100, 150, 200):
+            y = int(py(bpm))
+            p.drawLine(r.left() + 1, y, r.right(), y)
         p.setPen(QPen(QColor(_SA_AXIS_COLOR), 1))
-        p.drawText(2, 10, "bpm")
         for bpm in (0, 100, 200):
             y = int(py(bpm))
-            p.setPen(QPen(QColor(255, 255, 255, 22), 1))
-            p.drawLine(r.left(), y, r.right(), y)
-            p.setPen(QPen(QColor(_SA_AXIS_COLOR), 1))
-            p.drawText(4, y + 4, f"{bpm}")
+            p.drawLine(r.left() - 4, y, r.left(), y)
+            p.drawText(r.left() - 7 - fm.horizontalAdvance(f"{bpm}"), y + 4, f"{bpm}")
+        p.drawText(r.left() - 7 - fm.horizontalAdvance("bpm"), int(py(200)) + 15, "bpm")
+        p.drawLine(r.left(), r.bottom(), r.right(), r.bottom())
+        p.setPen(QPen(QColor(_UT_CYAN), 1))
+        p.drawLine(r.left(), r.top(), r.left(), r.bottom())
         if n < 2:
             p.setPen(QPen(QColor(UI_MUTED)))
             p.drawText(r, Qt.AlignCenter, "No analysed beats")
@@ -559,14 +586,18 @@ class _SaHrTrendCanvas(QWidget):
             return
         for sec, label in _time_axis_labels(self._start_epoch, dur):
             x = int(px(sec))
-            p.setPen(QPen(QColor(255, 255, 255, 22), 1))
-            p.drawLine(x, r.top(), x, r.bottom())
+            p.setPen(QPen(_UT_GRID_FAINT, 1, Qt.DotLine))
+            p.drawLine(x, r.top(), x, r.bottom() - 1)
             p.setPen(QPen(QColor(_SA_AXIS_COLOR), 1))
-            p.drawText(x - 14, r.bottom() + 14, label)
-        # the shown page
+            p.drawLine(x, r.bottom(), x, r.bottom() + 4)
+            p.drawText(int(x - fm.horizontalAdvance(label) / 2), r.bottom() + 16, label)
+        # the shown page: grey, outlined cyan
         a, b = self._page
         if b > a:
-            p.fillRect(QRectF(px(a), r.top(), max(2.0, px(b) - px(a)), r.height()), _SA_WINDOW_FILL)
+            win = QRectF(px(a), r.top(), max(2.0, px(b) - px(a)), r.height() - 1)
+            p.fillRect(win, _SA_WINDOW_FILL)
+            p.setPen(QPen(QColor(_SA_WINDOW_LINE), 1))
+            p.drawRect(win)             # its line round the fill, the bottom one on the axis
         # the rate: per pixel column its min - max
         cols = max(1, r.width())
         edges = np.linspace(0, n, cols + 1).astype(int)
@@ -578,21 +609,17 @@ class _SaHrTrendCanvas(QWidget):
             lo, hi = float(np.nanmin(seg)), float(np.nanmax(seg))
             x = r.left() + i
             p.drawLine(x, int(py(min(200.0, hi))), x, int(py(max(0.0, lo))))
-        # events
-        p.setPen(QPen(QColor(UI_ACCENT), 1))
+        # events: a bar along the top
         for ev in self._events:
             x0, x1 = int(px(ev['start'])), int(px(ev['end']))
-            p.drawLine(x0, r.top() + 1, max(x0 + 1, x1), r.top() + 1)
-            p.drawLine(x0, r.top() + 2, max(x0 + 1, x1), r.top() + 2)
-        p.setPen(QPen(QColor(_SA_AXIS_COLOR), 1))
-        p.drawRect(r)
+            p.fillRect(x0, r.top() + 1, max(2, x1 - x0), 3, QColor(UI_ACCENT))
         p.end()
 
 
 class _SaRrRowsCanvas(QWidget):
     """Four rows of 5 min of RR bars (0 - 2000 ms): sinus N beats green, the
-    other beats grey; the events shaded; the shown ECG window outlined. A
-    click moves the ECG window; the wheel pages."""
+    other beats white; the events shaded; the shown ECG window grey, outlined
+    cyan. A click moves the ECG window; the wheel pages."""
     clicked = pyqtSignal(float)
     paged = pyqtSignal(float)
     ROWS = 4
@@ -610,7 +637,7 @@ class _SaRrRowsCanvas(QWidget):
         self._selected: Optional[dict] = None
         self.setMinimumHeight(4 * 70)
         self.setCursor(Qt.PointingHandCursor)
-        self.setStyleSheet(f"background:{COL_BLACK};border:none;")
+        self.setStyleSheet(f"background:{_UT_BG};border:none;")
 
     def set_data(self, times: np.ndarray, classes: List[str], events: List[dict], session_dir: str,
                  duration: float):
@@ -664,8 +691,9 @@ class _SaRrRowsCanvas(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(COL_BLACK))
+        p.fillRect(self.rect(), QColor(_UT_BG))
         p.setFont(QFont(*_SA_CANVAS_FONT))
+        fm = p.fontMetrics()
         t = self._times
         for i in range(self.ROWS):
             r = self._row_rect(i)
@@ -693,19 +721,24 @@ class _SaRrRowsCanvas(QWidget):
                 p.fillRect(QRectF(x0, r.top(), max(2.0, x1 - x0), r.height()), _SA_WINDOW_FILL)
                 p.setPen(QPen(QColor(_SA_WINDOW_LINE), 1))
                 p.drawRect(QRectF(x0, r.top(), max(2.0, x1 - x0), r.height()))
-            # grid and axis
+            # grid and axis: dashed lines at 500 / 1000 / 1500 ms, a dotted
+            # line and a tick under the row each minute
             for ms in (500, 1000, 1500):
                 y = int(py(ms))
-                p.setPen(QPen(QColor(255, 255, 255, 30), 1, Qt.DashLine))
+                p.setPen(QPen(_UT_GRID, 1, Qt.DashLine))
                 p.drawLine(int(r.left()), y, int(r.right()), y)
                 p.setPen(QPen(QColor(_SA_AXIS_COLOR), 1))
-                p.drawText(int(r.left()) - 30, y + 4, f"{ms}")
+                p.drawLine(int(r.left()) - 4, y, int(r.left()), y)
+                p.drawText(int(r.left()) - 7 - fm.horizontalAdvance(f"{ms}"), y + 4, f"{ms}")
             for k in range(1, 5):
                 x = int(px(t0 + k * 60.0))
-                p.setPen(QPen(QColor(255, 255, 255, 18), 1))
+                p.setPen(QPen(_UT_GRID_FAINT, 1, Qt.DotLine))
                 p.drawLine(x, int(r.top()), x, int(r.bottom()))
-            p.setPen(QPen(QColor(_SA_AXIS_COLOR), 1))
+                p.setPen(QPen(QColor(_SA_AXIS_COLOR), 1))
+                p.drawLine(x, int(r.bottom()), x, int(r.bottom()) + 3)
+            p.setPen(QPen(_UT_FRAME, 1))
             p.drawRect(r)
+            p.setPen(QPen(QColor(_UT_TEXT), 1))
             label = _format_system_time(self._session_dir, t0) if self._session_dir else _sec_to_hms(t0)
             p.drawText(2, int(r.top()) - 2, label)
             if t0 >= self._duration:
@@ -715,7 +748,7 @@ class _SaRrRowsCanvas(QWidget):
             hi = int(np.searchsorted(t, t1))
             if lo < 1:
                 lo = 1
-            pen_n = QPen(QColor(COL_GREEN), 1)
+            pen_n = QPen(QColor(_SA_N_BEAT), 1)
             pen_o = QPen(QColor(_SA_OTHER_BEAT), 1)
             for k in range(lo, min(hi, t.size)):
                 rr_ms = (t[k] - t[k - 1]) * 1000.0
@@ -727,8 +760,9 @@ class _SaRrRowsCanvas(QWidget):
 
 class _SaEcgCanvas(QWidget):
     """A 10 s strip of all 12 leads at 25 mm/s, 10 mm/mV on the strips' grid,
-    the beats labelled over the first lead with their class and HR / RR
-    (as the clinical Holter's)."""
+    the beats labelled over the first lead with their class and HR / RR; over
+    it in yellow the strip's day, date and system time left and the speed /
+    gain right (as the clinical Holter's)."""
     LEAD_H = 56
     HEAD_H = 44          # time / scale line, then the beat label (class, HR, RR)
     STRIP_SEC = 10.0
@@ -741,53 +775,54 @@ class _SaEcgCanvas(QWidget):
         self._beats: List[Tuple[float, str, Optional[float]]] = []   # (t, class letter, RR ms)
         self._names: List[str] = []
         self._session_dir = ""
+        self._when = ""         # 'D1 2026-10-29 16:55:28' of the strip's start
         self.setFixedHeight(self.HEAD_H + 12 * self.LEAD_H + 6)
-        self.setStyleSheet(f"background:{COL_BLACK};border:none;")
+        self.setStyleSheet(f"background:{_UT_BG};border:none;")
 
     def set_strip(self, data: Optional[np.ndarray], fs: float, start: float, names: List[str],
                   beats: List[Tuple[float, str, Optional[float]]], session_dir: str):
         self._data, self._fs, self._start, self._names, self._beats = data, float(fs), float(start), list(names), list(beats)
         self._session_dir = session_dir
+        self._when = _day_time(session_dir, self._start, with_date=True) if data is not None else ""
         self.update()
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(COL_BLACK))
+        p.fillRect(self.rect(), QColor(_UT_BG))
         w = self.width()
         left = 34
         plot_w = max(1, w - left - 6)
         px_per_mm = plot_w / (self.STRIP_SEC * 25.0)
         top = self.HEAD_H
         # the grid: 1 mm minor, 5 mm major
-        p.setPen(QPen(QColor(COL_GRID_MINOR), 1))
+        minor, major = _SA_ECG_GRID
         x = left
         k = 0
         while x <= w - 6:
-            p.setPen(QPen(QColor(COL_GRID_MAJOR if k % 5 == 0 else COL_GRID_MINOR), 1))
+            p.setPen(QPen(QColor(major if k % 5 == 0 else minor), 1))
             p.drawLine(int(x), top, int(x), self.height() - 6)
             x += px_per_mm
             k += 1
         y = top
         k = 0
         while y <= self.height() - 6:
-            p.setPen(QPen(QColor(COL_GRID_MAJOR if k % 5 == 0 else COL_GRID_MINOR), 1))
+            p.setPen(QPen(QColor(major if k % 5 == 0 else minor), 1))
             p.drawLine(left, int(y), w - 6, int(y))
             y += px_per_mm
             k += 1
         p.setFont(QFont(*_SA_CANVAS_FONT))
+        fm = p.fontMetrics()
         p.setPen(QPen(QColor(COL_YELLOW), 1))
-        if self._data is not None:
-            when = _format_system_time(self._session_dir, self._start) if self._session_dir else _sec_to_hms(self._start)
-            p.drawText(left, 11, when)
-        p.setPen(QPen(QColor(UI_TEXT), 1))
-        p.drawText(w - 96, 11, "25mm/s 10mm/mV")
+        if self._when:
+            p.drawText(left, 11, self._when)
+        scale = "25mm/s 10mm/mV"
+        p.drawText(w - 6 - fm.horizontalAdvance(scale), 11, scale)
         if self._data is None or self._data.size == 0:
             p.setPen(QPen(QColor(UI_MUTED)))
             p.drawText(self.rect(), Qt.AlignCenter, "Click a point on the RR rows or an event to see its ECG")
             p.end()
             return
         # beat labels over the first lead: class, HR / RR under it
-        fm = p.fontMetrics()
         for t, cls, rr in self._beats:
             x = left + (t - self._start) * 25.0 * px_per_mm
             if x < left or x > w - 6:
@@ -806,7 +841,7 @@ class _SaEcgCanvas(QWidget):
         mm_px = px_per_mm * 10.0          # 10 mm per mV
         for i in range(min(12, self._data.shape[0])):
             base = top + i * self.LEAD_H + self.LEAD_H * 0.6
-            p.setPen(QPen(QColor(COL_GREEN), 1))
+            p.setPen(QPen(QColor(_UT_TEXT), 1))
             p.drawText(2, int(base), self._names[i] if i < len(self._names) else f"L{i + 1}")
             ys = base - self._data[i] * mm_px
             path = QPainterPath()
@@ -814,8 +849,10 @@ class _SaEcgCanvas(QWidget):
             step = max(1, n // (plot_w * 2))
             for k in range(step, n, step):
                 path.lineTo(xs[k], float(ys[k]))
-            p.setPen(QPen(QColor(COL_GREEN), 0.8))
+            p.setRenderHint(QPainter.Antialiasing, True)        # a smooth trace
+            p.setPen(QPen(QColor(COL_GREEN), 1.0))
             p.drawPath(path)
+            p.setRenderHint(QPainter.Antialiasing, False)
         p.end()
 
 
@@ -871,7 +908,7 @@ class _SleepApneaPage(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setStyleSheet(f"QScrollArea{{background:{COL_BLACK};border:1px solid {UI_BORDER};}}")
+        scroll.setStyleSheet(f"QScrollArea{{background:{_UT_BG};border:1px solid {UI_BORDER};}}")
         self._ecg_canvas = _SaEcgCanvas()
         scroll.setWidget(self._ecg_canvas)
         scroll.setMinimumHeight(160)
@@ -1175,9 +1212,16 @@ class _SleepApneaPage(QWidget):
 # QTD_HIST, QT_LIMITS / QTD_NORMAL / QTD_LIMITS, share_rows) -- the report's
 # QT REPORT page uses the same
 _QT_HR_BANDS = (("All", None, None), ("< 60 bpm", None, 60.0), ("60~100 bpm", 60.0, 100.0), ("> 100 bpm", 100.0, None))
-_QT_BAR = QColor(122, 122, 122)          # as the Histogram tab's bars
+# the look (2026-12-09, the user: the clinical Holter's colours, see _UT_BG):
+# steel blue bars, lighter at the top, edged dark blue (were grey, as the
+# Histogram tab's); the trend's heart rate plot dark grey framed cyan
+_QT_BAR = ("#5F89B6", "#3B5D85")        # the bars' fill, top to bottom
+_QT_BAR_EDGE = "#27348F"
 _QT_TRACE = COL_YELLOW
-_QT_CURSOR = "#00E5FF"
+_QT_CURSOR = _UT_CYAN
+_QT_HR_ROW_BG = "#262626"
+_QT_FIG_STYLE = (f"QLabel{{color:{_UT_TEXT};font-size:11px;background:{_UT_BG};"
+                 f"border:1px solid #5A6270;border-radius:8px;padding:6px 12px;}}")
 
 
 def _combo_style() -> str:
@@ -1188,19 +1232,22 @@ def _combo_style() -> str:
             f"selection-background-color:#1E3A5F;selection-color:{UI_TEXT};outline:0;}}")
 
 
-def _day_time(session_dir: str, sec: float) -> str:
-    """'D1 11:44:00': the recording's day number and the system time."""
+def _day_time(session_dir: str, sec: float, with_date: bool = False) -> str:
+    """'D1 11:44:00': the recording's day number and the system time
+    ('D1 2026-09-28 11:44:00' with the date: the Sleep Apnea ECG strip's head
+    line, as the clinical Holter's)."""
     start = _recording_start_time(session_dir) if session_dir else None
     if not start:
         return _sec_to_hms(sec)
     d0 = datetime.fromtimestamp(start).date()
     d = datetime.fromtimestamp(start + sec)
-    return f"D{(d.date() - d0).days + 1} {d.strftime('%H:%M:%S')}"
+    return f"D{(d.date() - d0).days + 1} {d.strftime('%Y-%m-%d %H:%M:%S' if with_date else '%H:%M:%S')}"
 
 
 class _QtHistCanvas(QWidget):
     """One histogram: the count of frames per bin, the count over each bar,
-    the bin edges under it ("lo-" / "hi+" at the ends), dashed count lines."""
+    the bin edges under it ("lo-" / "hi+" at the ends), dashed count lines,
+    the count axis ticked."""
 
     def __init__(self, title: str, spec: Tuple[float, float, int], parent=None):
         super().__init__(parent)
@@ -1208,7 +1255,7 @@ class _QtHistCanvas(QWidget):
         self._spec = spec
         self._counts = [0] * spec[2]
         self.setMinimumHeight(150)
-        self.setStyleSheet(f"background:{COL_BLACK};border:none;")
+        self.setStyleSheet(f"background:{_UT_BG};border:none;")
 
     def set_values(self, values):
         from ..qt_dispersion import hist_counts
@@ -1221,33 +1268,50 @@ class _QtHistCanvas(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(COL_BLACK))
-        p.setFont(QFont(*_SA_CANVAS_FONT))
-        fm = p.fontMetrics()
+        p.fillRect(self.rect(), QColor(_UT_BG))
+        font = QFont(*_SA_CANVAS_FONT)
+        title_font = QFont(font)
+        title_font.setBold(True)
+        p.setFont(title_font)
         r = self.rect().adjusted(40, 20, -14, -20)
-        p.setPen(QPen(QColor(UI_TEXT), 1))
+        p.setPen(QPen(QColor(_UT_TEXT), 1))
         p.drawText(self.rect().adjusted(0, 3, 0, 0), Qt.AlignHCenter | Qt.AlignTop, self._title)
+        p.setFont(font)
+        fm = p.fontMetrics()
         lo, step, n = self._spec
         top = max(self._counts) if self._counts else 0
-        # count axis: 4 steps of a round size
+        # count axis: 4 steps of a round size, ticked
         unit = next((u for u in (1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000)
                      if top <= 4 * u), 25000)
         y_max = 4 * unit
         for k in range(5):
             y = int(r.bottom() - k / 4.0 * r.height())
-            p.setPen(QPen(QColor(255, 255, 255, 40), 1, Qt.DashLine))
-            p.drawLine(r.left(), y, r.right(), y)
+            if k:
+                p.setPen(QPen(_UT_GRID, 1, Qt.DashLine))
+                p.drawLine(r.left() + 1, y, r.right(), y)
             p.setPen(QPen(QColor(_SA_AXIS_COLOR), 1))
+            p.drawLine(r.left() - 4, y, r.left(), y)
             label = str(k * unit)
-            p.drawText(r.left() - 6 - fm.horizontalAdvance(label), y + 4, label)
+            p.drawText(r.left() - 7 - fm.horizontalAdvance(label), y + 4, label)
+        p.drawLine(r.left(), r.top(), r.left(), r.bottom())
         bar_w = r.width() / float(n)
+        p.setPen(QPen(QColor(_QT_BAR_EDGE), 1))
         for i, c in enumerate(self._counts):
-            x0 = r.left() + i * bar_w
             if c > 0:
                 h = c / float(y_max) * r.height()
-                p.fillRect(QRectF(x0 + 1, r.bottom() - h, bar_w - 2, h), _QT_BAR)
-                p.setPen(QPen(QColor(UI_TEXT), 1))
+                bar = QRectF(r.left() + i * bar_w + 1, r.bottom() - h, bar_w - 2, h)
+                grad = QLinearGradient(bar.topLeft(), bar.bottomLeft())
+                grad.setColorAt(0.0, QColor(_QT_BAR[0]))
+                grad.setColorAt(1.0, QColor(_QT_BAR[1]))
+                p.setBrush(QBrush(grad))
+                p.drawRect(bar)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(_UT_TEXT), 1))
+        for i, c in enumerate(self._counts):
+            if c > 0:
+                h = c / float(y_max) * r.height()
                 txt = str(c)
+                x0 = r.left() + i * bar_w
                 p.drawText(int(x0 + bar_w / 2 - fm.horizontalAdvance(txt) / 2), int(r.bottom() - h - 3), txt)
         p.setPen(QPen(QColor(_SA_AXIS_COLOR), 1))
         p.drawLine(r.left(), r.bottom(), r.right(), r.bottom())
@@ -1262,8 +1326,9 @@ class _QtHistCanvas(QWidget):
 
 class _QtTrendCanvas(QWidget):
     """The whole recording, frame by frame: heart rate, QT, QTc, QTd and QTcd
-    rows on one time axis; the selected frame marked. A click selects the
-    frame there."""
+    rows on one time axis (the heart rate's row dark grey, framed cyan; dotted
+    grid lines); the selected frame marked. A click selects the frame
+    there."""
     clicked = pyqtSignal(float)
     ROWS = (('HR', 'bpm', 200.0), ('QT', 'ms', 600.0), ('QTc', 'ms', 600.0), ('QTd', 'ms', 200.0),
             ('QTcd', 'ms', 200.0))
@@ -1279,7 +1344,7 @@ class _QtTrendCanvas(QWidget):
         self._cursor: Optional[float] = None
         self.setMinimumHeight(300)
         self.setCursor(Qt.PointingHandCursor)
-        self.setStyleSheet(f"background:{COL_BLACK};border:none;")
+        self.setStyleSheet(f"background:{_UT_BG};border:none;")
 
     def set_data(self, t: np.ndarray, series: Dict[str, np.ndarray], labels: Dict[str, str], duration: float,
                  start_epoch: Optional[float]):
@@ -1303,7 +1368,7 @@ class _QtTrendCanvas(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(COL_BLACK))
+        p.fillRect(self.rect(), QColor(_UT_BG))
         p.setFont(QFont(*_SA_CANVAS_FONT))
         fm = p.fontMetrics()
         r = self._plot_rect()
@@ -1314,6 +1379,7 @@ class _QtTrendCanvas(QWidget):
             return r.left() + sec / dur * r.width()
 
         axis = _time_axis_labels(self._start_epoch, self._duration) if self._duration > 0 else []
+        hr_box = None
         for i, (name, unit, top) in enumerate(self.ROWS):
             y0 = r.top() + i * row_h
             y1 = y0 + row_h
@@ -1321,28 +1387,37 @@ class _QtTrendCanvas(QWidget):
             def py(v, y0=y0, top=top):
                 return y0 + row_h - 4 - min(1.0, max(0.0, v / top)) * (row_h - 10)
 
-            p.setPen(QPen(QColor(_SA_AXIS_COLOR), 1))
-            p.drawRect(QRectF(r.left(), y0, r.width(), row_h))
+            box = QRectF(r.left(), y0, r.width(), row_h)
+            if name == 'HR':
+                hr_box = box
+                p.fillRect(box, QColor(_QT_HR_ROW_BG))
+            p.setPen(QPen(_UT_FRAME, 1))
+            p.drawRect(box)
             for v in (0.0, top / 2.0, top):
                 y = py(v)
-                p.setPen(QPen(QColor(255, 255, 255, 26), 1, Qt.DotLine))
+                p.setPen(QPen(_UT_GRID, 1, Qt.DotLine))
                 p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
                 p.setPen(QPen(QColor(_SA_AXIS_COLOR), 1))
+                p.drawLine(QPointF(r.left() - 3, y), QPointF(r.left(), y))
                 s = f"{v:.0f}"
-                p.drawText(int(r.left() - 4 - fm.horizontalAdvance(s)), int(y + 4), s)
+                p.drawText(int(r.left() - 5 - fm.horizontalAdvance(s)), int(y + 4), s)
             for sec, _label in axis:
                 x = px(sec)
-                p.setPen(QPen(QColor(255, 255, 255, 26), 1, Qt.DotLine))
+                p.setPen(QPen(_UT_GRID, 1, Qt.DotLine))
                 p.drawLine(QPointF(x, y0), QPointF(x, y1))
-            p.setPen(QPen(QColor(UI_TEXT), 1))
+            p.setPen(QPen(QColor(_UT_TEXT), 1))
             lines = [name, unit] + ([self._labels[name]] if self._labels.get(name) else [])
             ty = y0 + row_h / 2 - (len(lines) - 1) * 6
             for k, text in enumerate(lines):
                 p.drawText(4, int(ty + k * 12 + 4), text)
             self._draw_series(p, self._series.get(name), px, py, r, QColor(COL_GREEN if name == 'HR' else _QT_TRACE))
+        if hr_box is not None:
+            p.setPen(QPen(QColor(_UT_CYAN), 1))
+            p.drawRect(hr_box)
         p.setPen(QPen(QColor(_SA_AXIS_COLOR), 1))
         for sec, label in axis:
             x = px(sec)
+            p.drawLine(QPointF(x, r.bottom()), QPointF(x, r.bottom() + 4))
             p.drawText(int(x - fm.horizontalAdvance(label) / 2), r.bottom() + 15, label)
         if self._t.size == 0:
             p.setPen(QPen(QColor(UI_MUTED)))
@@ -1395,7 +1470,7 @@ class _QtBeatCanvas(QWidget):
         self._beat: Optional[dict] = None
         self._message = "Click the trend to see a frame's median beats"
         self.setMinimumHeight(420)
-        self.setStyleSheet(f"background:{COL_BLACK};border:none;")
+        self.setStyleSheet(f"background:{_UT_BG};border:none;")
 
     def set_beat(self, beat: Optional[dict], message: str = ""):
         self._beat, self._message = beat, message
@@ -1403,7 +1478,7 @@ class _QtBeatCanvas(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(COL_BLACK))
+        p.fillRect(self.rect(), QColor(_UT_BG))
         p.setFont(QFont(*_SA_CANVAS_FONT))
         b = self._beat
         if not b or b.get('median') is None:
@@ -1424,7 +1499,7 @@ class _QtBeatCanvas(QWidget):
         for i in range(min(len(names), seg.shape[0], cols * rows)):
             cx, cy = (i // rows) * cw, (i % rows) * ch
             cell = QRectF(cx + 4, cy + 2, cw - 8, ch - 4)
-            p.setPen(QPen(QColor(COL_GRID_MINOR), 1))
+            p.setPen(QPen(_UT_FRAME, 1))
             p.drawRect(cell)
             plot = cell.adjusted(4, 14, -4, -4)
             mid = plot.center().y()
@@ -1433,7 +1508,7 @@ class _QtBeatCanvas(QWidget):
             def xs(k, plot=plot):
                 return plot.left() + (k - lo) / float(max(1, hi - lo)) * plot.width()
 
-            p.setPen(QPen(QColor(COL_GRID_MAJOR), 1, Qt.DotLine))
+            p.setPen(QPen(_UT_GRID, 1, Qt.DotLine))
             p.drawLine(QPointF(plot.left(), mid), QPointF(plot.right(), mid))
             # whole pixels: a line between two pixels showed half its colour (yellow read grey)
             p.setPen(QPen(QColor(UI_ACCENT), 1))
@@ -1447,8 +1522,11 @@ class _QtBeatCanvas(QWidget):
             path.moveTo(xs(lo), float(ys[0]))
             for k in range(1, seg.shape[1]):
                 path.lineTo(xs(lo + k), float(ys[k]))
+            p.setRenderHint(QPainter.Antialiasing, True)        # a smooth trace; the lines above stay sharp
             p.setPen(QPen(QColor(COL_GREEN), 1))
             p.drawPath(path)
+            p.setRenderHint(QPainter.Antialiasing, False)
+            p.setPen(QPen(QColor(_UT_TEXT), 1))
             p.drawText(int(cell.left() + 4), int(cell.top() + 12), names[i])
             qt = b['qt'][i] if i < len(b['qt']) else None
             text = f"QT {qt:.0f}" if qt is not None else "--"
@@ -1564,8 +1642,7 @@ class _QtDispersionPage(QWidget):
             fig.setTextFormat(Qt.RichText)
             fig.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             fig.setFixedWidth(200)
-            fig.setStyleSheet(f"QLabel{{color:{UI_TEXT};font-size:11px;background:{COL_BLACK};"
-                              f"border:1px solid {UI_BORDER};border-radius:4px;padding:6px 10px;}}")
+            fig.setStyleSheet(_QT_FIG_STYLE)
             fig.linkActivated.connect(lambda href: self._select(float(href)))
             self._hists[key], self._figs[key] = h, fig
             grid.addWidget(h, row, col)
