@@ -121,8 +121,8 @@ def hr_focus_points(session_dir: str) -> Dict[str, Optional[Point]]:
 
     # Sinus Max / Min: the detector's sinus N-N intervals
     try:
-        from .ectopic_beats_detector import get_cached_ectopic_beats
-        beats = get_cached_ectopic_beats(path)
+        from .beat_label_edits import edited_cached_beats
+        beats = edited_cached_beats(path)       # the doctor's beat labels (beat_label_edits)
         if beats:
             bad = _spans(segments, NON_SINUS_LABELS) + _spans(asystole)
             out['sinus_max_hr'], out['sinus_min_hr'] = _sinus_extremes(beats, bad)

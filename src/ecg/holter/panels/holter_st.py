@@ -40,12 +40,13 @@ from ..holter_helpers import (
     UI_ACCENT, UI_ACCENT_HOVER, UI_BG, UI_BORDER, UI_CARD, UI_MUTED, UI_PANEL, UI_PANEL_ALT,
     UI_SUCCESS, UI_TEXT, UI_WARNING, _class_matches_filter, _find_latest_completed_session,
     _format_system_time, _get_recording_start_end_times, _metrics_duration_sec,
-    _normalize_beat_class, _normalize_patient_info, _resolve_recordings_dir, _sec_to_hms,
+    _normalize_beat_class, _normalize_patient_info, _recording_start_time, _resolve_recordings_dir, _sec_to_hms,
     _style_active_btn, _style_btn, _table_style, _template_filter_key,
     _card_style, _card_title_style,
 )
 
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas, HolterRRTrendCanvas, HRTrendCanvas, TendencyCanvas
+from .holter_lorenz import RRTrendCanvas
 
 def _show_message_box(parent, icon, title, text, *args, **kw):
     """This tab's message box: holter_hrv.themed_message_box (readable
@@ -210,7 +211,11 @@ def _save_st_trend(path: str, key: str, result: dict, manual: bool = False) -> N
 # (recording_analysis._DOCTOR_FILES) and the tab is back to the automatic
 # measurement.
 ST_DOCTOR_FILE = 'st_tendency.json'
-_ST_TEMPLATES_FILE = 'st_conclusion_templates.json'    # Conclusion templates, every recording
+# Until 2026-12-09 "Save as template" kept the Conclusion under a name for
+# every recording (st_conclusion_templates.json in the app's data folder) and
+# "Quote templates" put one in; as on the HRV tab (the user: "ST me bhi same
+# ... save as conclusion"), the button now saves this recording's Conclusion
+# and that file is no longer read.
 
 
 def load_st_doctor(session_dir: str) -> dict:
@@ -222,9 +227,9 @@ def load_st_doctor(session_dir: str) -> dict:
         return {}
 
 
-def save_st_doctor(session_dir: str, data: dict) -> None:
+def save_st_doctor(session_dir: str, data: dict) -> bool:
     """Write the doctor's changes; nothing left (automatic points, no event
-    removed, no Conclusion) removes the file."""
+    removed, no Conclusion) removes the file. True when they are on disk."""
     path = os.path.join(session_dir, ST_DOCTOR_FILE)
     data = {k: v for k, v in (data or {}).items()
             if not (k in ('removed', 'conclusion') and not (v.strip() if isinstance(v, str) else v))}
@@ -234,11 +239,13 @@ def save_st_doctor(session_dir: str, data: dict) -> None:
         if not data:
             if os.path.exists(path):
                 os.remove(path)
-            return
+            return True
         with open(path, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=2)
+        return True
     except OSError as e:
         print(f"[ST tendency] Could not save {ST_DOCTOR_FILE}: {e}")
+        return False
 
 
 # -- one frame as the ST measurement sees it ---------------------------------
@@ -1131,7 +1138,6 @@ class HolterSTPanel(QWidget):
         
         # Tend chart variables
         self._tend_current_tendency_mode = "ST"
-        self._tend_current_metric_index = 0
         self._tend_auto_update = False        # redraw the Tend chart's trends while the scan runs
         self._tend_adjust_k_by_hr = True      # the doctor's K moves with the heart rate (manual_points)
         self._tend_st_threshold_mv = 0.1
@@ -1374,17 +1380,20 @@ class HolterSTPanel(QWidget):
         # the report's ST ANALYSIS page
         self._conclusion_edit.textChanged.connect(self._on_conclusion_changed)
         cf_layout.addWidget(self._conclusion_edit)
+        # Save as conclusion: the Conclusion saved for the report's ST ANALYSIS
+        # page, as the HRV tab's button (2026-12-09, the user; were "Save as
+        # template" -- a named template for every recording -- and "Quote
+        # templates", the two halves of this row)
         save_row = QHBoxLayout()
         save_row.setSpacing(6)
-        for lbl, slot in (("Save as template", self._on_save_template), ("Quote templates", self._on_quote_template)):
-            btn = QPushButton(lbl)
-            btn.setStyleSheet(_style_btn())
-            btn.setFixedHeight(30)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.clicked.connect(slot)
-            save_row.addWidget(btn, 1)
-            if lbl == "Quote templates":
-                self._btn_quote_tpl = btn
+        save_row.addStretch(1)
+        self._btn_save_concl = QPushButton("Save as conclusion")
+        self._btn_save_concl.setStyleSheet(_style_btn())
+        self._btn_save_concl.setFixedHeight(30)
+        self._btn_save_concl.setCursor(Qt.PointingHandCursor)
+        self._btn_save_concl.setToolTip("Save the conclusion -- the report prints it on its ST Analysis page")
+        self._btn_save_concl.clicked.connect(self._on_save_conclusion)
+        save_row.addWidget(self._btn_save_concl, 1)
         cf_layout.addLayout(save_row)
         right_layout.addWidget(conclusion_frame)
         normal_layout.addWidget(right, 2)
@@ -1454,7 +1463,11 @@ class HolterSTPanel(QWidget):
         self._tend_hr_title.setStyleSheet(_card_title_style())
         self._tend_hr_title.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         hr_layout.addWidget(self._tend_hr_title)
-        self._tend_hr_canvas = HRTrendCanvas()
+        # the heart rate of the complete recording in 1 min chunks on a 48 h
+        # axis (holter_lorenz.RRTrendCanvas, as LORENZ / OVERVIEW / REPLAY);
+        # was HRTrendCanvas: each live chunk's mean HR as a dot (until 2026-12-09)
+        self._tend_hr_canvas = RRTrendCanvas(title="Heart Rate (bpm)")
+        self._tend_hr_canvas.set_mode("HR")
         self._tend_hr_canvas.clicked.connect(self._tend_on_hr_canvas_clicked)
         hr_layout.addWidget(self._tend_hr_canvas, 1)
         left_panel_layout.addWidget(hr_frame, 0)
@@ -1636,8 +1649,9 @@ class HolterSTPanel(QWidget):
             self._tend_update_ecg_strip()
 
     def update_from_metrics(self, metrics_list):
-        """A recording opened (holter_ui): the live chunks for the HR graph,
-        and the ST / T trend of every lead (_load_trend)."""
+        """A recording opened (holter_ui): the live chunks (the HR graph's
+        R-Rs while the recording's beats are not saved), the HR graph and the
+        ST / T trend of every lead (_load_trend)."""
         self._metrics = metrics_list
         self._load_trend()
         self._refresh_plot()
@@ -1735,16 +1749,16 @@ class HolterSTPanel(QWidget):
     def _session_dir(self):
         return os.path.dirname(os.path.abspath(self._trend_path)) if self._trend_path else None
 
-    def _save_doctor(self):
+    def _save_doctor(self) -> bool:
         """Removed events and the Conclusion into ST_DOCTOR_FILE (its I / J / K
-        as they are: Confirm sets those)."""
+        as they are: Confirm sets those). True when they are on disk."""
         sd = self._session_dir()
         if not sd:
-            return
+            return False
         doctor = load_st_doctor(sd)
         doctor['removed'] = list(self._removed)
         doctor['conclusion'] = self._conclusion
-        save_st_doctor(sd, doctor)
+        return save_st_doctor(sd, doctor)
 
     def _events_changed(self):
         self._save_doctor()
@@ -1808,57 +1822,28 @@ class HolterSTPanel(QWidget):
         self._conclusion = self._conclusion_edit.toPlainText()
         self._conclusion_timer.start(600)         # saved when typing pauses
 
-    # Conclusion templates (every recording), as the HRV tab's
-    @staticmethod
-    def _templates_path() -> str:
-        try:
-            from utils.app_paths import data_file
-            return str(data_file(_ST_TEMPLATES_FILE))
-        except Exception:
-            return os.path.abspath(_ST_TEMPLATES_FILE)
-
-    def _load_templates(self) -> Dict[str, str]:
-        try:
-            with open(self._templates_path(), 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
-
-    def _on_save_template(self):
-        from .holter_hrv import _ask_text, _message
-        text = self._conclusion_edit.toPlainText().strip()
-        if not text:
-            _message(self, "Save as template", "Write the conclusion first.")
+    # -- Conclusion -> the report ---------------------------------------------
+    def _on_save_conclusion(self):
+        """Save as conclusion: the Conclusion saved now (ST_DOCTOR_FILE, as
+        typing saves it after a moment) -- the report prints it on its ST
+        ANALYSIS page ("ST / T Conclusion:"). The same messages as the HRV
+        tab's button (holter_hrv._message)."""
+        from .holter_hrv import _message
+        text = self._conclusion_edit.toPlainText()
+        if not text.strip():
+            _message(self, "Save as conclusion", "Write the conclusion first.")
             return
-        name, ok = _ask_text(self, "Save as template", "Template name:")
-        name = (name or '').strip()
-        if not ok or not name:
+        if not self._session_dir():
+            _message(self, "Save as conclusion", "Open a recording first.")
             return
-        tpl = self._load_templates()
-        tpl[name] = text
-        try:
-            path = self._templates_path()
-            tmp = path + '.tmp'
-            with open(tmp, 'w', encoding='utf-8') as f:
-                json.dump(tpl, f, indent=1, ensure_ascii=False)
-            os.replace(tmp, path)
-        except OSError as e:
-            _message(self, "Save as template", f"Could not save the template: {e}", QMessageBox.Warning)
-
-    def _on_quote_template(self):
-        tpl = self._load_templates()
-        menu = QMenu(self)
-        if not tpl:
-            act = menu.addAction("No templates saved yet")
-            act.setEnabled(False)
-        for name in sorted(tpl, key=str.lower):
-            menu.addAction(name).triggered.connect(lambda _=False, t=tpl[name]: self._quote(t))
-        menu.exec_(self._btn_quote_tpl.mapToGlobal(self._btn_quote_tpl.rect().bottomLeft()))
-
-    def _quote(self, text: str):
-        cur = self._conclusion_edit.toPlainText()
-        self._conclusion_edit.setPlainText((cur.rstrip() + "\n" + text) if cur.strip() else text)
+        self._conclusion_timer.stop()
+        self._conclusion = text
+        if self._save_doctor():
+            _message(self, "Save as conclusion",
+                     "Conclusion saved. The report prints it on the ST Analysis page.")
+        else:
+            _message(self, "Save as conclusion", f"Could not save the conclusion ({ST_DOCTOR_FILE}).",
+                     QMessageBox.Warning)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -2087,22 +2072,18 @@ class HolterSTPanel(QWidget):
             return None
 
     def _update_trend_cursor(self):
+        """The replay position on every lead's trend and on the HR graph."""
         pos = self._replay_position()
-        for canvas in self._st_canvases + self._tend_tendency_canvases:
+        for canvas in self._st_canvases + self._tend_tendency_canvases + [self._tend_hr_canvas]:
             canvas.set_cursor(pos)
 
     def _on_trend_clicked(self, t_sec: float):
-        """A click on a lead's trend: open that moment everywhere (holter_ui
-        seeks and sends every tab the new frame)."""
-        if self._metrics:
-            times = [float(m.get('t', i) or 0.0) for i, m in enumerate(self._metrics)]
-            self._tend_current_metric_index = int(np.argmin(np.abs(np.asarray(times) - t_sec)))
+        """A click on a lead's trend or the HR graph: open that moment
+        everywhere (holter_ui seeks and sends every tab the new frame)."""
         self.seek_requested.emit(float(t_sec))
         if self.receivers(self.seek_requested) == 0 and self._replay_engine:
             self._replay_engine.seek(float(t_sec))      # not wired: at least the cursor moves
         self._update_trend_cursor()
-        if self._current_view_mode == "TEND_CHART":
-            self._tend_update_hr_graph()
 
     def _next_st_event(self):
         """Open the next ST / T event after the replay position (from the
@@ -2162,14 +2143,41 @@ class HolterSTPanel(QWidget):
         self._tend_update_tendency_graphs()
         
     def _tend_update_hr_graph(self):
-        """HR of every chunk at its own time (s) on the bpm scale -- was the
-        chunk number on the time axis (178 chunks of a 14:51 recording read
-        0:00-2:30) and the 0-3000 RR scale (HR a flat line at the bottom)."""
-        points = [(float(m.get('t', i) or 0.0), float(m.get('hr_mean', 0) or 0.0))
-                  for i, m in enumerate(self._metrics)]
-        self._tend_hr_canvas.set_mode("HR")
-        self._tend_hr_canvas.set_points(points)
-        self._tend_hr_canvas.set_current_index(self._tend_current_metric_index)
+        """The HR graph, as LORENZ / OVERVIEW / REPLAY draw the trend
+        (RRTrendCanvas): every R-R between two read beats of the complete
+        recording (lorenz_beats.saved_beat_classes: the detector's beats with
+        the doctor's labels), each clock minute's mean heart rate and band, a
+        48 h clock axis, the replay position as a line. While the beats are
+        not saved, the live chunks' R-Rs spread over each chunk (as
+        OVERVIEW). Until 2026-12-09: each live chunk's mean HR as a dot at
+        seconds from the start, the clicked chunk red."""
+        sd = self._session_dir()
+        got = None
+        if sd:
+            from ..lorenz_beats import saved_beat_classes
+            got = saved_beat_classes(sd)
+        start_epoch = _recording_start_time(sd) if sd else None
+        c = self._tend_hr_canvas
+        c.set_mode("HR")
+        if got is not None:
+            c.set_beats(got[0], got[1], start_epoch)
+        else:
+            rr_points = []
+            for m in self._metrics or []:
+                t0 = float(m.get("t", 0.0) or 0.0)
+                rr_list = list(m.get("rr_intervals_list", []) or [])
+                dur = float(m.get("duration", 0.0) or 0.0)
+                step = dur / max(1, len(rr_list)) if dur > 0 else 0.2
+                rr_points.extend((t0 + i * step, float(rr)) for i, rr in enumerate(rr_list))
+            c.set_points(rr_points, start_epoch)
+        c.set_cursor(self._replay_position())
+
+    def refresh_hr_graph(self):
+        """The doctor's beat labels changed (holter_ui._on_beat_labels_changed):
+        the HR graph read again when the Tend chart is the view (switching to
+        it reads it anyway)."""
+        if self._current_view_mode == "TEND_CHART":
+            self._tend_update_hr_graph()
         
     def _tend_update_tendency_graphs(self):
         """The Tend chart's trends: every lead's own ST (or T) trend, as the
@@ -2319,14 +2327,13 @@ class HolterSTPanel(QWidget):
         self._tend_update_tendency_graphs()
 
     def _tend_on_hr_canvas_clicked(self, index):
-        self._tend_current_metric_index = index
-        self._tend_update_hr_graph()
-        self._tend_update_tendency_graphs()
-        if self._replay_engine:
-            t_sec = self._metrics[index].get('t', 0.0)
-            self._replay_engine.seek(t_sec)
-            self._tend_update_ecg_strip()
-            self._update_trend_cursor()
+        """A click on the HR graph: the nearest minute with a value opened
+        (its middle) everywhere, as a click on a lead's trend
+        (_on_trend_clicked). Was: the nearest live chunk, sought on the
+        replay engine only (the other tabs kept their frame)."""
+        t_sec = self._tend_hr_canvas.time_of(index)
+        if t_sec is not None:
+            self._on_trend_clicked(t_sec)
 
     # Where the doctor's I / J / K may be, ms from the R peak: I in the PR
     # segment, J after the R peak, K after J (K's limits are from J).

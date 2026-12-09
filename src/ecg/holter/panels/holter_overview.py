@@ -39,13 +39,13 @@ from ..holter_helpers import (
     UI_ACCENT, UI_ACCENT_HOVER, UI_BG, UI_BORDER, UI_CARD, UI_MUTED, UI_PANEL, UI_PANEL_ALT,
     UI_SUCCESS, UI_TEXT, UI_WARNING, _class_matches_filter, _find_latest_completed_session,
     _format_system_time, _get_recording_start_end_times, _metrics_duration_sec,
-    _normalize_beat_class, _normalize_patient_info, _resolve_recordings_dir, _sec_to_hms,
+    _normalize_beat_class, _normalize_patient_info, _recording_start_time, _resolve_recordings_dir, _sec_to_hms,
     _style_active_btn, _style_btn, _table_style, _template_filter_key,
     _card_style, _card_title_style, _overview_table_style,
 )
 
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas, HolterRRTrendCanvas, HRTrendCanvas
-from .holter_lorenz import FreehandLorenzCanvas
+from .holter_lorenz import FreehandLorenzCanvas, RRTrendCanvas
 
 # 4. HOLTER OVERVIEW PANEL
 from ..ischemia_detection import ST_DEPRESSION, ST_ELEVATION, format_st_summary, format_t_wave_summary
@@ -162,7 +162,8 @@ class HolterExpertReviewPanel(QWidget):
         trend_card.setStyleSheet(_card_style("QFrame#ovTrendCard"))
         trend_l = QVBoxLayout(trend_card)
         trend_l.setContentsMargins(6, 6, 6, 6)
-        self._rr_trend_full = HolterRRTrendCanvas(title="RR Interval Trend (Full Recording)")
+        # the full recording's R-R in 1 min chunks on a 48 h axis (holter_lorenz.RRTrendCanvas)
+        self._rr_trend_full = RRTrendCanvas(title="RR Interval Trend (Full Recording)")
         trend_l.addWidget(self._rr_trend_full)
         layout.addWidget(trend_card)
 
@@ -324,9 +325,14 @@ class HolterExpertReviewPanel(QWidget):
         body.setSizes([360, 760, 310])
         layout.addWidget(body, 1)
 
-    def update_from_metrics(self, metrics_list: list, summary: dict):
+    def update_from_metrics(self, metrics_list: list, summary: dict, session_dir: Optional[str] = None):
+        """The tab from the live chunks' metrics and the summary; the RR
+        trend from the recording's saved beats (`session_dir`, kept from the
+        last call) -- the live chunks' R-Rs only while none are saved."""
         self._metrics = list(metrics_list or [])
         self._summary = dict(summary or {})
+        if session_dir is not None:
+            self._session_dir = session_dir
         rr_points = []
         for m in self._metrics:
             t0 = float(m.get("t", 0.0) or 0.0)
@@ -339,8 +345,20 @@ class HolterExpertReviewPanel(QWidget):
 
 
 
-        start_epoch = summary.get("start_time_epoch", None)
-        self._rr_trend_full.set_points(rr_points, start_epoch)
+        # the trend: every R-R between two read beats of the complete
+        # recording (lorenz_beats.saved_beat_classes, the beats of the report
+        # and Lorenz); before 2026-12-09 the live chunks' R-Rs, spread evenly
+        # over each chunk, and no start time ("start_time_epoch" is not set)
+        sd = getattr(self, '_session_dir', None)
+        start_epoch = (_recording_start_time(sd) if sd else None) or summary.get("start_time_epoch", None)
+        got = None
+        if sd:
+            from ..lorenz_beats import saved_beat_classes
+            got = saved_beat_classes(sd)
+        if got is not None:
+            self._rr_trend_full.set_beats(got[0], got[1], start_epoch)
+        else:
+            self._rr_trend_full.set_points(rr_points, start_epoch)
         
         # Update Lorenz plot with all RR intervals from the full recording
         x = [p[1] for p in rr_points[:-1]] if len(rr_points) > 1 else []

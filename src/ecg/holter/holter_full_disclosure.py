@@ -1535,6 +1535,15 @@ class HolterFullDisclosureDialog(QDialog):
         else:
             self._window_sec = self._BASE_WIN_SEC * speed_scale
 
+    def _step_window(self, direction: int):
+        """Left / Right arrow: the strip moved by one whole window frame
+        (_window_sec, so Full disc / 30 Sec / 1 Min / 2 Min each by its own
+        span) back or on. The scrollbar's range stops it at the ends: the
+        last step forward lands on the recording's end even when less than a
+        frame is left, the first back on its start."""
+        sb = self.time_scrollbar
+        sb.setValue(sb.value() + direction * int(round(self._window_sec * 100)))
+
     def _update_scrollbar_range(self):
         total = max(0.0, self._engine.duration_sec - self._window_sec)
         self.time_scrollbar.setRange(0, max(0, int(total * 100)))
@@ -1889,6 +1898,17 @@ class HolterFullDisclosureDialog(QDialog):
         self.time_scrollbar.valueChanged.connect(self._on_scrollbar_moved)
         self.time_scrollbar.sliderPressed.connect(self._on_scrollbar_pressed)
         self.time_scrollbar.sliderReleased.connect(self._on_scrollbar_released)
+        # Left / Right arrow: one whole window frame back / on (the Full disc /
+        # 30 Sec / 1 Min / 2 Min window on screen, _window_sec; 2026-12-09,
+        # the user). Shortcuts, not keyPressEvent: a clicked button keeps the
+        # focus and would take the arrow first. A text box with focus still
+        # gets its own arrows (it claims them before a shortcut).
+        from PyQt5.QtWidgets import QShortcut
+        from PyQt5.QtGui import QKeySequence
+        for key, d in ((Qt.Key_Left, -1), (Qt.Key_Right, 1)):
+            sc = QShortcut(QKeySequence(key), self)
+            sc.setContext(Qt.WindowShortcut)
+            sc.activated.connect(lambda d=d: self._step_window(d))
 
         # Lead II overview strip above the time scrollbar (LeadOverviewStrip):
         # its click / drag / wheel go through the scrollbar's own handlers.
@@ -2037,6 +2057,14 @@ class HolterFullDisclosureDialog(QDialog):
             menu.exec_(QPoint(btn_pos.x(), btn_pos.y() - menu_h))
         self.btn_display_mode.clicked.connect(_show_display_mode_menu)
         bot_layout.addWidget(self.btn_display_mode)
+
+        # "Add Event(space)": the REPLAY tab's EVENTS button, moved here
+        # (2026-12-08, the user) -- the same Add Event popup
+        # (HolterToolHandlers.handle_add_event), its strip start time the
+        # strip on screen.
+        self.btn_add_event = _tool_btn("Add Event(space)")
+        self.btn_add_event.clicked.connect(lambda _=False: HolterToolHandlers.handle_add_event(self))
+        bot_layout.addWidget(self.btn_add_event)
 
         # Lead-off indicator left of the Arrhythmia label: the leads whose
         # electrode was off anywhere in the visible window ("Lead off: V4",
@@ -3438,6 +3466,9 @@ class HolterFullDisclosureDialog(QDialog):
         
         # Other options
         add_strip_action = QAction("Add/Print Strip(space)", self)
+        # the Add Event popup, as Space and the bottom bar's "Add Event(space)"
+        # (2026-12-08, the user; was connected to nothing)
+        add_strip_action.triggered.connect(lambda _=False: HolterToolHandlers.handle_add_event(self))
         menu.addAction(add_strip_action)
         # (Interval reanalysis, Add AFib / AF Evt., Set as starting / ending,
         # equal interval bulkinsert beats: taken out 2026-12-08, the user --
@@ -4848,14 +4879,15 @@ class HolterFullDisclosureDialog(QDialog):
 
     def _ectopic_v_times(self):
         """Sorted times (s) of the ectopic beats detector's V beats for this
-        recording, or None while it has not run (the label is redrawn when
+        recording (the doctor's beat labels applied, beat_label_edits), or
+        None while it has not run (the label is redrawn when
         it is done, see _ectopic_window_badges). Read once per recording."""
         path = getattr(getattr(self._engine, '_reader', None), 'path', None)
         if not path:
             return None
         if getattr(self, '_ectopic_v_path', None) != path:
-            from .ectopic_beats_detector import get_cached_ectopic_beats
-            beats = get_cached_ectopic_beats(path)
+            from .beat_label_edits import edited_cached_beats
+            beats = edited_cached_beats(path)      # the doctor's beat labels too
             if beats is None:
                 return None
             self._ectopic_v_times_arr = np.array(sorted(float(b['timestamp']) for b in beats if b.get('label') == 'V'))
@@ -4901,7 +4933,8 @@ class HolterFullDisclosureDialog(QDialog):
 
     def _ectopic_mark_spans(self):
         """[(start_sec, end_sec, t, 'V' / 'S')] for every PVC / PAC beat
-        ectopic_beats_detector found in this recording -- the same beats as
+        ectopic_beats_detector found in this recording (the doctor's beat
+        labels applied, beat_label_edits) -- the same beats as
         the bottom label's PVC / PAC patterns, so independent of the "Auto
         Arrhythmia Detection" button. None while the detector has not run
         for this recording (it is then started). Built once per recording."""
@@ -4909,8 +4942,8 @@ class HolterFullDisclosureDialog(QDialog):
         if not path:
             return None
         if getattr(self, '_ectopic_marks_path', None) != path:
-            from .ectopic_beats_detector import get_cached_ectopic_beats
-            beats = get_cached_ectopic_beats(path)
+            from .beat_label_edits import edited_cached_beats
+            beats = edited_cached_beats(path)      # the doctor's beat labels too
             if beats is None:
                 self._start_ectopic_detection(path)
                 return None
@@ -4951,7 +4984,8 @@ class HolterFullDisclosureDialog(QDialog):
 
     def _ectopic_window_badges(self, start_sec: float, end_sec: float):
         """Beat badges (PVC / PAC patterns) inside [start_sec, end_sec], built
-        once over the whole recording from ectopic_beats_detector -- so a
+        once over the whole recording from ectopic_beats_detector (the
+        doctor's beat labels applied, beat_label_edits) -- so a
         trigeminy or a run is not cut at the window edge -- or None while
         that has not been computed for this recording yet. It is then
         started in the background (independent of the Auto Arrhythmia
@@ -4960,8 +4994,9 @@ class HolterFullDisclosureDialog(QDialog):
         if not path:
             return None
         if getattr(self, '_ectopic_badges_path', None) != path:
-            from .ectopic_beats_detector import get_cached_ectopic_beats, pattern_beats
-            beats = get_cached_ectopic_beats(path)
+            from .ectopic_beats_detector import pattern_beats
+            from .beat_label_edits import edited_cached_beats
+            beats = edited_cached_beats(path)      # the doctor's beat labels too
             if beats is None:
                 self._start_ectopic_detection(path)
                 return None
@@ -4974,7 +5009,8 @@ class HolterFullDisclosureDialog(QDialog):
     def _paced_beat_name_at(self, second_start: float, second_end: float):
         """Name of the paced beat (holter_summary_calc.PACED_BEAT_NAMES,
         "Ventricular Paced Beat") when the heart is being paced at the scroll
-        second: the recording's last beat (ectopic_beats_detector) before
+        second: the recording's last beat (ectopic_beats_detector; the
+        doctor's beat labels applied) before
         the second ends is a paced beat, at most PACE_PAIR_SEC before the
         second starts. None otherwise, or while those beats are not computed
         (_ectopic_window_badges starts them)."""
@@ -4982,8 +5018,8 @@ class HolterFullDisclosureDialog(QDialog):
         if not path:
             return None
         if getattr(self, '_paced_beats_path', None) != path:
-            from .ectopic_beats_detector import get_cached_ectopic_beats
-            beats = get_cached_ectopic_beats(path)
+            from .beat_label_edits import edited_cached_beats
+            beats = edited_cached_beats(path)      # the doctor's beat labels too
             if beats is None:
                 return None
             beats = sorted(beats, key=lambda b: float(b.get('timestamp', 0.0)))
@@ -5795,6 +5831,13 @@ class HolterFullDisclosureDialog(QDialog):
             event.ignore()
         elif event.key() == Qt.Key_Z and event.modifiers() & Qt.ControlModifier:
             self._undo_last_action()
+        elif event.key() == Qt.Key_Space and not event.modifiers() and not event.isAutoRepeat():
+            # Space: the Add Event popup, as the bottom bar's "Add Event(space)"
+            # and the right-click "Add/Print Strip(space)" (2026-12-08, the
+            # user). A bottom bar button with keyboard focus (the last one
+            # clicked) takes Space itself first and is pressed, as before --
+            # the user kept that; only a Space nothing else took comes here.
+            HolterToolHandlers.handle_add_event(self)
         else:
             super().keyPressEvent(event)
 
@@ -6105,7 +6148,11 @@ class HolterToolHandlers:
     
     @staticmethod
     def handle_add_event(parent):
-        """Open Add Event dialog."""
+        """Open Add Event dialog -- from the Full Disclosure bottom bar's
+        "Add Event(space)" (the REPLAY tab's EVENTS button until 2026-12-08,
+        the user). Its strip start time: the start of the Full Disclosure
+        strip on screen (`parent._current_start`), or the replay position
+        for a parent with a `_replay_engine`."""
         try:
             from .add_event_dialog import AddEventDialog
         except ImportError:
@@ -6118,12 +6165,16 @@ class HolterToolHandlers:
         current_sec = 0.0
         hr = 0.0
         
-        if hasattr(parent, '_replay_engine') and parent._replay_engine:
+        engine = getattr(parent, '_replay_engine', None) or getattr(parent, '_engine', None)
+        if engine:
             try:
-                current_sec = parent._replay_engine.current_position()
+                if hasattr(parent, '_current_start'):     # Full Disclosure: the strip on screen
+                    current_sec = float(parent._current_start)
+                else:
+                    current_sec = engine.current_position()
                 # Get start time from reader if available
-                if hasattr(parent._replay_engine, '_reader') and hasattr(parent._replay_engine._reader, 'start_time'):
-                    start_time = datetime.fromtimestamp(parent._replay_engine._reader.start_time)
+                if hasattr(engine, '_reader') and hasattr(engine._reader, 'start_time'):
+                    start_time = datetime.fromtimestamp(engine._reader.start_time)
             except Exception:
                 pass
         

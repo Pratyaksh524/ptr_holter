@@ -36,6 +36,11 @@ a clinical Holter counts (2026-12-04, the user's choice):
   N      a normal beat (detector 'N') anywhere else (sinus rhythm, sinus
          brady / tachy, AV blocks, BBB: their QRS is the conducted one)
   Other  anything else
+A beat whose label the doctor changed (beat_label_edits: 'edited') has been
+read, so it is not noise: the VFib, Artifact and Unidentified segment rules
+(Other, X, U) are skipped for it -- a 'Q' the doctor calls N inside an
+Unidentified segment is N, one called V is V; one the doctor calls 'Q' is
+still U. The other rules hold as for any beat.
 "Other" points are left out of the plots (and the RR trend) altogether. The
 summary numbers (report_generator.recording_stats: OVERVIEW / REPLAY / the
 report) count the same classes: V Total = V, S Total = S, X Total = X,
@@ -77,8 +82,8 @@ def _inside(t: float, spans) -> bool:
 
 def beat_classes(beats, segments) -> List[str]:
     """The class of every beat of `beats` (the PVC / PAC detector's, in
-    their order) against the auto `segments` (with the doctor's label
-    changes): the rules in the module docstring."""
+    their order, with the doctor's beat labels) against the auto `segments`
+    (with the doctor's label changes): the rules in the module docstring."""
     u_spans = _spans(segments, _U_LABELS)
     x_spans = _spans(segments, _X_LABELS)
     vf_spans = _spans(segments, _VF_LABELS)
@@ -91,11 +96,12 @@ def beat_classes(beats, segments) -> List[str]:
         lab = str(b.get('label', 'N'))
         if lab == 'P':
             return 'P'
-        if _inside(t, vf_spans):
+        read = bool(b.get('edited'))         # the doctor's label: not noise
+        if not read and _inside(t, vf_spans):
             return 'Other'
-        if _inside(t, x_spans):
+        if not read and _inside(t, x_spans):
             return 'X'
-        if lab == 'Q' or _inside(t, u_spans):
+        if lab == 'Q' or (not read and _inside(t, u_spans)):
             return 'U'
         if lab == 'V' or _inside(t, vt_spans):
             return 'V'
@@ -112,7 +118,8 @@ def beat_classes(beats, segments) -> List[str]:
 def saved_beat_classes(session_dir: str):
     """(beats sorted by time, their classes) of the recording in
     `session_dir` from its saved PVC / PAC beats and auto segments (the
-    doctor's label changes included); None when they are not saved."""
+    doctor's beat and segment label changes included); None when they are
+    not saved."""
     if not session_dir:
         return None
     path = os.path.join(session_dir, 'recording.ecgh')
@@ -120,9 +127,9 @@ def saved_beat_classes(session_dir: str):
         return None
     try:
         from .auto_segment_arrthymia_detection import get_cached_detection
-        from .ectopic_beats_detector import get_cached_ectopic_beats
+        from .beat_label_edits import edited_cached_beats
         from .auto_segment_edits import apply_edits_to_segments
-        beats = get_cached_ectopic_beats(path)
+        beats = edited_cached_beats(path)       # the doctor's beat labels (beat_label_edits)
         # the doctor's label changes count (auto_segment_edits)
         segments = apply_edits_to_segments(get_cached_detection(path), session_dir)
     except Exception as e:

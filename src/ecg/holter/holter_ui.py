@@ -1970,7 +1970,7 @@ class HolterMainWindow(QDialog):
 
         #  "  "  OVERVIEW tab (12-lead scrollable expert view)  "  " 
         self._expert_panel = HolterExpertReviewPanel()
-        self._expert_panel.update_from_metrics(self._metrics_list, self._summary)
+        self._expert_panel.update_from_metrics(self._metrics_list, self._summary, session_dir=self.session_dir)
         self._expert_panel.seek_requested.connect(self._on_seek_requested)
         self._tabs.addTab(self._expert_panel, _make_icon("OVERVIEW"), "OVERVIEW")
 
@@ -2002,6 +2002,7 @@ class HolterMainWindow(QDialog):
         self._hist_panel = HolterHistogramPanel()
         self._hist_panel.update_from_metrics(self._metrics_list, session_dir=self.session_dir)   # detector beats (holter_histogram)
         self._hist_panel.seek_requested.connect(self._on_seek_requested)
+        self._hist_panel.beat_labels_changed.connect(self._on_beat_labels_changed)
         self._tabs.addTab(self._hist_panel, _make_icon("HISTOGRAM"), "HISTOGRAM")
 
         # Lorenz
@@ -2250,20 +2251,20 @@ class HolterMainWindow(QDialog):
                     pass
 
     def _ectopic_pattern_beats(self):
-        """ectopic_beats_detector's beats for this recording (pattern_beats),
-        or None while not computed yet -- then it is started in the
-        background and the event lists are rebuilt when it is done."""
+        """ectopic_beats_detector's beats for this recording (pattern_beats;
+        the doctor's beat labels applied, beat_label_edits), or None while
+        not computed yet -- then it is started in the background and the
+        event lists are rebuilt when it is done."""
         path = getattr(getattr(self._replay_engine, '_reader', None), 'path', None) if self._replay_engine else None
         if not path:
             return None
         try:
-            from .ectopic_beats_detector import (
-                detect_ectopic_beats_async, get_cached_ectopic_beats, pattern_beats,
-            )
+            from .ectopic_beats_detector import detect_ectopic_beats_async, pattern_beats
+            from .beat_label_edits import edited_cached_beats
         except Exception as e:
             print(f"[Holter] ectopic beats unavailable: {e}")
             return None
-        beats = get_cached_ectopic_beats(path)
+        beats = edited_cached_beats(path)
         if beats is not None:
             self._set_report_stats(path)
             self._set_r_on_t_summary(beats)
@@ -2308,7 +2309,7 @@ class HolterMainWindow(QDialog):
             return
         self._summary['report_stats'] = stats
         if hasattr(self, '_expert_panel'):
-            self._expert_panel.update_from_metrics(self._metrics_list, self._summary)
+            self._expert_panel.update_from_metrics(self._metrics_list, self._summary, session_dir=self.session_dir)
         if hasattr(self, '_replay_panel'):
             self._replay_panel.update_summary(self._summary)
 
@@ -2320,6 +2321,44 @@ class HolterMainWindow(QDialog):
         if path:
             self._report_stats_path = None
             self._set_report_stats(path)
+
+    def _on_beat_labels_changed(self):
+        """The doctor gave a beat another label on the HISTOGRAM tab
+        (beat_label_edits; 2026-12-09, the user): what is read from the
+        detector's beats is read again -- the summary's NN HRV and the report
+        numbers (OVERVIEW / REPLAY), the event lists and R-on-T, both Lorenz
+        plots, the RR trends (OVERVIEW / REPLAY / LORENZ, the ST tab's HR
+        graph), the HRV tab. The TEMPLATE cards are not rebuilt here (that
+        would drop the card class changes made there, which are not saved):
+        they read the new label when the recording is opened again. The wait
+        cursor meanwhile (~1 s for 37 min of recording, ~4 s for 14 h)."""
+        path = getattr(getattr(self._replay_engine, '_reader', None), 'path', None) if self._replay_engine else None
+        if not path:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            # the summary's NN HRV (replay_engine._nn_hrv), only where it has one
+            if isinstance(getattr(self, '_summary', None), dict) and self._summary.get('hrv_source') == 'nn':
+                try:
+                    from .panels.holter_hrv import nn_summary
+                    self._summary.update(nn_summary(path, float(self._replay_engine.duration_sec)) or {})
+                except Exception as e:
+                    print(f"[Holter] NN HRV not read again: {e}")
+            self._report_stats_path = None
+            self._set_report_stats(path)
+            self._reload_event_lists()
+            if hasattr(self, '_lorenz_tab_panel'):
+                self._lorenz_tab_panel.update_from_metrics(self._metrics_list, session_dir=self.session_dir)
+            if hasattr(self, '_replay_panel'):
+                self._replay_panel.update_lorenz(self._metrics_list, session_dir=self.session_dir)
+            if hasattr(self, '_expert_panel'):        # its RR trend reads the beats
+                self._expert_panel.update_from_metrics(self._metrics_list, self._summary, session_dir=self.session_dir)
+            if hasattr(self, '_st_panel'):            # the Tend chart's HR graph reads the beats
+                self._st_panel.refresh_hr_graph()
+            if hasattr(self, '_hrv_panel'):
+                self._hrv_panel.update_hrv(self._metrics_list, self._summary, session_dir=self.session_dir)
+        finally:
+            QApplication.restoreOverrideCursor()
 
     def _set_r_on_t_summary(self, beats):
         """The OVERVIEW / REPLAY "R-on-T PVC" value from the PVC / PAC
@@ -2341,7 +2380,7 @@ class HolterMainWindow(QDialog):
             return
         self._summary['r_on_t'] = text
         if hasattr(self, '_expert_panel'):
-            self._expert_panel.update_from_metrics(self._metrics_list, self._summary)
+            self._expert_panel.update_from_metrics(self._metrics_list, self._summary, session_dir=self.session_dir)
         if hasattr(self, '_replay_panel'):
             self._replay_panel.update_summary(self._summary)
 
@@ -2573,7 +2612,7 @@ class HolterMainWindow(QDialog):
             self._summary['r_on_t'] = getattr(self, '_r_on_t_text', None)
             self._summary['report_stats'] = getattr(self, '_report_stats', None)
             if hasattr(self, '_expert_panel'):
-                self._expert_panel.update_from_metrics(self._metrics_list, self._summary)
+                self._expert_panel.update_from_metrics(self._metrics_list, self._summary, session_dir=self.session_dir)
             if hasattr(self, '_replay_panel'):
                 self._replay_panel.update_summary(self._summary)
 
@@ -2594,7 +2633,7 @@ class HolterMainWindow(QDialog):
         if hasattr(self, '_overview_panel'):
             self._overview_panel.update_summary(self._summary)
         if hasattr(self, '_expert_panel'):
-            self._expert_panel.update_from_metrics(self._metrics_list, self._summary)
+            self._expert_panel.update_from_metrics(self._metrics_list, self._summary, session_dir=self.session_dir)
         if hasattr(self, '_hrv_panel'):
             self._hrv_panel.update_hrv(self._metrics_list, self._summary, session_dir=self.session_dir)
         if hasattr(self, '_replay_panel'):

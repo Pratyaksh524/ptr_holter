@@ -23,6 +23,106 @@ ALL_ROWS = LEADS + ["All"]
 GAIN_VALUES = ["5", "10", "20"]
 
 # ---------------------------------------------------------------------------
+# Day / Night hours (HRV Setting page) of a recording -- saved in its folder
+# on Apply / OK, read when it is opened and by the report's SLEEP APNEA
+# REPORT page (its Day / Night HRV, Night range / duration). 2026-12-08, the
+# user: "settings se jod do day night, clinical holter k according" -- per
+# recording, as a clinical Holter's record settings (the patient's own day
+# and sleep hours). Hours are whole system-clock hours, start included, end
+# not; a start after the end runs across midnight (Night 23 ~ 05). The
+# page's other settings are still not saved (PENDING E21).
+# ---------------------------------------------------------------------------
+DAY_NIGHT_FILE = 'record_settings.json'     # in the recording's folder
+DEFAULT_DAY_HOURS = (13, 17)
+DEFAULT_NIGHT_HOURS = (23, 5)
+
+
+def load_day_night_hours(session_dir) -> Dict[str, tuple]:
+    """{'day': (start h, end h), 'night': (start h, end h)} saved for the
+    recording in `session_dir`; the defaults (Day 13 ~ 17, Night 23 ~ 05)
+    when nothing is saved or the file can't be read or used (an hour out of
+    0 - 23, day_night_problem)."""
+    out = {'day': DEFAULT_DAY_HOURS, 'night': DEFAULT_NIGHT_HOURS}
+    if not session_dir:
+        return out
+    try:
+        import json
+        with open(os.path.join(session_dir, DAY_NIGHT_FILE), 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        got = {}
+        for key in ('day', 'night'):
+            a, b = int(data[f'hrv_{key}_start_h']), int(data[f'hrv_{key}_end_h'])
+            if not (0 <= a <= 23 and 0 <= b <= 23):
+                return out
+            got[key] = (a, b)
+        if not day_night_problem(got['day'], got['night']):
+            out = got
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return out
+
+
+def save_day_night_hours(session_dir: str, day: tuple, night: tuple) -> None:
+    """Write the recording's Day / Night hours (DAY_NIGHT_FILE); raises
+    OSError when it can't be written."""
+    import json
+    path = os.path.join(session_dir, DAY_NIGHT_FILE)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump({'hrv_day_start_h': int(day[0]), 'hrv_day_end_h': int(day[1]),
+                   'hrv_night_start_h': int(night[0]), 'hrv_night_end_h': int(night[1])}, f, indent=1)
+    os.replace(tmp, path)
+
+
+def _hours_in(span: tuple) -> set:
+    """The whole hours a (start, end) span covers, across midnight when
+    start > end; none when start == end."""
+    a, b = span
+    return set(range(a, b)) if a <= b else set(range(a, 24)) | set(range(0, b))
+
+
+def _span_text(span: tuple) -> str:
+    """'18:00 to 17:00 the next day' / '08:00 to 22:00': a (start, end) span
+    on the clock."""
+    a, b = span
+    return f"{a:02d}:00 to {b:02d}:00" + (" the next day" if a > b else "")
+
+
+def _clock_runs(hours: set, first: int) -> list:
+    """`hours` as unbroken clock spans [(start, end)], across midnight (23
+    then 00 is one span), in clock order from hour `first`."""
+    runs = []
+    for h in sorted(hours, key=lambda x: (x - first) % 24):
+        if (h - 1) % 24 in hours:
+            continue                      # not the start of a span
+        end = h
+        while (end + 1) % 24 in hours and (end + 1) % 24 != h:
+            end = (end + 1) % 24
+        runs.append((h, (end + 1) % 24))
+    return runs
+
+
+def day_night_problem(day: tuple, night: tuple) -> str:
+    """Why the Day / Night hours can't be used ('' when they can): a span
+    whose start and end are the same hour (no time in it), or hours in
+    both -- a time can't be day and night; told on the clock, as the night
+    runs ("Day 18 ~ 17 H: 18:00 to 17:00 the next day / Night 23 ~ 05 H:
+    23:00 to 05:00 the next day / They overlap from 23:00 to 05:00 ..."
+    -- 2026-12-08, the user: it said "share 6 hour(s) (from 00:00)")."""
+    for name, span in (('Day', day), ('Night', night)):
+        if span[0] == span[1]:
+            return (f"{name} {span[0]:02d} ~ {span[1]:02d} H: the start and end hour are the same, "
+                    f"so the {name.lower()} has no time in it.")
+    both = _hours_in(day) & _hours_in(night)
+    if both:
+        where = " and ".join(f"from {a:02d}:00 to {b:02d}:00" for a, b in _clock_runs(both, night[0]))
+        return (f"Day {day[0]:02d} ~ {day[1]:02d} H: {_span_text(day)}\n"
+                f"Night {night[0]:02d} ~ {night[1]:02d} H: {_span_text(night)}\n"
+                f"They overlap {where}. A time can't be both day and night: "
+                f"change the Day or the Night hours.")
+    return ''
+
+# ---------------------------------------------------------------------------
 # Local style helpers (purely cosmetic; shared by every page of this panel)
 # ---------------------------------------------------------------------------
 _RS_INPUT_BG = "#0B1322"
@@ -151,6 +251,7 @@ class HolterRecordSettingsPanel(QWidget):
         super().__init__(parent)
         self._duration_hours = duration_hours
         self._session_name = session_name
+        self._session_dir = ""      # the opened recording (set_recording_info): its Day / Night hours
         self.setStyleSheet(f"background:{UI_BG}; color:{UI_TEXT};")
         self._build_ui()
 
@@ -304,9 +405,16 @@ class HolterRecordSettingsPanel(QWidget):
         self._sidebar_list.setCurrentRow(0)
 
     def set_recording_info(self, session_dir: str, duration_sec: float):
-        """The header's recording line for the opened recording:
-        "Recording: 13:54:02 -> 14:08:54 (00:14:51) | Session: <folder>" --
-        was the window's default "24 hours | Current session"."""
+        """The opened recording: the header's line "Recording: 13:54:02 ->
+        14:08:54 (00:14:51) | Session: <folder>" (was the window's default
+        "24 hours | Current session") and the HRV Setting page's Day / Night
+        hours saved for it (load_day_night_hours; the defaults when none)."""
+        self._session_dir = session_dir or ""
+        hours = load_day_night_hours(self._session_dir)
+        self._spin_day_start.setValue(hours['day'][0])
+        self._spin_day_end.setValue(hours['day'][1])
+        self._spin_night_start.setValue(hours['night'][0])
+        self._spin_night_end.setValue(hours['night'][1])
         name = os.path.basename(os.path.normpath(session_dir)) if session_dir else "Current session"
         dur = float(duration_sec or 0.0)
         if session_dir and dur > 0:
@@ -1101,9 +1209,26 @@ class HolterRecordSettingsPanel(QWidget):
         themed_message_box(self, QMessageBox.Information, "Record Settings", "Settings have been reset to default values.")
 
     def _on_apply_clicked(self):
+        """Apply / OK: Day / Night hours that can't be used (day_night_problem)
+        stop it with a warning, nothing applied; else the settings go to the
+        window (settings_changed) and the Day / Night hours are saved for the
+        opened recording when they differ from its saved ones."""
+        from .holter_hrv import themed_message_box     # readable OK (the static box took the panel's style)
+        day = (self._spin_day_start.value(), self._spin_day_end.value())
+        night = (self._spin_night_start.value(), self._spin_night_end.value())
+        problem = day_night_problem(day, night)
+        if problem:
+            themed_message_box(self, QMessageBox.Warning, "Record Settings", problem)
+            return
         settings = self.get_settings()
         self.settings_changed.emit(settings)
-        from .holter_hrv import themed_message_box     # readable OK (the static box took the panel's style)
+        if self._session_dir and load_day_night_hours(self._session_dir) != {'day': day, 'night': night}:
+            try:
+                save_day_night_hours(self._session_dir, day, night)
+            except OSError as e:
+                themed_message_box(self, QMessageBox.Warning, "Record Settings",
+                                   f"The Day / Night hours could not be saved for this recording:\n{e}")
+                return
         themed_message_box(self, QMessageBox.Information, "Record Settings", "Record settings successfully applied.")
 
     def _on_ok_clicked(self):
