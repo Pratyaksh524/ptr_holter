@@ -2327,7 +2327,8 @@ class HolterMainWindow(QDialog):
         (beat_label_edits; 2026-12-09, the user): what is read from the
         detector's beats is read again -- the summary's NN HRV and the report
         numbers (OVERVIEW / REPLAY), the event lists and R-on-T, both Lorenz
-        plots, the RR trends (OVERVIEW / REPLAY / LORENZ), the HRV tab. The TEMPLATE cards are not rebuilt here (that
+        plots, the RR trends (OVERVIEW / REPLAY / LORENZ, the ST tab's HR
+        graph), the HRV tab. The TEMPLATE cards are not rebuilt here (that
         would drop the card class changes made there, which are not saved):
         they read the new label when the recording is opened again. The wait
         cursor meanwhile (~1 s for 37 min of recording, ~4 s for 14 h)."""
@@ -2352,6 +2353,8 @@ class HolterMainWindow(QDialog):
                 self._replay_panel.update_lorenz(self._metrics_list, session_dir=self.session_dir)
             if hasattr(self, '_expert_panel'):        # its RR trend reads the beats
                 self._expert_panel.update_from_metrics(self._metrics_list, self._summary, session_dir=self.session_dir)
+            if hasattr(self, '_st_panel'):            # the Tend chart's HR graph reads the beats
+                self._st_panel.refresh_hr_graph()
             if hasattr(self, '_hrv_panel'):
                 self._hrv_panel.update_hrv(self._metrics_list, self._summary, session_dir=self.session_dir)
         finally:

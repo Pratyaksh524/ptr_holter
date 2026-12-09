@@ -29,7 +29,8 @@ conclusion say so. Laid out as that screen: top the whole recording's heart
 rate, under it four 5 min rows of RR bars (the shown ECG window and the
 events marked), under them the 12 leads of a 10 s ECG strip with the beat
 labels and HR / RR; right the events (Index, At, Duration, Min HR),
-Reanalyse / Delete / Clear and the Conclusion.
+Reanalyse / Delete / Clear and the Conclusion with Save as conclusion (laid
+out as the HRV tab's, 2026-12-09).
 
 How an event is found (sa_detect_events): the cyclic variation of heart
 rate of obstructive apnea (Guilleminault 1984; Hayano 2011 ACAT, 862
@@ -62,7 +63,8 @@ polysomnography AHI (its additional-information.txt; 2026-12-08): r 0.72,
 the index >= 15 on 17 of the 21 records with AHI >= 15 and under 15 on 13
 of the 14 under (b01: AHI 0.2, index 16.4); not counting the cycles whose
 trough lay before the surge before them matched it worse. The doctor's
-Delete (by the event's surge) / Clear and the Conclusion are saved in the
+Delete (by the event's surge) / Clear and the Conclusion (as typed, or at
+once by Save as conclusion) are saved in the
 recording's folder (sleep_apnea_events.json); Reanalyse brings the deleted
 events back. The report's SLEEP APNEA REPORT page (after the QT REPORT,
 2026-12-08) reads the same events, index and Conclusion (sleep_apnea_summary).
@@ -82,7 +84,7 @@ from PyQt5.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPix
 from PyQt5.QtWidgets import (
     QAbstractItemView, QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
     QPlainTextEdit, QPushButton,
-    QScrollArea, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
 from ..holter_helpers import (
@@ -920,17 +922,46 @@ class _SleepApneaPage(QWidget):
         self._btn_delete.clicked.connect(self._on_delete)
         self._btn_clear.clicked.connect(self._on_clear)
         rl.addLayout(row)
-        ct = QLabel("Conclusion")
-        ct.setStyleSheet(_card_title_style())
-        rl.addWidget(ct)
+        # the Conclusion laid out as the HRV tab's (2026-12-09, the user:
+        # "sleep apnea ka conclusion bhi yha k jaisa bnao same jaise image 2"):
+        # a box with a small "Conclusion" caption over the text, "Save as
+        # conclusion" right of it at the bottom; was a card title over a text
+        # box that took the card's spare height, saved only as typed
+        concl_row = QHBoxLayout()
+        concl_row.setSpacing(8)
+        concl_box = QFrame()
+        concl_box.setObjectName("saConclusion")
+        concl_box.setStyleSheet(f"QFrame#saConclusion{{background:{UI_PANEL_ALT};border:1px solid {UI_BORDER};"
+                                f"border-radius:8px;}}")
+        # its width out of the card's size hint: the splitter shares its
+        # width by hint x stretch, and the text box's 256 px hint beside the
+        # button widened this card from 791 to 1005 px of 1802 (the RR rows
+        # and ECG narrower); it takes the row's width the button leaves
+        concl_box.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        cb_l = QVBoxLayout(concl_box)
+        cb_l.setContentsMargins(8, 6, 8, 8)
+        cb_l.setSpacing(4)
+        cap = QLabel("Conclusion")
+        cap.setStyleSheet(f"color:{UI_MUTED};font-size:11px;font-weight:bold;background:transparent;border:none;")
+        cb_l.addWidget(cap)
         self._conclusion = QPlainTextEdit()
-        self._conclusion.setStyleSheet(
-            f"QPlainTextEdit{{background:{UI_PANEL_ALT};color:{UI_TEXT};border:1px solid {UI_BORDER};"
-            f"border-radius:6px;font-size:12px;padding:6px;}}"
-            f"QPlainTextEdit:focus{{border:1px solid {UI_ACCENT};}}")
-        self._conclusion.setMinimumHeight(110)
+        self._conclusion.setStyleSheet(f"QPlainTextEdit{{background:{UI_PANEL};color:{UI_TEXT};"
+                                       f"border:1px solid {UI_BORDER};border-radius:6px;font-size:12px;padding:4px;}}")
+        self._conclusion.setFixedHeight(110)
         self._conclusion.textChanged.connect(lambda: self._save_timer.start())
-        rl.addWidget(self._conclusion)
+        cb_l.addWidget(self._conclusion)
+        concl_row.addWidget(concl_box, 1)
+        tbtn = QVBoxLayout()
+        tbtn.setSpacing(8)
+        tbtn.addStretch(1)
+        self._btn_save_concl = QPushButton("Save as conclusion")
+        self._btn_save_concl.setStyleSheet(_style_btn())
+        self._btn_save_concl.setCursor(Qt.PointingHandCursor)
+        self._btn_save_concl.setToolTip("Save the conclusion -- the report prints it on its Sleep Apnea page")
+        self._btn_save_concl.clicked.connect(self._on_save_conclusion)
+        tbtn.addWidget(self._btn_save_concl)
+        concl_row.addLayout(tbtn)
+        rl.addLayout(concl_row)
         split.addWidget(right)
         split.setStretchFactor(0, 74)
         split.setStretchFactor(1, 26)
@@ -1005,13 +1036,39 @@ class _SleepApneaPage(QWidget):
         self._conclusion.setPlainText(self._edits.get('conclusion') or self._auto_conclusion)
         self._conclusion.blockSignals(False)
 
-    def _save_conclusion(self):
-        """The doctor's text (the proposed one is not saved as theirs)."""
+    def _save_conclusion(self) -> bool:
+        """The doctor's text (the proposed one is not saved as theirs: the
+        report prints it anyway). True when on disk."""
         if not self._session_dir:
-            return
+            return False
         text = self._conclusion.toPlainText().strip()
         self._edits['conclusion'] = '' if text == self._auto_conclusion.strip() else text
-        save_sleep_apnea_edits(self._session_dir, self._edits)
+        return save_sleep_apnea_edits(self._session_dir, self._edits)
+
+    def _on_save_conclusion(self):
+        """Save as conclusion, as the HRV / ST TENDENCY tabs' button
+        (2026-12-09, the user): the Conclusion saved now (as typing saves it
+        after a moment) -- the report prints it on its SLEEP APNEA REPORT
+        page ("Sleep Apnea Conclusion:"); the same messages
+        (holter_hrv._message). That page needs the analysed recording
+        (sleep_apnea_summary), the message says so before."""
+        from PyQt5.QtWidgets import QMessageBox
+        from .holter_hrv import _message
+        if not self._conclusion.toPlainText().strip():
+            _message(self, "Save as conclusion", "Write the conclusion first.")
+            return
+        if not self._session_dir:
+            _message(self, "Save as conclusion", "Open a recording first.")
+            return
+        self._save_timer.stop()
+        if self._save_conclusion():
+            _message(self, "Save as conclusion",
+                     "Conclusion saved. The report prints it on the Sleep Apnea page." if self._screen is not None
+                     else "Conclusion saved. The report prints it on the Sleep Apnea page once the recording "
+                          "is analysed.")
+        else:
+            _message(self, "Save as conclusion", f"Could not save the conclusion ({_SA_EVENTS_FILE}).",
+                     QMessageBox.Warning)
 
     # -- buttons -----------------------------------------------------------
     def _on_reanalyse(self):

@@ -81,11 +81,11 @@ def lead_strip_cell(canvas: QWidget, lead_name: str) -> QFrame:
 
 class RRTrendCanvas(HolterRRTrendCanvas):
     """The RR / heart rate trend of the full recording on the LORENZ,
-    OVERVIEW and REPLAY tabs, as a clinical Holter draws it (2026-12-09,
-    the user: from the complete recording, 1 minute chunks, a 48 h axis,
-    the module's green look; the old canvas, holter_widgets, drew a 2 px
-    line plus a 4 px dot on every beat -- a dotted band, 0.7 s a paint on
-    14 h -- and is still used by the ST tab).
+    OVERVIEW and REPLAY tabs and the ST TENDENCY tab's HR graph (Tend
+    chart), as a clinical Holter draws it (2026-12-09, the user: from the
+    complete recording, 1 minute chunks, a 48 h axis, the module's green
+    look; the old canvas, holter_widgets, drew a 2 px line plus a 4 px dot
+    on every beat -- a dotted band, 0.7 s a paint on 14 h).
 
     The R-Rs: every R-R of the recording between two beats whose QRS was
     read -- the PVC / PAC detector's beats with the doctor's labels
@@ -110,7 +110,9 @@ class RRTrendCanvas(HolterRRTrendCanvas):
     length (the user's choice: a 30 min recording takes ~1% of the width);
     a longer recording up to its last hour. Clock labels every 4 h, D2 / D3
     at midnight; hours from the start without a start time. The parent's
-    plot area; _nearest_index / clicked give the nearest minute."""
+    plot area; _nearest_index / clicked give the nearest minute, time_of
+    its time. set_cursor: the replay position as a line (the ST tab; the
+    other tabs set none)."""
 
     LINE = QColor(COL_GREEN)
     _BAND_ALPHA = 70
@@ -124,6 +126,7 @@ class RRTrendCanvas(HolterRRTrendCanvas):
         self._t0 = None                 # the recording's start, s since the epoch (clock axis)
         self._t_end = 0.0               # the last beat's time, s from the start
         self._minutes = None            # numpy arrays 't', 'mean', 'lo', 'hi', 'run' of the minutes that count
+        self._cursor = None             # the replay position, s from the start (set_cursor)
 
     # -- data ---------------------------------------------------------------
     def set_beats(self, beats, classes, start_epoch=None):
@@ -208,6 +211,21 @@ class RRTrendCanvas(HolterRRTrendCanvas):
         a0, length = self._axis()
         t = a0 + (x_pos - rect.left()) / rect.width() * length
         return int(np.argmin(np.abs(self._minutes['t'] - t)))
+
+    def time_of(self, index: int):
+        """The time (s from the start) of minute `index` of clicked: the
+        middle of its part inside the recording; None when there is none."""
+        m = self._minutes
+        if m is None or not 0 <= int(index) < m['t'].size:
+            return None
+        return float(m['t'][int(index)])
+
+    def set_cursor(self, t):
+        """The replay position (s from the start) as a line; None: none."""
+        t = None if t is None else float(t)
+        if t != self._cursor:
+            self._cursor = t
+            self.update()
 
     # -- painting -----------------------------------------------------------
     def paintEvent(self, event):
@@ -302,6 +320,10 @@ class RRTrendCanvas(HolterRRTrendCanvas):
             p.setBrush(Qt.NoBrush)
             p.setPen(pen)
             p.drawPolyline(QPolygonF([QPointF(float(xs[k]), float(ym[k])) for k in i]))
+        if self._cursor is not None:    # the replay position, as on the ST tab's lead trends
+            x = rect.left() + (self._cursor - a0) / length * rect.width()
+            p.setPen(QPen(QColor(255, 255, 255, 150), 1))
+            p.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
         p.end()
 
 

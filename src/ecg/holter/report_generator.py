@@ -2717,17 +2717,29 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     story.append(_t_table)
 
     # the ST TENDENCY tab's Conclusion (panels.holter_st, the recording's
-    # st_tendency.json), when the doctor wrote one
+    # st_tendency.json) in a box, as the HRV SUMMARY page's Conclusion
+    # (2026-12-09, the user: "esa hi conclusion ST/T Conclusion me"): always,
+    # empty when the doctor wrote none; was a bold "ST / T Conclusion" line
+    # and the text under it, only when written. At least 16 mm (the SLEEP
+    # APNEA page's; HRV's 26 mm would not fit under 4-5 T wave rows on this
+    # page), taller with the text; label and box on one page.
     try:
         from .panels.holter_st import load_st_doctor
         _st_conclusion = str(load_st_doctor(session_dir).get('conclusion') or '').strip()
     except Exception:
         _st_conclusion = ''
-    if _st_conclusion:
-        from xml.sax.saxutils import escape as _xml_escape
-        story.append(Spacer(1, 4*mm))
-        story.append(Paragraph("<b>ST / T Conclusion</b>", body_style))
-        story.append(Paragraph(_xml_escape(_st_conclusion).replace('\n', '<br/>'), body_style))
+    from reportlab.platypus import KeepTogether
+    from xml.sax.saxutils import escape as _xml_escape
+    story.append(Spacer(1, 3*mm))
+    _st_concl_p = Paragraph(_xml_escape(_st_conclusion).replace('\n', '<br/>'), body_style)
+    _st_concl_h = _st_concl_p.wrap(175*mm - 8*mm, 1000*mm)[1]
+    _st_concl_t = Table([[_st_concl_p]], colWidths=[175*mm], rowHeights=[max(16*mm, _st_concl_h + 6*mm)])
+    _st_concl_t.setStyle(TableStyle([('BOX', (0, 0), (-1, -1), 0.6, BORDER),
+                                     ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                                     ('LEFTPADDING', (0, 0), (-1, -1), 4*mm),
+                                     ('RIGHTPADDING', (0, 0), (-1, -1), 4*mm),
+                                     ('TOPPADDING', (0, 0), (-1, -1), 3*mm)]))
+    story.append(KeepTogether([Paragraph("<b>ST / T Conclusion:</b>", body_style), _st_concl_t]))
 
     # -------------------------------------------------------------------------
     # PAGE 4: HRV SUMMARY REPORT -- a clinical Holter's HRV summary page: the
@@ -2758,7 +2770,8 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         _hrv_conclusion = ''
     from xml.sax.saxutils import escape as _xml_escape
     story.append(Spacer(1, 3*mm))
-    story.append(Paragraph("<b>Conclusion:</b>", body_style))
+    # "HRV Conclusion:" (2026-12-09, the user; was "Conclusion:")
+    story.append(Paragraph("<b>HRV Conclusion:</b>", body_style))
     _concl_p = Paragraph(_xml_escape(_hrv_conclusion).replace('\n', '<br/>'), body_style)
     _concl_h = _concl_p.wrap(175*mm - 8*mm, 1000*mm)[1]
     _concl_table = Table([[_concl_p]], colWidths=[175*mm], rowHeights=[max(26*mm, _concl_h + 6*mm)])
@@ -3418,7 +3431,8 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             story.append(_sa_table)
             from xml.sax.saxutils import escape as _xml_escape
             story.append(Spacer(1, 3*mm))
-            story.append(Paragraph("<b>Conclusion:</b>", body_style))
+            # "Sleep Apnea Conclusion:" (2026-12-09, the user; was "Conclusion:")
+            story.append(Paragraph("<b>Sleep Apnea Conclusion:</b>", body_style))
             _sa_concl = Paragraph(_xml_escape(_sa['conclusion']).replace('\n', '<br/>'), body_style)
             _sa_concl_h = _sa_concl.wrap(175*mm - 8*mm, 1000*mm)[1]
             _sa_concl_t = Table([[_sa_concl]], colWidths=[175*mm], rowHeights=[max(16*mm, _sa_concl_h + 6*mm)])
