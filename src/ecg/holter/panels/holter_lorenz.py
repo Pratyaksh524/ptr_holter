@@ -12,8 +12,8 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
-from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QThread, QTimer, Qt, QObject, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QPixmap
+from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QThread, QTimer, Qt, QObject, pyqtSignal
+from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import (
     QApplication, QAbstractItemView, QButtonGroup, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
@@ -39,7 +39,7 @@ from ..holter_helpers import (
     UI_ACCENT, UI_ACCENT_HOVER, UI_BG, UI_BORDER, UI_CARD, UI_MUTED, UI_PANEL, UI_PANEL_ALT,
     UI_SUCCESS, UI_TEXT, UI_WARNING, _class_matches_filter, _find_latest_completed_session,
     _format_system_time, _get_recording_start_end_times, _metrics_duration_sec,
-    _normalize_beat_class, _normalize_patient_info, _resolve_recordings_dir, _sec_to_hms,
+    _normalize_beat_class, _normalize_patient_info, _recording_start_time, _resolve_recordings_dir, _sec_to_hms,
     _style_active_btn, _style_btn, _style_filter_btn, _table_style, _template_filter_key,
     _overview_table_style,
 )
@@ -57,9 +57,9 @@ def lead_strip_cell(canvas: QWidget, lead_name: str) -> QFrame:
     """`canvas` (an ECG strip) in one cell of this tab's look: a dark frame
     with rounded corners, the strip filling it, and `lead_name` as a tag
     over the strip's top-left corner (clicks go through it to the strip).
-    The 12-lead cells of the LORENZ tab and the bottom Lead II strips of the
-    LORENZ and Histogram tabs are built with it. The cell is
-    LEAD_CELL_EXTRA_PX taller than the strip."""
+    The 12-lead cells of the LORENZ tab and its bottom Lead II strip are
+    built with it (the HISTOGRAM tab's Lead II strip was too, until
+    2026-12-09). The cell is LEAD_CELL_EXTRA_PX taller than the strip."""
     frame = QFrame()
     frame.setObjectName("lzLeadFrame")
     frame.setStyleSheet(f"QFrame#lzLeadFrame{{background:{COL_BLACK};border:1px solid {UI_BORDER};"
@@ -77,6 +77,254 @@ def lead_strip_cell(canvas: QWidget, lead_name: str) -> QFrame:
     tag.move(6, 5)
     tag.raise_()
     return frame
+
+
+class RRTrendCanvas(HolterRRTrendCanvas):
+    """The RR / heart rate trend of the full recording on the LORENZ,
+    OVERVIEW and REPLAY tabs and the ST TENDENCY tab's HR graph (Tend
+    chart), as a clinical Holter draws it (2026-12-09, the user: from the
+    complete recording, 1 minute chunks, a 48 h axis, the module's green
+    look; the old canvas, holter_widgets, drew a 2 px line plus a 4 px dot
+    on every beat -- a dotted band, 0.7 s a paint on 14 h).
+
+    The R-Rs: every R-R of the recording between two beats whose QRS was
+    read -- the PVC / PAC detector's beats with the doctor's labels
+    (set_beats), neither a 'Q' (not read) nor inside a Ventricular
+    Fibrillation segment (waves, not beats), at most _MAX_RR_SEC (longer:
+    no beats found there). Beats of Artifact and Unidentified segments
+    count when read -- the report leaves them out of its counts
+    (CLINICAL_LOGIC 3.3), but their R-R is real: on 2026-11-28 15:04:51
+    the Artifact of 15:24:51 - 15:31:35 is mains noise over a clear 200 bpm
+    SVT (a QRS every 300 ms on Lead II). While recording (no beats saved):
+    the live chunks' R-Rs (set_points).
+
+    The minutes: R-Rs go to the clock minute they end in; a minute's value
+    is the mean R-R (the line; HR mode: 60000 / it, the minute's mean heart
+    rate) and its shortest - longest R-R (the band behind it: PVCs and
+    pauses). A minute counts when its R-Rs cover at least _MIN_COVER of its
+    part inside the recording; the others are gaps -- the line and band
+    stop there and start again after (clinical: no value where the signal
+    is not readable; the old canvas drew straight across).
+
+    The axis: 48 h from the recording's starting clock hour, whatever its
+    length (the user's choice: a 30 min recording takes ~1% of the width);
+    a longer recording up to its last hour. Clock labels every 4 h, D2 / D3
+    at midnight; hours from the start without a start time. The parent's
+    plot area; _nearest_index / clicked give the nearest minute, time_of
+    its time. set_cursor: the replay position as a line (the ST tab; the
+    other tabs set none)."""
+
+    LINE = QColor(COL_GREEN)
+    _BAND_ALPHA = 70
+    _MAX_RR_SEC = 10.0                  # an R-R longer: no beats found there, not an R-R
+    _MIN_RR_MS = 200.0                  # live chunks: shorter is not a heartbeat (300 bpm)
+    _MIN_COVER = 0.5                    # of a minute (inside the recording) its R-Rs must cover
+    _AXIS_HOURS = 48
+
+    def __init__(self, parent=None, title: str = ""):
+        super().__init__(parent, title=title)
+        self._t0 = None                 # the recording's start, s since the epoch (clock axis)
+        self._t_end = 0.0               # the last beat's time, s from the start
+        self._minutes = None            # numpy arrays 't', 'mean', 'lo', 'hi', 'run' of the minutes that count
+        self._cursor = None             # the replay position, s from the start (set_cursor)
+
+    # -- data ---------------------------------------------------------------
+    def set_beats(self, beats, classes, start_epoch=None):
+        """`beats` (the detector's, with the doctor's labels, in time order)
+        and their classes -- lorenz_beats.saved_beat_classes; the R-Rs
+        between read beats (class docstring), in minutes."""
+        rr = []
+        prev = None                     # the beat before: (its time, read)
+        for b, cls in zip(beats or [], classes or []):
+            t = float(b.get('timestamp', 0.0) or 0.0)
+            read = str(b.get('label', 'N')) != 'Q' and cls != 'Other'
+            if read and prev is not None and prev[1] and 0.0 < t - prev[0] <= self._MAX_RR_SEC:
+                rr.append((t, (t - prev[0]) * 1000.0))
+            prev = (t, read)
+        self._set_rr(rr, start_epoch, prev[0] if prev is not None else 0.0)
+
+    def set_points(self, points, start_epoch=None):
+        """The parent's (t s, R-R ms) points -- the live chunks' R-Rs while
+        recording -- in minutes; R-Rs under _MIN_RR_MS or over _MAX_RR_SEC
+        left out."""
+        super().set_points(points, start_epoch)
+        raw = list(self._points)
+        rr = [(t, v) for t, v in raw if self._MIN_RR_MS <= v <= self._MAX_RR_SEC * 1000.0]
+        self._set_rr(rr, start_epoch, max((t for t, _ in raw), default=0.0))
+
+    def _set_rr(self, rr, start_epoch, t_end: float):
+        """The minutes of the R-Rs `rr` [(t of the beat ending it, ms)]."""
+        try:
+            t0 = float(start_epoch)
+            self._t0 = t0 if t0 > 1e9 else None
+        except (TypeError, ValueError):
+            self._t0 = None
+        self._t_end = float(t_end)
+        self._minutes = None
+        self._points, self._values = [], []
+        if rr:
+            t = np.array([q[0] for q in rr], dtype=float)
+            v = np.array([q[1] for q in rr], dtype=float)
+            base = self._t0 or 0.0      # clock minutes (a time zone is whole minutes)
+            key = np.floor((base + t) / 60.0).astype(np.int64)
+            minute, inv = np.unique(key, return_inverse=True)
+            total = np.bincount(inv, weights=v)
+            mean = total / np.bincount(inv)
+            lo = np.full(minute.size, np.inf)
+            hi = np.full(minute.size, -np.inf)
+            np.minimum.at(lo, inv, v)
+            np.maximum.at(hi, inv, v)
+            a = np.maximum(minute * 60.0 - base, 0.0)               # the minute inside the recording
+            b = np.minimum(minute * 60.0 - base + 60.0, max(self._t_end, float(t[-1])))
+            ok = total / 1000.0 >= self._MIN_COVER * np.maximum(b - a, 1.0)
+            if ok.any():
+                m = minute[ok]
+                run = np.cumsum(np.r_[1, np.diff(m) != 1])          # consecutive minutes: one line
+                self._minutes = {'t': ((a + b) / 2.0)[ok], 'mean': mean[ok], 'lo': lo[ok], 'hi': hi[ok],
+                                 'run': run}
+                self._points = list(zip(self._minutes['t'].tolist(), self._minutes['mean'].tolist()))
+                self._values = [q[1] for q in self._points]
+        self.update()
+
+    # -- axis ---------------------------------------------------------------
+    def _axis(self):
+        """(axis start, axis length) in s from the recording start: from the
+        starting clock hour, _AXIS_HOURS -- longer only for a longer
+        recording (to its last hour)."""
+        off = 0.0
+        if self._t0 is not None:
+            st = datetime.fromtimestamp(self._t0)
+            off = -(st.minute * 60 + st.second + st.microsecond / 1e6)
+        length = max(self._AXIS_HOURS * 3600.0, math.ceil((self._t_end - off) / 3600.0) * 3600.0)
+        return off, length
+
+    def _plot_rect(self) -> QRectF:
+        return QRectF(self.rect().adjusted(46, 22, -14, -20))     # the parent's plot area
+
+    def _nearest_index(self, x_pos: int):
+        """The minute nearest to `x_pos` (the parent's mousePressEvent / clicked)."""
+        if not self._points:
+            return None
+        rect = self._plot_rect()
+        if rect.width() <= 0:
+            return 0
+        a0, length = self._axis()
+        t = a0 + (x_pos - rect.left()) / rect.width() * length
+        return int(np.argmin(np.abs(self._minutes['t'] - t)))
+
+    def time_of(self, index: int):
+        """The time (s from the start) of minute `index` of clicked: the
+        middle of its part inside the recording; None when there is none."""
+        m = self._minutes
+        if m is None or not 0 <= int(index) < m['t'].size:
+            return None
+        return float(m['t'][int(index)])
+
+    def set_cursor(self, t):
+        """The replay position (s from the start) as a line; None: none."""
+        t = None if t is None else float(t)
+        if t != self._cursor:
+            self._cursor = t
+            self.update()
+
+    # -- painting -----------------------------------------------------------
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(COL_BLACK))
+        p.setRenderHint(QPainter.Antialiasing, True)
+        rect = self._plot_rect()
+        hr = str(getattr(self, "_mode", "") or "").upper() == "HR"
+        title = self._title
+        if not hr and "Heart Rate" in title:
+            title = title.replace("Heart Rate", "RR Interval")
+        elif hr and "RR Interval" in title:
+            title = title.replace("RR Interval", "Heart Rate")
+        p.setPen(QColor("#FFFFFF"))
+        p.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        p.drawText(12, 13, title)
+        p.setFont(QFont("Segoe UI", 8))
+        fm = p.fontMetrics()
+        label = QColor("#B0BEC5")
+        grid = QPen(QColor(255, 255, 255, 18), 1)
+        note = "1 min mean  \u00B7  band: min \u2013 max"
+        p.setPen(label)
+        p.drawText(int(rect.right() - fm.horizontalAdvance(note)), 13, note)
+        p.setPen(QPen(QColor("#243242"), 1))
+        p.drawRect(rect)
+        # y: R-R 0 - 3000 ms (a line every 1000) or heart rate 0 - 300 bpm (every 75)
+        y_max = 300.0 if hr else 3000.0
+        for val in ((0.0, 75.0, 150.0, 225.0, 300.0) if hr else (0.0, 1000.0, 2000.0, 3000.0)):
+            y = rect.bottom() - val / y_max * rect.height()
+            p.setPen(grid)
+            p.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
+            p.setPen(label)
+            p.drawLine(QPointF(rect.left() - 4, y), QPointF(rect.left(), y))
+            txt = f"{int(val)}"
+            p.drawText(int(rect.left() - 6 - fm.horizontalAdvance(txt)), int(y + fm.ascent() / 2 - 1), txt)
+        # x: the clock hours, every 4 (6 past 48 h), "D2" at midnight
+        a0, length = self._axis()
+        hours = int(round(length / 3600.0))
+        step_h = 4 if hours <= 48 else 6
+        start_hour = datetime.fromtimestamp(self._t0 + a0).hour if self._t0 is not None else 0
+        x_of = lambda sec: rect.left() + (sec - a0) / length * rect.width()
+        for h in range(hours + 1):
+            if (start_hour + h) % step_h:
+                continue
+            sec = a0 + h * 3600.0
+            x = x_of(sec)
+            p.setPen(grid)
+            p.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+            p.setPen(label)
+            p.drawLine(QPointF(x, rect.bottom()), QPointF(x, rect.bottom() + 4))
+            if self._t0 is not None:
+                when = datetime.fromtimestamp(self._t0 + sec)
+                day = (when.date() - datetime.fromtimestamp(self._t0).date()).days
+                txt = f"D{day + 1}" if when.hour == 0 and day > 0 else when.strftime('%H:%M')
+            else:
+                txt = f"{h}h"
+            p.drawText(int(x - fm.horizontalAdvance(txt) / 2), int(rect.bottom() + 4 + fm.ascent()), txt)
+        m = self._minutes
+        if m is None:
+            p.setPen(QColor(UI_MUTED))
+            p.drawText(rect, Qt.AlignCenter, "No trend data")
+            p.end()
+            return
+        # the minutes: the band (shortest - longest) under the mean line
+        if hr:
+            mean, top, bottom = 60000.0 / m['mean'], 60000.0 / m['lo'], 60000.0 / m['hi']
+        else:
+            mean, top, bottom = m['mean'], m['hi'], m['lo']
+        xs = rect.left() + (m['t'] - a0) / length * rect.width()
+        y_of = lambda v: rect.bottom() - np.clip(v / y_max, 0.0, 1.0) * rect.height()
+        ym, yt, yb = y_of(mean), y_of(top), y_of(bottom)
+        p.setClipRect(rect.adjusted(0, -1, 0, 1))
+        band = QColor(self.LINE)
+        band.setAlpha(self._BAND_ALPHA)
+        pen = QPen(self.LINE, 1.4)
+        pen.setJoinStyle(Qt.RoundJoin)
+        for r in np.unique(m['run']):
+            i = np.flatnonzero(m['run'] == r)
+            if i.size == 1:             # a lone minute: its band as a stroke, the mean as a dot
+                x = float(xs[i[0]])
+                p.setPen(QPen(band, 2))
+                p.drawLine(QPointF(x, float(yt[i[0]])), QPointF(x, float(yb[i[0]])))
+                p.setPen(Qt.NoPen)
+                p.setBrush(self.LINE)
+                p.drawEllipse(QPointF(x, float(ym[i[0]])), 1.5, 1.5)
+                continue
+            edge = [QPointF(float(xs[k]), float(yt[k])) for k in i] + \
+                   [QPointF(float(xs[k]), float(yb[k])) for k in i[::-1]]
+            p.setPen(Qt.NoPen)
+            p.setBrush(band)
+            p.drawPolygon(QPolygonF(edge))
+            p.setBrush(Qt.NoBrush)
+            p.setPen(pen)
+            p.drawPolyline(QPolygonF([QPointF(float(xs[k]), float(ym[k])) for k in i]))
+        if self._cursor is not None:    # the replay position, as on the ST tab's lead trends
+            x = rect.left() + (self._cursor - a0) / length * rect.width()
+            p.setPen(QPen(QColor(255, 255, 255, 150), 1))
+            p.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+        p.end()
 
 
 class FreehandLorenzCanvas(LorenzCanvas):
@@ -293,8 +541,8 @@ class HolterLorenzPanel(QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(4)
 
-        # Top Section: Single RR Trend Canvas for Full Recording
-        self.rr_trend_canvas = HolterRRTrendCanvas(self, title="RR Trend (Full Recording)")
+        # Top Section: the RR trend of the full recording (RRTrendCanvas)
+        self.rr_trend_canvas = RRTrendCanvas(self, title="RR Trend (Full Recording)")
         self.rr_trend_canvas.setFixedHeight(120)
         
         layout.addWidget(self.rr_trend_canvas)
@@ -502,7 +750,7 @@ class HolterLorenzPanel(QWidget):
             self.duration_sec = duration_sec
         if session_dir is not None:
             self._lorenz_session_dir = session_dir
-        from ..lorenz_beats import lorenz_points, CLASS_NAMES
+        from ..lorenz_beats import lorenz_points, saved_beat_classes, CLASS_NAMES
         self._beat_points = lorenz_points(getattr(self, '_lorenz_session_dir', None))
         self._update_class_counts(CLASS_NAMES)
             
@@ -546,14 +794,21 @@ class HolterLorenzPanel(QWidget):
                 rr_all.append(rr_val)
                 rr_classes.append(beat_class)
                 
-        start_epoch = None
-        if self._metrics_list:
+        # the clock axis's start: the recording's start time (its index), else
+        # the first chunk's timestamp (RRTrendCanvas takes it only when it is one)
+        sd = getattr(self, '_lorenz_session_dir', None)
+        start_epoch = _recording_start_time(sd) if sd else None
+        if start_epoch is None and self._metrics_list:
             start_epoch = self._metrics_list[0].get('timestamp')
 
-        if self._beat_points is not None:
-            # the trend shows the same beats as the plot
+        got = saved_beat_classes(sd) if self._beat_points is not None else None
+        if got is not None:
+            # the trend: every R-R of the recording between two beats whose
+            # QRS was read, in 1 min chunks on a 48 h axis (RRTrendCanvas)
             pts = [(p[0], p[1]) for p in self._beat_points]
-        self.rr_trend_canvas.set_points(pts, start_epoch)
+            self.rr_trend_canvas.set_beats(got[0], got[1], start_epoch)
+        else:
+            self.rr_trend_canvas.set_points(pts, start_epoch)
         self._pts = pts
         self._rr_all = rr_all
         self._rr_classes = rr_classes

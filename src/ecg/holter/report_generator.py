@@ -821,8 +821,8 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
     path = os.path.join(session_dir or '', 'recording.ecgh')
     if not session_dir or not os.path.exists(path):
         return None
-    from .ectopic_beats_detector import get_cached_ectopic_beats
-    beats = get_cached_ectopic_beats(path)
+    from .beat_label_edits import edited_cached_beats
+    beats = edited_cached_beats(path)       # with the doctor's beat labels (beat_label_edits)
     if beats is None:
         return None
     beats = sorted(beats, key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
@@ -1627,8 +1627,15 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             if os.path.exists(_ecgh):
                 _rd = ECGHFileReader(_ecgh)
                 try:
-                    _ectopic_raw = detect_ectopic_beats(_rd)
+                    # with the doctor's beat labels (beat_label_edits); the
+                    # 'edited' mark carried over to the pattern beats (same
+                    # order), for beat_classes below
+                    from .beat_label_edits import apply_beat_edits
+                    _ectopic_raw = apply_beat_edits(detect_ectopic_beats(_rd), session_dir)
                     _grid_beats = pattern_beats(_ectopic_raw, _grid_metrics)
+                    for _g, _r in zip(_grid_beats, _ectopic_raw):
+                        if _r.get('edited'):
+                            _g['edited'] = True
                     _grid_beats_from_detector = True
                     # the auto segments that detection ran with (cached by it),
                     # whether or not "Auto Arrhythmia Detection" was clicked:
@@ -2710,17 +2717,29 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     story.append(_t_table)
 
     # the ST TENDENCY tab's Conclusion (panels.holter_st, the recording's
-    # st_tendency.json), when the doctor wrote one
+    # st_tendency.json) in a box, as the HRV SUMMARY page's Conclusion
+    # (2026-12-09, the user: "esa hi conclusion ST/T Conclusion me"): always,
+    # empty when the doctor wrote none; was a bold "ST / T Conclusion" line
+    # and the text under it, only when written. At least 16 mm (the SLEEP
+    # APNEA page's; HRV's 26 mm would not fit under 4-5 T wave rows on this
+    # page), taller with the text; label and box on one page.
     try:
         from .panels.holter_st import load_st_doctor
         _st_conclusion = str(load_st_doctor(session_dir).get('conclusion') or '').strip()
     except Exception:
         _st_conclusion = ''
-    if _st_conclusion:
-        from xml.sax.saxutils import escape as _xml_escape
-        story.append(Spacer(1, 4*mm))
-        story.append(Paragraph("<b>ST / T Conclusion</b>", body_style))
-        story.append(Paragraph(_xml_escape(_st_conclusion).replace('\n', '<br/>'), body_style))
+    from reportlab.platypus import KeepTogether
+    from xml.sax.saxutils import escape as _xml_escape
+    story.append(Spacer(1, 3*mm))
+    _st_concl_p = Paragraph(_xml_escape(_st_conclusion).replace('\n', '<br/>'), body_style)
+    _st_concl_h = _st_concl_p.wrap(175*mm - 8*mm, 1000*mm)[1]
+    _st_concl_t = Table([[_st_concl_p]], colWidths=[175*mm], rowHeights=[max(16*mm, _st_concl_h + 6*mm)])
+    _st_concl_t.setStyle(TableStyle([('BOX', (0, 0), (-1, -1), 0.6, BORDER),
+                                     ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                                     ('LEFTPADDING', (0, 0), (-1, -1), 4*mm),
+                                     ('RIGHTPADDING', (0, 0), (-1, -1), 4*mm),
+                                     ('TOPPADDING', (0, 0), (-1, -1), 3*mm)]))
+    story.append(KeepTogether([Paragraph("<b>ST / T Conclusion:</b>", body_style), _st_concl_t]))
 
     # -------------------------------------------------------------------------
     # PAGE 4: HRV SUMMARY REPORT -- a clinical Holter's HRV summary page: the
@@ -2751,7 +2770,8 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         _hrv_conclusion = ''
     from xml.sax.saxutils import escape as _xml_escape
     story.append(Spacer(1, 3*mm))
-    story.append(Paragraph("<b>Conclusion:</b>", body_style))
+    # "HRV Conclusion:" (2026-12-09, the user; was "Conclusion:")
+    story.append(Paragraph("<b>HRV Conclusion:</b>", body_style))
     _concl_p = Paragraph(_xml_escape(_hrv_conclusion).replace('\n', '<br/>'), body_style)
     _concl_h = _concl_p.wrap(175*mm - 8*mm, 1000*mm)[1]
     _concl_table = Table([[_concl_p]], colWidths=[175*mm], rowHeights=[max(26*mm, _concl_h + 6*mm)])
@@ -3308,6 +3328,122 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             story.append(_qt_table)
     except Exception as _qt_e:
         print(f"[HolterReport] QT REPORT page skipped: {_qt_e}")
+
+    #    SLEEP APNEA REPORT (2026-12-08, the user: after the QT REPORT, laid
+    #    out as a clinical Holter's sleep apnea page): the UTILITIES > Sleep
+    #    Apnea page's screening as that page shows it
+    #    (holter_utilities.sleep_apnea_summary -- its events after the
+    #    doctor's Delete / Clear, the index per analysed hour, the Conclusion
+    #    the doctor saved there, else the proposed one). The trends
+    #    (_SaTrendChart: the screening's heart rate with the events, the HRV
+    #    tab's SDNN / SDNNIDX / rMSSD), the event figures and the Day / Night
+    #    HRV (_sa_day_night) in the recording's Day / Night hours (RECORD
+    #    SETTINGS > HRV Setting, load_day_night_hours). No page while the
+    #    recording is not analysed.
+    try:
+        from .panels.holter_utilities import sleep_apnea_summary
+        _sa = sleep_apnea_summary(session_dir)
+        if _sa is not None:
+            from .holter_helpers import _recording_start_time
+            from .panels.holter_hrv import recording_nn, hrv_tendency
+            from .panels.holter_record_settings import load_day_night_hours
+            _sa_dur = float(_sa['screen']['duration_sec'] or summary.get('duration_sec', 0) or 0)
+            _sa_start = _recording_start_time(session_dir) or _hour_start
+            _sa_nn = recording_nn(os.path.join(session_dir, 'recording.ecgh'))
+            _sa_trends = hrv_tendency(_sa_nn, _sa_dur) if _sa_nn is not None else {}
+            _sa_hours = load_day_night_hours(session_dir)
+            _sa_dn = _sa_day_night(_sa_nn, _sa_start, _sa_dur, _sa_hours['day'], _sa_hours['night'])
+            story.append(PageBreak())
+            story.append(Paragraph("SLEEP APNEA REPORT", title_style))
+            story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=2*mm))
+            story.append(Spacer(1, 1*mm))
+            story.append(_SaTrendChart(_sa['screen']['hr'], _sa['events'], _sa_trends, _sa_dur, _sa_start))
+            story.append(Spacer(1, 3*mm))
+
+            def _sa_when(_sec):
+                """'D1 HH:MM:SS': the recording's day number and the system time."""
+                if _sa_start:
+                    _d0 = datetime.fromtimestamp(_sa_start).date()
+                    _d = datetime.fromtimestamp(_sa_start + float(_sec))
+                    return f"D{(_d.date() - _d0).days + 1} {_d.strftime('%H:%M:%S')}"
+                return _sec_to_hms(float(_sec))
+
+            def _sa_hms(_sec):
+                _sec = int(round(_sec))
+                return f"{_sec // 3600:02d}:{_sec % 3600 // 60:02d}:{_sec % 60:02d}"
+
+            def _sa_ms(_sec):
+                _sec = int(round(_sec))
+                return f"{_sec // 60:02d}:{_sec % 60:02d}"
+
+            _ev = _sa['events']
+            _ev_durs = [float(e['end']) - float(e['start']) for e in _ev]
+            _longest = max(range(len(_ev)), key=lambda i: _ev_durs[i]) if _ev else None
+            _hours = float(_sa['hours'])
+            _analysed = f"{_hours:.1f} h of {_sa_dur / 3600.0:.1f} h"
+            if _hours < float(_sa['min_hours']):
+                _analysed += f" (under {float(_sa['min_hours']):.0f} h)"
+            _left = [
+                ('Night range', f"{_sa_hours['night'][0]:02d}-{_sa_hours['night'][1]:02d} h"),
+                ('Night duration', _sa_hms(_sa_dn['night_sec']) if _sa_dn['night_sec'] > 0 else '--'),
+                ('Total suspected sleep apnea events', str(len(_ev))),
+                ('Total duration of the events', _sa_hms(sum(_ev_durs)) if _ev else '--'),
+                ('Longest event at', _sa_when(_ev[_longest]['start']) if _ev else '--'),
+                ('Duration of the longest event', _sa_ms(_ev_durs[_longest]) + ' (mm:ss)' if _ev else '--'),
+                ('Events per analysed hour', f"{float(_sa['index']):.1f} / h ({_sa['band']})" if _hours > 0 else '--'),
+                ('Event duration per analysed hour', _sa_ms(sum(_ev_durs) / _hours) + ' (mm:ss) / h'
+                 if _hours > 0 and _ev else '--'),
+                ('Sinus rhythm analysed', _analysed),
+            ]
+
+            def _sa_v(_x, _signed=False):
+                if _x is None:
+                    return '--'
+                return f"{_x:+.0f} ms" if _signed else f"{_x:.0f} ms"
+
+            _right = [('Day range', f"{_sa_hours['day'][0]:02d}-{_sa_hours['day'][1]:02d} h")]
+            for _k, _name in (('sdnn', 'SDNN'), ('sdnnidx', 'SDNNIDX'), ('rmssd', 'rMSSD')):
+                _dv, _nv = _sa_dn['day'].get(_k), _sa_dn['night'].get(_k)
+                _right += [(f"Day {_name}", _sa_v(_dv)), (f"Night {_name}", _sa_v(_nv)),
+                           (f"Day-Night {_name}", _sa_v(_dv - _nv if _dv is not None and _nv is not None else None,
+                                                         _signed=True))]
+            _n = max(len(_left), len(_right))
+            _left += [('', '')] * (_n - len(_left))
+            _right += [('', '')] * (_n - len(_right))
+            _sa_rows = [['Sleep apnea screening (ECG)', '', 'Day / Night HRV', '']]
+            _sa_rows += [[a, b, c, d] for (a, b), (c, d) in zip(_left, _right)]
+            _sa_table = Table(_sa_rows, colWidths=[53*mm, 37*mm, 48*mm, 37*mm])
+            _sa_table.setStyle(TableStyle([
+                ('SPAN', (0, 0), (1, 0)), ('SPAN', (2, 0), (3, 0)),
+                ('BACKGROUND', (0, 0), (-1, 0), GRAY),
+                ('TEXTCOLOR', (0, 0), (-1, -1), DARK),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('FONTNAME', (1, 1), (1, -1), 'Helvetica-Bold'),
+                ('FONTNAME', (3, 1), (3, -1), 'Helvetica-Bold'),
+                ('FONTSIZE', (0, 0), (-1, -1), 7.4),
+                ('ALIGN', (0, 0), (-1, 0), 'CENTER'),
+                ('GRID', (0, 0), (-1, -1), 0.4, BORDER),
+                ('LINEAFTER', (1, 0), (1, -1), 0.8, DARK),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, GRAY]),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('PADDING', (0, 0), (-1, -1), 2.2),
+            ]))
+            story.append(_sa_table)
+            from xml.sax.saxutils import escape as _xml_escape
+            story.append(Spacer(1, 3*mm))
+            # "Sleep Apnea Conclusion:" (2026-12-09, the user; was "Conclusion:")
+            story.append(Paragraph("<b>Sleep Apnea Conclusion:</b>", body_style))
+            _sa_concl = Paragraph(_xml_escape(_sa['conclusion']).replace('\n', '<br/>'), body_style)
+            _sa_concl_h = _sa_concl.wrap(175*mm - 8*mm, 1000*mm)[1]
+            _sa_concl_t = Table([[_sa_concl]], colWidths=[175*mm], rowHeights=[max(16*mm, _sa_concl_h + 6*mm)])
+            _sa_concl_t.setStyle(TableStyle([('BOX', (0, 0), (-1, -1), 0.6, BORDER),
+                                             ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                                             ('LEFTPADDING', (0, 0), (-1, -1), 4*mm),
+                                             ('RIGHTPADDING', (0, 0), (-1, -1), 4*mm),
+                                             ('TOPPADDING', (0, 0), (-1, -1), 3*mm)]))
+            story.append(_sa_concl_t)
+    except Exception as _sa_e:
+        print(f"[HolterReport] SLEEP APNEA REPORT page skipped: {_sa_e}")
 
     #    FULL DISCLOSURE ECG STRIPS                                              
     # User requested: "all waves should be attached to the report for how many time it has run all 12 lead data should go with time stamp"
@@ -4197,6 +4333,189 @@ class _QtHistRow(_Flowable):
             for line in self.lines:
                 c.drawString(bx + 8.0, y, line)
                 y -= step_y
+        c.restoreState()
+
+
+# ---------------------------------------------------------------------------
+# SLEEP APNEA REPORT page (2026-12-08, the user, after a clinical Holter's
+# sleep apnea page): the trends over the whole recording, the figures of the
+# UTILITIES > Sleep Apnea page's events, the Day / Night HRV, the Conclusion.
+# ---------------------------------------------------------------------------
+# Day and Night hours: the recording's own, from RECORD SETTINGS > HRV
+# Setting (holter_record_settings.load_day_night_hours: saved in its folder
+# on Apply / OK; Day 13 - 17 h, Night 23 - 05 h when nothing is saved).
+_SA_CHART_MM = (180.0, 104.0)
+_SA_FS = 6.8
+
+
+def _sa_hour_mask(t, start_epoch: float, hours) -> np.ndarray:
+    """True where the system time of `t` (s from the recording's start)
+    falls in `hours` (a, b) -- across midnight when a > b."""
+    d0 = datetime.fromtimestamp(float(start_epoch))
+    since_midnight = d0.hour * 3600.0 + d0.minute * 60.0 + d0.second + d0.microsecond / 1e6
+    hod = ((since_midnight + np.asarray(t, dtype=float)) % 86400.0) / 3600.0
+    a, b = hours
+    return ((hod >= a) & (hod < b)) if a < b else ((hod >= a) | (hod < b))
+
+
+def _sa_day_night(nn, start_epoch, duration: float, day_hours, night_hours) -> dict:
+    """{'day': {...}, 'night': {...}, 'night_sec'}: SDNN, SDNNIDX and rMSSD
+    (holter_hrv.hrv_figures) of the HRV tab's NN intervals that end in the
+    Day / Night hours (the recording's, load_day_night_hours) -- empty with
+    fewer than a 5 min segment's minimum of NNs (holter_hrv._SEGMENT_MIN_NN)
+    -- and the seconds of the recording in the Night hours. Nothing without
+    the NNs or the recording's start time."""
+    out = {'day': {}, 'night': {}, 'night_sec': 0.0}
+    if not start_epoch or duration <= 0:
+        return out
+    out['night_sec'] = float(np.sum(_sa_hour_mask(np.arange(0.0, float(duration), 1.0), start_epoch,
+                                                  night_hours)))
+    if nn is None or not len(nn['t']):
+        return out
+    from .panels.holter_hrv import hrv_figures, _SEGMENT_MIN_NN
+    for key, hours in (('day', day_hours), ('night', night_hours)):
+        m = _sa_hour_mask(nn['t'], start_epoch, hours)
+        if int(np.sum(m)) < _SEGMENT_MIN_NN:
+            continue
+        f = hrv_figures({k: np.asarray(v)[m] for k, v in nn.items()}, 0.0, float(duration) + 1.0)
+        out[key] = {k: f.get(k) for k in ('sdnn', 'sdnnidx', 'rmssd')}
+    return out
+
+
+class _SaTrendChart(_Flowable):
+    """The SLEEP APNEA REPORT trends over the whole recording on one time
+    axis (system time, "D2" at midnight: the Sleep Apnea page's
+    _time_axis_labels): on top the heart rate the screening reads (the
+    sinus beats' 1 Hz rate, 0 - 200 bpm, each column its min - max, as that
+    page draws it) with the suspected events as bars along its top; under it
+    the HRV tab's SDNN, SDNNIDX and rMSSD trends (holter_hrv.hrv_tendency: a
+    point per 5 min, the line broken where a segment has too few NNs) on
+    that tab's axes, doubled to fit a larger value."""
+
+    def __init__(self, hr, events, trends, duration, start_epoch):
+        super().__init__()
+        self.width, self.height = _SA_CHART_MM[0] * 72.0 / 25.4, _SA_CHART_MM[1] * 72.0 / 25.4
+        self.hr = np.asarray(hr if hr is not None else [], dtype=float)
+        self.events, self.trends = list(events or []), dict(trends or {})
+        self.duration, self.start_epoch = max(1.0, float(duration or 0.0)), start_epoch
+
+    def wrap(self, avail_w, avail_h):
+        return self.width, self.height
+
+    def _panel(self, c, x0, x1, bot, top, name, unit, y_max, labels, px, time_labels):
+        """A frame with its name / unit, 0 and top ticks, the time grid."""
+        from reportlab.lib import colors
+        c.setLineWidth(0.3)
+        c.setStrokeColor(colors.HexColor('#C9D3DC'))
+        c.setDash(2, 2)
+        for sec, _lab in labels:
+            c.line(px(sec), bot, px(sec), top)
+        c.line(x0, (bot + top) / 2.0, x1, (bot + top) / 2.0)
+        c.setDash()
+        c.setStrokeColor(colors.black)
+        c.setLineWidth(0.6)
+        c.rect(x0, bot, x1 - x0, top - bot, stroke=1, fill=0)
+        c.setFillColor(colors.black)
+        c.setFont('Helvetica', _SA_FS)
+        c.drawRightString(x0 - 3.0, bot + 1.5, '0')
+        c.drawRightString(x0 - 3.0, (bot + top) / 2.0 - 2.3, f"{y_max / 2.0:.0f}")
+        c.drawRightString(x0 - 3.0, top - 7.0, f"{y_max:.0f}")
+        c.setFont('Helvetica-Bold', 7.2)
+        c.drawCentredString(22.0, (bot + top) / 2.0 + 2.0, name)
+        c.setFont('Helvetica', _SA_FS)
+        c.drawCentredString(22.0, (bot + top) / 2.0 - 7.0, unit)
+        if time_labels:
+            for sec, lab in labels:
+                c.line(px(sec), bot, px(sec), bot - 2.5)
+                c.drawCentredString(px(sec), bot - 10.0, lab)
+
+    def draw(self):
+        from reportlab.lib import colors
+        from .panels.holter_utilities import _time_axis_labels
+        from .panels.holter_hrv import TREND_ROWS
+        c = self.canv
+        w, h = self.width, self.height
+        x0, x1 = 64.0, w - 8.0
+        dur = self.duration
+        labels = _time_axis_labels(self.start_epoch, dur)
+
+        def px(sec):
+            return x0 + min(1.0, max(0.0, float(sec) / dur)) * (x1 - x0)
+
+        c.saveState()
+        # heart rate
+        hr_top = h - 12.0
+        hr_bot = hr_top - 70.0
+        self._panel(c, x0, x1, hr_bot, hr_top, 'HR', 'bpm', 200.0, labels, px, True)
+        n = self.hr.size
+        if n < 2 or np.isnan(self.hr).all():
+            c.setFillColor(colors.HexColor('#607080'))
+            c.drawCentredString((x0 + x1) / 2.0, (hr_bot + hr_top) / 2.0, 'No analysed sinus beats')
+        else:
+            cols = max(1, int(x1 - x0))
+            edges = np.linspace(0, n, cols + 1).astype(int)
+            c.setStrokeColor(colors.HexColor('#22303C'))
+            c.setLineWidth(0.6)
+            for i in range(cols):
+                seg = self.hr[edges[i]:max(edges[i] + 1, edges[i + 1])]
+                if seg.size == 0 or np.isnan(seg).all():
+                    continue
+                lo, hi = max(0.0, float(np.nanmin(seg))), min(200.0, float(np.nanmax(seg)))
+                y_lo = hr_bot + lo / 200.0 * (hr_top - hr_bot)
+                y_hi = hr_bot + hi / 200.0 * (hr_top - hr_bot)
+                c.line(x0 + i + 0.5, y_lo, x0 + i + 0.5, max(y_hi, y_lo + 0.6))
+        # the events, and what their bars are
+        ev_col = colors.HexColor('#1565C0')
+        c.setFillColor(ev_col)
+        for ev in self.events:
+            a, b = px(ev['start']), px(ev['end'])
+            c.rect(a, hr_top - 4.5, max(1.0, b - a), 3.0, stroke=0, fill=1)
+        c.rect(x1 - 118.0, hr_top + 3.0, 9.0, 3.0, stroke=0, fill=1)
+        c.setFillColor(colors.black)
+        c.setFont('Helvetica', _SA_FS)
+        c.drawString(x1 - 106.0, hr_top + 2.4, f"Suspected sleep apnea event ({len(self.events)})")
+        # SDNN / SDNNIDX / rMSSD, stacked
+        rows = [r for r in TREND_ROWS if r[0] in ('sdnn', 'sdnnidx', 'rmssd')]
+        st_top = hr_bot - 22.0
+        row_h = (st_top - 14.0) / float(len(rows))
+        t = np.asarray(self.trends.get('t', []), dtype=float)
+        for i, (key, name, unit, base) in enumerate(rows):
+            top = st_top - i * row_h
+            bot = top - row_h
+            v = np.asarray(self.trends.get(key, []), dtype=float)
+            ok = np.isfinite(v) if v.size == t.size else np.zeros(0, dtype=bool)
+            y_max = float(base)
+            if ok.any():
+                while float(np.max(v[ok])) > y_max:
+                    y_max *= 2.0
+            self._panel(c, x0, x1, bot, top, name, unit, y_max, labels, px, i == len(rows) - 1)
+            if not ok.any():
+                c.setFillColor(colors.HexColor('#607080'))
+                c.drawCentredString((x0 + x1) / 2.0, (bot + top) / 2.0 - 2.0, 'Too few NN intervals')
+                continue
+            c.setStrokeColor(colors.HexColor('#22303C'))
+            c.setFillColor(colors.HexColor('#22303C'))
+            c.setLineWidth(0.7)
+
+            def py(val):
+                return bot + min(1.0, max(0.0, val / y_max)) * (top - bot)
+            k = 0
+            while k < t.size:
+                if not ok[k]:
+                    k += 1
+                    continue
+                j = k
+                while j + 1 < t.size and ok[j + 1]:
+                    j += 1
+                if j == k:
+                    c.circle(px(t[k]), py(v[k]), 0.9, stroke=0, fill=1)
+                else:
+                    path = c.beginPath()
+                    path.moveTo(px(t[k]), py(v[k]))
+                    for m in range(k + 1, j + 1):
+                        path.lineTo(px(t[m]), py(v[m]))
+                    c.drawPath(path, stroke=1, fill=0)
+                k = j + 1
         c.restoreState()
 
 
