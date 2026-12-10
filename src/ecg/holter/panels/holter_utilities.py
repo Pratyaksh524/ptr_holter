@@ -1678,12 +1678,6 @@ class _QtDispersionPage(QWidget):
         rl.addWidget(self._beat_info)
         self._beat = _QtBeatCanvas()
         rl.addWidget(self._beat, 1)
-        note = QLabel("Blue: QRS onset (all leads). Yellow: the lead's T end (tangent). One scale for all "
-                      "leads. '--': not measured (T wave under 0.15 mV, a noisy lead, its T peak far from "
-                      "the other leads', Atrial Flutter, or a signal that can't be read).")
-        note.setWordWrap(True)
-        note.setStyleSheet(f"color:{UI_MUTED};font-size:10px;background:transparent;border:none;")
-        rl.addWidget(note)
         split.addWidget(right)
         split.setStretchFactor(0, 76)
         split.setStretchFactor(1, 24)

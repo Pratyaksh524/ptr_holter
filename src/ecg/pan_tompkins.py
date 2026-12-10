@@ -1,3 +1,4 @@
+import bisect
 import numpy as np
 from scipy.signal import butter, filtfilt
 from scipy.ndimage import uniform_filter1d
@@ -349,6 +350,28 @@ def pan_tompkins(ecg, fs=500, step_shape_match=True, split_shape_match=False):
             if all(abs(r - int(have[q])) >= gap for q in (j - 1, j) if 0 <= q < have.size):
                 if not extra or r - extra[-1] >= gap:
                     extra.append(r)
+        # Step 7 keeps one R per 0.22 s as well, so in a fast run it drops
+        # the R of a beat 0.20-0.22 s after the one before it (a first-pass
+        # peak on the second hump of a beat -- see FAST_LINK_SEC). Such a
+        # dropped R comes back when it is within FAST_LINK_SEC of a
+        # fast-rate beat and FAST_GAP_SEC from every beat kept so far.
+        # Without fast-rate beats nothing here runs.
+        link = int(round(FAST_LINK_SEC * fs))
+        fast_arr = np.asarray(sorted(int(p) for p in fast), dtype=int)
+        kept7 = set(dedup)
+        taken = sorted(have.tolist() + extra)
+        for r in r_locs:
+            r = int(r)
+            if r in kept7:
+                continue
+            j = int(np.searchsorted(fast_arr, r))
+            if not any(abs(r - int(fast_arr[q])) <= link
+                       for q in (j - 1, j) if 0 <= q < fast_arr.size):
+                continue
+            j = bisect.bisect_left(taken, r)
+            if all(abs(r - taken[q]) >= gap for q in (j - 1, j) if 0 <= q < len(taken)):
+                bisect.insort(taken, r)
+                extra.append(r)
         dedup = dedup + extra
 
     without_shape = np.array(sorted(dedup + added), dtype=int)

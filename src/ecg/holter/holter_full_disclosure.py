@@ -34,8 +34,8 @@ from PyQt5.QtWidgets import (
     QFrame, QSpinBox, QScrollBar, QSizePolicy, QApplication, QTabBar,
     QScrollArea,
 )
-from PyQt5.QtCore import Qt, QEvent, QRect, QTimer
-from PyQt5.QtGui import QPainter, QPen, QColor
+from PyQt5.QtCore import Qt, QEvent, QRect, QTimer, QSize, QPointF
+from PyQt5.QtGui import QPainter, QPen, QColor, QPixmap, QIcon
 
 try:
     from .theme import (COL_BLACK, COL_DARK, COL_GREEN, COL_GREEN_DRK, COL_WHITE, COL_GRID_MAJOR, COL_GRID_MINOR,
@@ -157,6 +157,33 @@ from PyQt5.QtCore import pyqtSignal
 #         painter.setPen(QPen(QColor(0, 120, 215, 180), 2))
 #         painter.drawRect(rect)
 # ============================================================================
+
+
+def _clock_icon(color, size=16):
+    """Clock icon for the Go to Time button: a ring with hands at ten past
+    ten, drawn (not an emoji) so it looks the same on every PC and stays sharp
+    on a high-DPI screen."""
+    scale = 2
+    pm = QPixmap(size * scale, size * scale)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.scale(scale, scale)
+    c = size / 2.0
+    pen = QPen(QColor(color), 1.6)
+    pen.setCapStyle(Qt.RoundCap)
+    p.setPen(pen)
+    p.drawEllipse(QPointF(c, c), c - 1.2, c - 1.2)
+    pen.setWidthF(1.8)
+    p.setPen(pen)
+    p.drawLine(QPointF(c, c), QPointF(c, c - size * 0.30))       # minute hand
+    p.drawLine(QPointF(c, c), QPointF(c + size * 0.22, c + 0.5))  # hour hand
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(color))
+    p.drawEllipse(QPointF(c, c), 1.3, 1.3)
+    p.end()
+    pm.setDevicePixelRatio(scale)
+    return QIcon(pm)
 
 
 class VerticalLineOverlay(QWidget):
@@ -1544,6 +1571,128 @@ class HolterFullDisclosureDialog(QDialog):
         sb = self.time_scrollbar
         sb.setValue(sb.value() + direction * int(round(self._window_sec * 100)))
 
+    def _go_to_time_dialog(self):
+        """Go to Time (toolbar): the doctor types a clock time of the
+        recording -- the local time "Capture Frame Time" shows -- and OK
+        moves the strip there (_go_to_time). Opens on the frame now on
+        screen. A recording under 24 h needs the time only: a time before
+        the start's clock time is the next date (a recording over midnight).
+        Longer ones also pick the day (D1, D2, ... = the dates the recording
+        covers). A time outside the recording is not taken: a message gives
+        the recording's span and the box opens again with what was typed."""
+        from datetime import timedelta
+        from datetime import time as clock_time
+        from PyQt5.QtCore import QTime
+        from PyQt5.QtWidgets import QComboBox, QMessageBox, QTimeEdit
+        from .panels.holter_hrv import themed_message_box
+        reader = getattr(self._engine, '_reader', None)
+        t0 = float(getattr(reader, 'start_time', 0.0) or 0.0)
+        dur = float(getattr(self._engine, 'duration_sec', 0.0) or 0.0)
+        if t0 <= 0 or dur <= 0:
+            themed_message_box(self, QMessageBox.Information, "Go to Time",
+                               "This recording has no clock time to go to.")
+            return
+        rec_start = datetime.fromtimestamp(t0)
+        rec_end = datetime.fromtimestamp(t0 + dur)
+        first_sec = rec_start.replace(microsecond=0)      # the first second the strip shows
+        one_day = dur < 24 * 3600.0
+        days = []
+        d = rec_start.date()
+        while d <= rec_end.date():
+            days.append(d)
+            d += timedelta(days=1)
+        fmt = '%H:%M:%S' if len(days) == 1 else '%d-%m-%Y %H:%M:%S'
+        span = f"{rec_start.strftime(fmt)}  to  {rec_end.strftime(fmt)}"
+        now = datetime.fromtimestamp(t0 + float(getattr(self, '_current_start', 0.0) or 0.0))
+
+        # The REPLAY / Add Event popups' navy theme; each button styled on
+        # itself (a parent's stylesheet keeps a dialog's own button rules
+        # from reaching them -- panels.holter_hrv.style_box_buttons).
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Go to Time")
+        dlg.setModal(True)
+        dlg.setWindowFlags(dlg.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+        dlg.setStyleSheet(
+            "QDialog { background: #0B1220; }"
+            "QLabel { color: #E6EDF7; font-size: 12px; background: transparent; }"
+            "QTimeEdit, QComboBox { background: #0B1322; color: #E6EDF7; border: 1px solid #243552;"
+            " border-radius: 6px; padding: 6px 8px; font-size: 15px; font-weight: 700;"
+            " selection-background-color: #1E3A5F; }"
+            "QTimeEdit:focus, QComboBox:focus, QComboBox:on { border-color: #2F80ED; background: #0F1A2E; }"
+            "QComboBox QAbstractItemView { background: #0F1A2E; color: #E6EDF7;"
+            " selection-background-color: #2F80ED; selection-color: #FFFFFF; border: 1px solid #243552; }")
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+        title = QLabel("Go to time (clock time of the recording)")
+        title.setStyleSheet("color: #E6EDF7; font-size: 13px; font-weight: 700; background: transparent;")
+        lay.addWidget(title)
+        rec_lbl = QLabel(f"Recording: {span}")
+        rec_lbl.setStyleSheet("color: #9AAECB; font-size: 12px; background: transparent;")
+        lay.addWidget(rec_lbl)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        day_box = None
+        if not one_day:
+            day_box = QComboBox()
+            for i, day in enumerate(days):
+                day_box.addItem(f"D{i + 1}  {day.strftime('%d-%m-%Y')}")
+            day_box.setCurrentIndex(max(0, min(len(days) - 1, (now.date() - days[0]).days)))
+            row.addWidget(day_box)
+        time_edit = QTimeEdit()
+        time_edit.setDisplayFormat("HH:mm:ss")
+        time_edit.setTime(QTime(now.hour, now.minute, now.second))
+        time_edit.setMinimumWidth(130)
+        row.addWidget(time_edit, 1)
+        lay.addLayout(row)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        ok_btn, cancel_btn = QPushButton("OK"), QPushButton("Cancel")
+        base = ("QPushButton { background: %s; color: #FFFFFF; border: 1px solid %s; border-radius: 6px;"
+                " padding: 6px 16px; min-width: 64px; font-size: 12px; font-weight: bold; }"
+                "QPushButton:hover { background: %s; border-color: #2F80ED; }")
+        ok_btn.setStyleSheet(base % ('#2F80ED', '#5EA4FF', '#4B96FA'))
+        cancel_btn.setStyleSheet(base % ('#13213A', '#243552', '#1A2C49'))
+        for b in (ok_btn, cancel_btn):
+            b.setCursor(Qt.PointingHandCursor)
+            btns.addWidget(b)
+        ok_btn.setDefault(True)
+        ok_btn.clicked.connect(dlg.accept)
+        cancel_btn.clicked.connect(dlg.reject)
+        lay.addLayout(btns)
+        time_edit.setFocus()
+        time_edit.selectAll()
+
+        while dlg.exec_() == QDialog.Accepted:
+            qt = time_edit.time()
+            hms = clock_time(qt.hour(), qt.minute(), qt.second())
+            if one_day:
+                target = datetime.combine(first_sec.date(), hms)
+                if target < first_sec:
+                    target += timedelta(days=1)          # after midnight
+            else:
+                target = datetime.combine(days[day_box.currentIndex()], hms)
+            offset = target.timestamp() - t0
+            # The first second shown starts before the recording's first
+            # sample (it starts at a fraction of a second): still in it.
+            if -1.0 < offset <= dur:
+                self._go_to_time(max(0.0, offset))
+                return
+            shown = target.strftime('%H:%M:%S' if one_day else '%d-%m-%Y %H:%M:%S')
+            themed_message_box(dlg, QMessageBox.Warning, "Go to Time",
+                               f"{shown} is not in this recording.\n\nRecording: {span}")
+
+    def _go_to_time(self, offset_sec: float):
+        """The strip's frame to start at `offset_sec` (s from the recording's
+        start) through the time scrollbar, as a drag or an arrow key does --
+        so the labels, segments and lead overview follow. Rounded UP to the
+        scrollbar's 0.01 s so "Capture Frame Time" starts at the very second
+        typed (rounding down could show the second before). Near the end the
+        scrollbar's range stops it at the last frame, which still holds that
+        time."""
+        val = int(math.ceil(max(0.0, float(offset_sec)) * 100.0 - 1e-6))
+        self.time_scrollbar.setValue(min(val, self.time_scrollbar.maximum()))
+
     def _update_scrollbar_range(self):
         total = max(0.0, self._engine.duration_sec - self._window_sec)
         self.time_scrollbar.setRange(0, max(0, int(total * 100)))
@@ -1643,6 +1792,47 @@ class HolterFullDisclosureDialog(QDialog):
         # Pushes the Undo button away from the Frame Time group on the
         # right, so it sits further left instead of flush against it.
         top_layout.addStretch()
+
+        # Go to Time -- left of the PR / QRS / QT readout (2026-12-10, the
+        # user): the doctor types a clock time of the recording (the time
+        # "Capture Frame Time" shows) and the strip jumps there
+        # (_go_to_time_dialog). Raised like Auto Arrhythmia Detection, but in
+        # the toolbar's dark grey with a green edge and a drawn clock icon,
+        # so it reads as a button without competing with that green action.
+        self.btn_goto_time = QPushButton("  Go to Time")
+        self.btn_goto_time.setIcon(_clock_icon(COL_GREEN))
+        self.btn_goto_time.setIconSize(QSize(16, 16))
+        self.btn_goto_time.setCursor(Qt.PointingHandCursor)
+        self.btn_goto_time.setToolTip("Jump the strip to a clock time of the recording")
+        self.btn_goto_time.setStyleSheet(f"""
+            QPushButton {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #4A4F54, stop:0.5 #3A3E42, stop:1 #2A2D30);
+                color: #F2FFF6;
+                border: 1px solid #2E9E62; border-bottom: 2px solid #141618;
+                padding: 6px 14px 6px 10px; font-size: 13px; font-weight: bold;
+                border-radius: 5px;
+            }}
+            QPushButton:hover:enabled {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #565C62, stop:0.5 #45494E, stop:1 #323538);
+                border-color: #55E39B;
+            }}
+            QPushButton:pressed:enabled {{
+                background: #2A2D30; border-bottom: 1px solid #141618;
+                padding-top: 7px;
+            }}
+            QPushButton:disabled {{
+                background: #2E2E2E; color: #6a6a6a; border: 1px solid #444444;
+            }}
+        """)
+        self.btn_goto_time.clicked.connect(self._go_to_time_dialog)
+        top_layout.addWidget(self.btn_goto_time)
+
+        sep_goto = QFrame()
+        sep_goto.setFrameShape(QFrame.VLine)
+        sep_goto.setStyleSheet(f"color: {COL_GREEN_DRK};")
+        top_layout.addWidget(sep_goto)
 
         # PR / QRS / QT of the visible frame, updated by
         # _update_pr_qrs_label() below (pqrst_measure).
