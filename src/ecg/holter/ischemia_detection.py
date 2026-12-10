@@ -25,7 +25,10 @@ ST Elevation / ST Depression (detect_st_episodes), frame by frame:
          the slurred end of the QRS);
        - irregular RR (median beat-to-beat RR change > 12 % of the RR):
          Atrial Fibrillation, frequent ectopics. In Atrial Fibrillation the
-         PR segment holds f waves, so it is not a baseline.
+         PR segment holds f waves, so it is not a baseline;
+       - heart rate above 160 bpm (_ST_MAX_HR): the ST segment runs into
+         the T wave and the next P wave, and the PR baseline is too short to
+         trust (rate-related ST change, not ischemia).
   3. R-peaks found on the reference lead; beats aligned to each other. The
      median beat is used only to locate the QRS onset and J point (combined
      slope of all leads, as the bundle branch block width).
@@ -147,6 +150,24 @@ DEP_ADDITIONAL = 'Additional depression'
 DEP_KINDS = (DEP_RECIPROCAL, DEP_POSTERIOR, DEP_ADDITIONAL)
 
 _MAX_QRS_MS = 120.0
+
+# ST is not measured in a frame whose heart rate is above this (user,
+# 2026-12-10). At these rates the J point / ST segment runs into the T wave
+# and the next beat's P wave, and the PR baseline before the QRS is a few
+# tens of ms: the reading is a rate-related ST change, not ischemia. Seen:
+# 2026-12-10_10-54-52, SVT at 210 bpm with mains noise -- ST Elevation
+# 10:58:12-10:58:52 (II / aVF / V3 / V4) and ST Depression 10:59:12-10:59:42
+# (V2 / V3), every frame at 210 bpm. Both the automatic points (_chunk_st)
+# and the doctor's I / J / K (panels/holter_st._frame_template) skip it.
+# Judged on the rate in whole bpm, as the app shows it (_st_rate_too_fast):
+# at 500 Hz a 160 bpm rhythm reads RR 374 or 376 ms (160.4 / 159.6 bpm) from
+# frame to frame (same recording, 11:08:12-11:09:22), so 160 itself is measured.
+_ST_MAX_HR = 160.0
+
+
+def _st_rate_too_fast(hr: float) -> bool:
+    """True when ST is not measured at this heart rate (_ST_MAX_HR)."""
+    return int(round(float(hr))) > _ST_MAX_HR
 
 # T inversion (detect_t_inversion_episodes)
 _T_INVERSION_MV = -0.10          # T wave 1 mm (0.1 mV) or more below the PR baseline
@@ -347,7 +368,7 @@ def _chunk_st(data: np.ndarray, lead_names: List[str], fs: float, pan_tompkins,
     group = see _lead_group (ST at J+20 ms and at the ST point J+40 ms, J+30
     ms above 120 bpm). The ST value of a lead is the value that occurs most
     often among the beats of the frame (_modal_st), not the value of an
-    averaged beat."""
+    averaged beat. A frame above _ST_MAX_HR (160 bpm) is not measured."""
     peaks = [int(p) for p in pan_tompkins(np.asarray(data[ref_idx], dtype=float), fs=fs)]
     if len(peaks) < _MIN_BEATS:
         return None
@@ -356,6 +377,9 @@ def _chunk_st(data: np.ndarray, lead_names: List[str], fs: float, pan_tompkins,
         return None
     rr = np.diff(peaks) / float(fs)
     hr = 60.0 / float(np.median(rr)) if rr.size else 0.0
+    # Above 160 bpm the ST segment is not read (_ST_MAX_HR).
+    if _st_rate_too_fast(hr):
+        return None
     built = _aligned_beats(data, peaks, ref_idx, fs)
     if built is None:
         return None

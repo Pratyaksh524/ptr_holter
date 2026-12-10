@@ -1809,10 +1809,38 @@ def _detect_arrhythmias_uncached(
                 return 'Atrial Flutter'
         return None
 
+    # AFib's ventricular response is irregular across the whole window, not a
+    # regular rhythm with one or two odd intervals. The RR test below needs
+    # only three RR differences > 60 ms with alternating signs, and its
+    # "organized P" guard plus every veto in the caller need a readable P
+    # wave -- so a regular rhythm WITHOUT P waves (paced / junctional) read
+    # AFib from one rate change plus one odd beat. Seen 2026-12-10 10:54:52,
+    # 11:03:34 - 11:03:42: simulator paced-like beats, RR 750 ms x 10 with
+    # one 400 ms (60 -> 80 bpm step) and one 918 / 822 ms pair, P on 0-1 of
+    # 13 beats -> AFib (real AFib began at 11:04:01). AFib therefore also
+    # needs at least _AF_RR_IRREGULAR_SHARE of the window's RRs farther than
+    # _AF_RR_IRREGULAR_TOL of the median (never less than 30 ms) from it:
+    # those windows had 1-3 of 12-13 RRs outside (0.08-0.25), the real AFib
+    # windows right after 9+ of 12 (>= 0.75).
+    _AF_RR_IRREGULAR_TOL = 0.10
+    _AF_RR_IRREGULAR_SHARE = 0.30
+
+    def _rr_irregular_share(rr_ms):
+        """Share of RRs farther than _AF_RR_IRREGULAR_TOL (>= 30 ms) from
+        the window's median RR."""
+        rr = np.asarray(rr_ms, dtype=float)
+        if rr.size == 0:
+            return 0.0
+        med = float(np.median(rr))
+        return float(np.mean(np.abs(rr - med) > max(_AF_RR_IRREGULAR_TOL * med, 30.0)))
+
     def _classify_atrial_fibrillation_window(context):
-        """Apply only the existing Atrial Fibrillation rule."""
+        """Apply only the existing Atrial Fibrillation rule (plus the RR
+        irregularity floor, comment above)."""
         beats = context['beats']
         rr_ms = context['rr_ms']
+        if _rr_irregular_share(rr_ms) < _AF_RR_IRREGULAR_SHARE:
+            return None
 
         # Atrial Fibrillation means NO organized P wave: the atria fibrillate
         # instead of depolarizing as one, so no beat has a P wave at a fixed
@@ -3809,6 +3837,58 @@ def _detect_arrhythmias_uncached(
             'bundle_branch_block_beat_votes': list(bundle_branch_block_beat_votes.items()),
         }
 
+    # A Mobitz I / Mobitz II / 2:1 window label with an early PVC among its
+    # beats is a PVC's compensatory pause, not a blocked P. The window rules
+    # judge their own window's R peaks (pan_tompkins on the peak-detection
+    # leads), and a wide, slow PVC can sit under its threshold there (seen:
+    # 2026-12-10_10-54-52 11:14:16.67, PVC 354 ms after a sinus beat at RR
+    # 750, 5-15 Hz energy 0.32-0.80 of the threshold on V4 / V5 / II). The
+    # sinus P due inside it (or its own T wave) then reads as a visible P
+    # with no QRS, the pause after it is 2x the P-P and the PR on both sides
+    # the same 148 ms: Mobitz II 11:14:15 / :21 / :27, one window each. With
+    # the PVC among the beats that P is still not conducted -- the pause
+    # after a PVC is physiologic, no AV block evidence -- so the
+    # PVC-detector beats settle it (_pvc_arr, the list the beat rules skip),
+    # here where it is known: the serial loop and the collected worker votes
+    # alike. A span with such a beat strictly inside it is dropped. Early
+    # beats only (coupling < _M1_EARLY_FRACTION x the sinus RR before it,
+    # or x the RR after it when no two sinus beats are adjacent, as in
+    # bigeminy): a wide beat late after a real block's pause is an escape
+    # beat and the block stands. Third-degree / First-degree are not touched.
+    if _pvc_arr.size and morphological_candidates:
+        _pause_block_labels = (_AV_MOBITZ_I, _AV_MOBITZ_II, _AV_TWO_TO_ONE)
+        _pk_all = np.asarray(all_r_peaks, dtype=float)
+
+        def _early_pvc_inside(s0, s1):
+            lo, hi = np.searchsorted(_pvc_arr, [s0 + _PVC_SAME_BEAT_SEC, s1 - _PVC_SAME_BEAT_SEC])
+            for t in _pvc_arr[lo:hi]:
+                k = int(np.searchsorted(_pk_all, t))
+                near = [q for q in (k - 1, k) if 0 <= q < _pk_all.size and abs(_pk_all[q] - t) <= _PVC_SAME_BEAT_SEC]
+                if not near or near[0] < 1:
+                    continue
+                idx = near[0]
+                coupling = _pk_all[idx] - _pk_all[idx - 1]
+                sinus = set(q for q in range(max(0, idx - 5), idx) if not _is_pvc(q))
+                ref = [_pk_all[q + 1] - _pk_all[q] for q in sinus if q + 1 in sinus]
+                if ref:
+                    ref_rr = float(np.median(ref))
+                elif idx + 1 < _pk_all.size:
+                    ref_rr = _pk_all[idx + 1] - _pk_all[idx]
+                else:
+                    continue
+                if coupling < _M1_EARLY_FRACTION * ref_rr:
+                    return True
+            return False
+
+        try:
+            morphological_candidates[:] = [
+                m for m in morphological_candidates
+                if not (m['label'] in _pause_block_labels
+                        and _early_pvc_inside(float(m['start_sec']), float(m['end_sec'])))
+            ]
+        except Exception as e:
+            print(f"[Auto Arrhythmia Detect] AV block PVC check error: {e}")
+
     # VFib neighbor guard: a window called VFib only by the shape test in
     # _is_vfib_window, or called VFib on fewer than 4 measured beats, is
     # dropped unless another VFib window starts within one window of it --
@@ -4055,6 +4135,52 @@ def _detect_arrhythmias_uncached(
     # independently fired as the same morphological label is almost always
     # one of those two things, not a real few-second recovery in the middle
     # of the episode -- so it gets bridged into one continuous segment.
+    # Ventricular Tachycardia ends where sinus rhythm comes back: a sinus run
+    # is >= _VT_SINUS_RUN_BEATS beats in a row with the sinus gate's own P /
+    # QRS / PR evidence (_sinus_beat on sinus_gate_metrics), a narrow QRS
+    # (< 120 ms) and their PR within +/-25 ms of the run's first. Narrow,
+    # because a VT beat can pass the sinus gate: the previous VT beat's T wave
+    # reads as its P at the same "PR" every beat (seen: QRS 148 ms, PR
+    # 306-314 ms on every beat of a VT run). Three such beats in a row are
+    # conducted sinus beats -- one capture beat inside a VT is not three.
+    # Where it is used (all VT only):
+    #   - the merge below does not bridge two VT windows over a gap holding a
+    #     sinus run (its 2-window tolerance is for a window that narrowly
+    #     missed inside a continuing VT, not for the VT stopping);
+    #   - a merged VT region ends on the beat before the first sinus run
+    #     starting inside it (each window's VT runs on to the window's 10 s
+    #     edge);
+    #   - the same-label gap closing further down does not join two VT
+    #     regions over one.
+    # Seen: 2026-12-10_10-54-52 11:31:42 - 11:35:14, runs of 10-11 wide beats
+    # at RR 500 every ~18 s with ~13 sinus beats (RR 750, P, PR 162-166 ms,
+    # QRS 88 ms) between them, read as one 3.5 min VT. Beats the R-peak pass
+    # missed are never sinus beats here, so a VT whose beats were missed
+    # joins as before.
+    _VT_SINUS_RUN_BEATS = 3
+    _vt_beat_order = sorted(range(len(all_r_peaks)), key=lambda q: all_r_peaks[q])
+    _vt_beat_times = [float(all_r_peaks[q]) for q in _vt_beat_order]
+
+    def _sinus_run_start(t0, t1):
+        """Time of the first beat of the first sinus run (see above) with
+        every beat inside (t0, t1), or None."""
+        if t1 <= t0:
+            return None
+        lo = bisect.bisect_right(_vt_beat_times, t0 + 1e-6)
+        hi = bisect.bisect_left(_vt_beat_times, t1 - 1e-6)
+        run = []
+        for k in range(lo, hi):
+            q = _vt_beat_order[k]
+            b = sinus_gate_metrics[q] if q < len(sinus_gate_metrics) else None
+            if not _sinus_beat(b) or float(b.get('qrs_ms') or 0.0) >= 120.0:
+                run = []
+                continue
+            pr = float(b['pr_ms'])
+            run = run + [(k, pr)] if run and abs(pr - run[0][1]) <= 25.0 else [(k, pr)]
+            if len(run) >= _VT_SINUS_RUN_BEATS:
+                return _vt_beat_times[run[0][0]]
+        return None
+
     if morphological_candidates:
         morphological_candidates.sort(key=lambda x: x['start_sec'])
         merged_morph = []
@@ -4062,11 +4188,30 @@ def _detect_arrhythmias_uncached(
             if merged_morph:
                 last = merged_morph[-1]
                 gap_tolerance = _AV_MERGE_GAP_SEC if m['label'] in _AV_LABELS else window_size * 2
-                if last['label'] == m['label'] and m['start_sec'] <= last['end_sec'] + gap_tolerance:
+                if last['label'] == m['label'] and m['start_sec'] <= last['end_sec'] + gap_tolerance \
+                        and not (m['label'] == 'Ventricular Tachycardia'
+                                 and _sinus_run_start(float(last['end_sec']), float(m['start_sec'])) is not None):
                     last['end_sec'] = max(last['end_sec'], m['end_sec'])
                     last['end_time_str'] = m['end_time_str']
                     continue
             merged_morph.append(m)
+
+        # VT region ends on the beat before the first sinus run that starts
+        # inside it (_sinus_run_start, above); the run's later beats may lie
+        # past the region's window edge (seen: run 11:33:11-11:33:16, only two
+        # sinus beats before the 11:33:17.95 edge).
+        for region in merged_morph:
+            if region['label'] != 'Ventricular Tachycardia':
+                continue
+            try:
+                _sr = _sinus_run_start(float(region['start_sec']), float(region['end_sec']) + window_size)
+                if _sr is not None and _sr < float(region['end_sec']):
+                    _k = bisect.bisect_left(_vt_beat_times, _sr) - 1
+                    if _k >= 0 and float(region['start_sec']) < _vt_beat_times[_k] < float(region['end_sec']):
+                        region['end_sec'] = _vt_beat_times[_k]
+                        _, region['end_time_str'] = make_time_strs(region['start_sec'], region['end_sec'])
+            except Exception as e:
+                print(f"[Auto Arrhythmia Detect] VT end at sinus run error: {e}")
 
         # Beat-exact boundary refinement for Ventricular Fibrillation only.
         # The window vote above locates a VFib region to within one
@@ -4293,6 +4438,108 @@ def _detect_arrhythmias_uncached(
                 break
             return last
 
+        # VFib's start pulled back over a REGULAR beat train of any label.
+        # _refine_vfib_edge moves the start to the first two beats in a row
+        # that do not measure organized on the best lead, and the brake in
+        # _vfib_pulled_start cannot hold above ~200 bpm: a fast rhythm never
+        # sits still for 80 ms, so every 1 s piece of it reads "fibrillating"
+        # (still share 0.000 on clean SVT at 210 bpm). Seen 2026-12-10
+        # 10:54:52, 11:00:13 - 11:00:26: SVT at 210 bpm (RR 286 ms) under a
+        # 0.33 Hz baseline sine; its beats on the sine's slopes measured
+        # 118-130 ms "unresolved" in pairs, the window 330-345 s (SVT tail +
+        # a square test wave) voted VFib, and the start went from 330 s to
+        # 320.5 s across 42 identical SVT beats. The VT -> VFib guard right
+        # above (_vt_run_last_beat) only runs next to a VT region. This one
+        # runs on any pull of more than 2 s: the beats the pull crossed
+        # (new start .. old start, >= _TRAIN_MIN_BEATS) must have regular RR
+        # (>= _TRAIN_REGULAR_SHARE within _TRAIN_RR_TOL of their median) and
+        # one QRS shape (>= _TRAIN_REGULAR_SHARE of them within
+        # _TRAIN_SHAPE_CORR of their median beat on the best lead, 0.5-40 Hz,
+        # +/-120 ms, same size as in _vt_run_last_beat); then VFib starts
+        # after the last beat that still continues that train (same RR or
+        # one missed beat = 2x RR, same shape; one extra detection skipped,
+        # as in _vt_run_last_beat). Real VFib (irregular RR, no two waves
+        # alike) gives no train and the pull stays as it was.
+        _TRAIN_MIN_BEATS = 5
+        _TRAIN_RR_TOL = 0.15
+        _TRAIN_REGULAR_SHARE = 0.80
+        _TRAIN_SHAPE_CORR = 0.90
+
+        def _regular_train_last_beat(new_start, old_start):
+            """Last beat of the regular train the VFib start pull crossed
+            (comment above); None when the crossed beats are no train."""
+            if old_start - new_start <= 2.0:
+                return None
+            ref = [p for p in _sorted_peaks if new_start - 0.05 <= p < old_start]
+            if len(ref) < _TRAIN_MIN_BEATS:
+                return None
+            ref_rr = np.diff(np.asarray(ref, dtype=float))
+            train_rr = float(np.median(ref_rr))
+            if train_rr <= 0 or float(np.mean(np.abs(ref_rr - train_rr) <= _TRAIN_RR_TOL * train_rr)) < _TRAIN_REGULAR_SHARE:
+                return None
+            ahead = [p for p in _sorted_peaks if old_start <= p <= old_start + window_size]
+            seg_start = max(0.0, ref[0] - 0.5)
+            seg_end = min(total_duration, (ahead[-1] if ahead else ref[-1]) + 0.5)
+            sig = reader.read_range(seg_start, seg_end)
+            if sig is None or best_lead_idx >= sig.shape[0]:
+                return None
+            lead_sig = np.asarray(sig[best_lead_idx], dtype=float)
+            try:
+                _b, _a = _butter(2, [0.5 / (float(fs) / 2.0), 40.0 / (float(fs) / 2.0)], btype='band')
+                lead_sig = _filtfilt(_b, _a, lead_sig)
+            except Exception:
+                pass
+            half_w = int(0.12 * fs)
+
+            def _snippet(t):
+                i = int(round((t - seg_start) * fs))
+                if i - half_w < 0 or i + half_w > len(lead_sig):
+                    return None
+                s = lead_sig[i - half_w:i + half_w]
+                return s - float(np.mean(s))
+
+            ref_snips = [s for s in (_snippet(t) for t in ref) if s is not None]
+            if len(ref_snips) < _TRAIN_MIN_BEATS:
+                return None
+            template = np.median(np.asarray(ref_snips), axis=0)
+            t_norm = float(np.linalg.norm(template))
+            t_ptp = float(np.ptp(template))
+            if t_norm <= 0 or t_ptp <= 0:
+                return None
+
+            def _same_shape(t):
+                s = _snippet(t)
+                if s is None or not (0.5 * t_ptp <= float(np.ptp(s)) <= 2.0 * t_ptp):
+                    return False
+                n = float(np.linalg.norm(s))
+                return n > 0 and float(np.dot(s, template)) / (n * t_norm) >= _TRAIN_SHAPE_CORR
+
+            if float(np.mean([_same_shape(t) for t in ref])) < _TRAIN_REGULAR_SHARE:
+                return None
+
+            def _in_run(prev_t, t):
+                gap = t - prev_t
+                return (abs(gap - train_rr) <= _TRAIN_RR_TOL * train_rr
+                        or abs(gap - 2.0 * train_rr) <= _TRAIN_RR_TOL * 2.0 * train_rr) and _same_shape(t)
+
+            last = ref[-1]
+            i = 0
+            while i < len(ahead):
+                t = ahead[i]
+                if t <= last:
+                    i += 1
+                    continue
+                if _in_run(last, t):
+                    last = t
+                    i += 1
+                    continue
+                if i + 1 < len(ahead) and _in_run(last, ahead[i + 1]):
+                    last = ahead[i + 1]
+                    i += 2
+                    continue
+                break
+            return last
+
         # A sustained FLATLINE (no cardiac activity at all -- not chaotic
         # activity) sitting right at a VFib region's own start must not be
         # credited to VFib. _is_vfib_window() only ever looks at the beats
@@ -4418,6 +4665,9 @@ def _detect_arrhythmias_uncached(
                     merged_morph[idx + 1]['start_sec'] - region['end_sec'] <= window_size
                 new_start = _refine_vfib_edge(region['start_sec'], 'start', require_narrow=not prev_atrial)
                 new_start = _vfib_pulled_start(new_start, region['start_sec'])
+                train_last = _regular_train_last_beat(new_start, region['start_sec'])
+                if train_last is not None and train_last > new_start:
+                    new_start = train_last
                 if idx > 0 and merged_morph[idx - 1]['label'] == 'Ventricular Tachycardia' \
                         and region['start_sec'] - merged_morph[idx - 1]['end_sec'] <= window_size:
                     vt_last = _vt_run_last_beat(merged_morph[idx - 1], new_start)
@@ -5570,8 +5820,12 @@ def _detect_arrhythmias_uncached(
             # step then closed the 74.22-75.95 s gap by stretching VFib
             # across it, although neither rule actually found VFib or AFib
             # there).
+            # Nor two VT regions with a sinus run between them
+            # (_sinus_run_start): the VT stopped there.
             elif cur['label'] == nxt['label'] \
-                    and 0.0 < (nxt['start_sec'] - cur['end_sec']) <= window_size:
+                    and 0.0 < (nxt['start_sec'] - cur['end_sec']) <= window_size \
+                    and not (cur['label'] == 'Ventricular Tachycardia'
+                             and _sinus_run_start(float(cur['end_sec']), float(nxt['start_sec'])) is not None):
                 cur['end_sec'] = nxt['start_sec']
                 cur['end_time_str'] = nxt['start_time_str']
         merged_morph = [m for m in merged_morph if m['end_sec'] > m['start_sec']]
@@ -6954,8 +7208,10 @@ def _detect_arrhythmias_uncached(
     #   One early beat inside the run (RR <= 0.6x the run's median, the next RR
     #   back within 15% of it) does not end the run: it is stepped over, not
     #   counted (a complete block can let one beat through).
-    #   A PVC (_is_pvc) has no PR: it is left out of the PR list and a cycle
-    #   that holds one is not a cycle.
+    #   A PVC (_is_pvc) has no PR: it is left out of the PR list, a Mobitz I
+    #   cycle that holds one is not a cycle and a Mobitz II run that holds
+    #   one is not judged (the window labels: see the PVC check after the
+    #   window loop).
     # Sinus Bradycardia / Tachycardia / Arrhythmia are cut where they land.
     _first_cut_ranges = []   # First-degree time cut next to a Mobitz II span (below)
     try:
@@ -7132,6 +7388,8 @@ def _detect_arrhythmias_uncached(
         for j in range(4, _n):
             run = list(range(j - 3, j + 1))
             if not all(_free(q) for q in run):
+                continue
+            if any(_is_pvc(q) for q in run):   # a PVC's coupling / pause is no steady RR and no blocked P
                 continue
             if any(s - 0.01 <= all_r_peaks[q] <= e + 0.01 for q in run for s, e in _mob1):
                 continue
@@ -7621,6 +7879,67 @@ def _detect_arrhythmias_uncached(
                     'start_time_str': c_s_str, 'end_time_str': c_e_str, 'detected_rhythm': UNIDENTIFIED,
                 })
         final_segments = sorted(_vfib_trimmed, key=lambda x: x['start_sec'])
+
+        # A VFib segment must look like VFib: the waveform test of the gap
+        # check (_vf_like_window: no isoelectric line, rounded waves, power
+        # at 2.5-7 Hz, no repeating cycle; 2 s windows, 1 s step, 0.5-40 Hz)
+        # has to pass on >= half of the leads I / II / V1 / V3 / V5 for at
+        # least _VFIB_WAVE_MIN_SHARE of the segment's seconds; otherwise the
+        # segment is Unidentified. The window vote above (_is_vfib_window)
+        # only reads the R-peaks it is given, so anything irregular with no
+        # P wave and no resolvable QRS passes it. Seen 2026-12-10 10:54:52,
+        # 11:00:29 - 11:01:37: simulator test waves (2 Hz square, DC steps
+        # and ramps, a 8-40 Hz sine sweep) called VFib in 4 pieces, 0 of 42
+        # seconds VF-like -- the test-signal drop above missed them, its
+        # frame status reads the ramps 'non_ecg' exactly like the
+        # simulator's VFib (periodicity 0.49-0.54 vs 0.48-0.61). Measured on
+        # every VFib segment of the current code: simulator VFib (45
+        # recordings) 30-100% of seconds VF-like (coarse VFib 2026-11-03
+        # 11:24:57 46%, polymorphic 2026-10-20 12:26:09 14-43% in 1-9 s
+        # pieces); MIT-BIH / INCART VFib calls on annotated N / AFIB / SBR /
+        # VT / bigeminy 0-31% (all but 207's bigeminy 1535 s: 0-18%), real
+        # ventricular flutter (207, 1597.8 s) 94%. A segment under 2 s is
+        # judged on the 2 s centred on it.
+        _VFIB_WAVE_MIN_SHARE = 0.25
+
+        def _vfib_wave_share(s0, s1):
+            mid = 0.5 * (s0 + s1)
+            w0, w1 = (s0, s1) if s1 - s0 >= _VF_GAP_WIN else (max(0.0, mid - 1.0), min(total_duration, mid + 1.0))
+            leads = [lead_names.index(n) for n in _VF_GAP_LEADS if n in lead_names]
+            if len(leads) < 2 or w1 - w0 < _VF_GAP_WIN - 1e-6:
+                return None
+            read_lo = max(0.0, w0 - 1.0)
+            sig = reader.read_range(read_lo, min(total_duration, w1 + 1.0))
+            if sig is None:
+                return None
+            _b, _a = _butter(2, [0.5 / (float(fs) / 2.0), 40.0 / (float(fs) / 2.0)], btype='band')
+            filtered = [_filtfilt(_b, _a, np.asarray(sig[li], dtype=float)) for li in leads
+                        if li < sig.shape[0] and float(np.std(sig[li])) > 0]
+            if len(filtered) < 2:
+                return None
+            need = max(2, int(np.ceil(len(filtered) / 2.0)))
+            n_win = int(_VF_GAP_WIN * fs)
+            hits = total = 0
+            t = w0
+            while t + _VF_GAP_WIN <= w1 + 1e-6:
+                i = int(round((t - read_lo) * fs))
+                votes = sum(1 for x in filtered if i + n_win <= len(x) and _vf_like_window(x[i:i + n_win]))
+                hits += int(votes >= need)
+                total += 1
+                t += 1.0
+            return hits / float(total) if total else None
+
+        _vfib_checked = []
+        for seg in final_segments:
+            if seg['label'] == 'Ventricular Fibrillation':
+                share = _vfib_wave_share(float(seg['start_sec']), float(seg['end_sec']))
+                if share is not None and share < _VFIB_WAVE_MIN_SHARE:
+                    seg = dict(seg)
+                    seg['label'] = UNIDENTIFIED
+                    seg['color'] = UNIDENTIFIED_COLOR
+                    seg['detected_rhythm'] = UNIDENTIFIED
+            _vfib_checked.append(seg)
+        final_segments = _vfib_checked
 
         own_rhythm = [
             (float(s['start_sec']), float(s['end_sec'])) for s in final_segments

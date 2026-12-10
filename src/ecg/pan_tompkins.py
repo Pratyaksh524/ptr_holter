@@ -287,6 +287,14 @@ def pan_tompkins(ecg, fs=500, step_shape_match=True, split_shape_match=False):
             break
         peaks = np.array(sorted(set(peaks.tolist()) | set(rescued)), dtype=int)
 
+    # FIX-PT6: RR search-back -- a single beat (or two) missed inside an
+    # otherwise regular run; see _rr_search_back. ADD-ONLY: a call with no
+    # such gap gets nothing added.
+    if peaks.size >= 6 and first_thr is not None:
+        missed = _rr_search_back(mwa, filtered, peaks, fs)
+        if missed:
+            peaks = np.array(sorted(set(peaks.tolist()) | set(missed)), dtype=int)
+
     if peaks.size == 0:
         empty = np.array([], dtype=int)
         return (empty, empty) if split_shape_match else empty
@@ -380,6 +388,118 @@ def pan_tompkins(ecg, fs=500, step_shape_match=True, split_shape_match=False):
     if step_shape_match and shape_added:
         return np.array(sorted(dedup + added + shape_added), dtype=int)
     return without_shape
+
+
+# RR search-back (FIX-PT6) -- the original Pan-Tompkins rule this file did
+# not have: when no QRS turns up for much longer than the running RR, look
+# again inside that gap at a lower threshold. The first pass above has one
+# threshold for the whole array (mean + k x std of the envelope), and the
+# hole rescue (FIX-PT3) only opens gaps of HOLE_SEC or more, so one beat a
+# little smaller than its neighbours, missing from a fast regular run, stays
+# missing. Seen 2026-12-10 10:54:52, 11:00:08 - 11:00:24: SVT at 210 BPM (RR
+# 286 ms) under a 0.33 Hz baseline sine of ~1.5 mV -- on the sine's crest
+# the R peaks are cut flat at the ADC's 4095, their envelope 0.82-0.98 of the
+# threshold, and every lead (V4, V5, II) lost the same 1-2 beats per crest
+# (RR 570 / 858 ms read), so the SVT rule (RR CV <= 0.08) gave up there.
+# A gap between two consecutive peaks gets its missed beat(s) back when all
+# of these hold (measured 2026-12-10 on every such gap of MIT-BIH (48
+# records), INCART (72) and 192 simulator recordings, 14 s windows of
+# II / V5 / V1 / V4; a candidate is real when an annotated beat -- simulator:
+# a QRS on >= 4 of 8 leads, or by eye on the strip -- is under it):
+#  - the gap is SB_RATIO 2 or 3 x the median of up to SB_REF_RR RRs on each
+#    side of it (the gap left out), within SB_RATIO_TOL, and those RRs are
+#    regular: coefficient of variation <= SB_RR_CV_MAX. At 0.15 MIT-BIH 207
+#    (ventricular flutter) let 8 non-beats in;
+#  - the biggest envelope peak near each expected position (+- SB_SEARCH x
+#    the median RR, >= FAST_GAP_SEC from the gap's ends) is within
+#    SB_POS_TOL x the median RR of it,
+#  - is >= SB_SIZE_FRAC of the smaller of the two peaks at the gap's ends
+#    (the missed SVT beats: 0.81-0.95),
+#  - and its QRS (bandpassed, +-50 ms, best of +-20 ms shifts) correlates
+#    >= SB_SHAPE_CORR with the mean of those two beats' (missed SVT beats:
+#    0.997-1.000).
+# Result: MIT-BIH 187 real beats added, 0 false; INCART 399 real, 1 false
+# (I31, ventricular arrhythmia); simulator 140 real, 0 false. A real pause
+# (AV block, sinus pause, compensatory pause) has no QRS-sized,
+# QRS-shaped envelope peak where a beat would be, so it gets nothing.
+SB_REF_RR = 4
+SB_RR_CV_MAX = 0.08
+SB_RATIO_TOL = 0.15
+SB_SEARCH = 0.25
+SB_POS_TOL = 0.15
+SB_SIZE_FRAC = 0.5
+SB_SHAPE_CORR = 0.90
+
+
+def _rr_search_back(mwa, filtered, peaks, fs):
+    """Envelope peaks (sample indices) of beats missed inside a regular run
+    -- see SB_*. `peaks` are the envelope peaks found so far."""
+    pk = np.sort(np.asarray(peaks, dtype=int))
+    if pk.size < SB_REF_RR + 2:
+        return []
+    d16 = max(1, int(round(FAST_GAP_SEC * fs)))
+    sh = max(1, int(round(0.075 * fs)))
+    half = max(1, int(round(0.05 * fs)))
+    lag = max(1, int(round(0.02 * fs)))
+
+    def r_of(p):
+        lo, hi = max(0, p - sh), min(filtered.size, p + sh + 1)
+        return lo + int(np.argmax(np.abs(filtered[lo:hi])))
+
+    def snippet(r):
+        if r - half - lag < 0 or r + half + lag > filtered.size:
+            return None
+        return filtered[r - half:r + half]
+
+    rr = np.diff(pk)
+    out = []
+    for i in range(rr.size):
+        ref = np.concatenate([rr[max(0, i - SB_REF_RR):i], rr[i + 1:i + 1 + SB_REF_RR]]).astype(float)
+        if ref.size < SB_REF_RR:
+            continue
+        med = float(np.median(ref))
+        if med <= 0 or float(np.std(ref)) / float(np.mean(ref)) > SB_RR_CV_MAX:
+            continue
+        ratio = rr[i] / med
+        k = int(round(ratio))
+        if k not in (2, 3) or abs(ratio - k) > SB_RATIO_TOL:
+            continue
+        a, b = int(pk[i]), int(pk[i + 1])
+        sa, sb = snippet(r_of(a)), snippet(r_of(b))
+        if sa is None or sb is None:
+            continue
+        tmpl = 0.5 * (sa + sb)
+        tmpl = tmpl - float(np.mean(tmpl))
+        t_norm = float(np.linalg.norm(tmpl))
+        size_floor = SB_SIZE_FRAC * min(float(mwa[a]), float(mwa[b]))
+        if t_norm <= 0 or size_floor <= 0:
+            continue
+        for j in range(1, k):
+            e = a + j * (b - a) / float(k)
+            lo = int(max(a + d16, e - SB_SEARCH * med))
+            hi = int(min(b - d16, e + SB_SEARCH * med))
+            if hi - lo < 3:
+                continue
+            seg = mwa[lo:hi]
+            loc = [q for q in range(1, seg.size - 1) if seg[q] >= seg[q - 1] and seg[q] >= seg[q + 1]]
+            if not loc:
+                continue
+            c = lo + max(loc, key=lambda q: seg[q])
+            if abs(c - e) > SB_POS_TOL * med or float(mwa[c]) < size_floor:
+                continue
+            rc = r_of(c)
+            best = -1.0
+            for shift in range(-lag, lag + 1, 2):
+                if rc + shift - half < 0 or rc + shift + half > filtered.size:
+                    continue
+                s2 = filtered[rc + shift - half:rc + shift + half]
+                s2 = s2 - float(np.mean(s2))
+                n2 = float(np.linalg.norm(s2))
+                if n2 > 0:
+                    best = max(best, float(np.dot(s2, tmpl)) / (n2 * t_norm))
+            if best >= SB_SHAPE_CORR:
+                out.append(int(c))
+    return out
 
 
 # Fast-rate beats (FIX-PT5). The first pass keeps one peak per 0.22 s, so a

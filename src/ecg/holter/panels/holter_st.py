@@ -274,6 +274,8 @@ def _frame_template(isch, data, names, fs, ref_idx, pan_tompkins) -> dict:
     out.update(beats=beats, med=med, r=int(r_idx))
     if irregular:
         out['reason'] = 'irregular RR (AF / frequent ectopics)'
+    elif isch._st_rate_too_fast(out['hr']):
+        out['reason'] = f"HR above {isch._ST_MAX_HR:.0f} bpm (ST not measured)"
     elif corr < 0.9:
         out['reason'] = 'beats of different shapes'
     bounds = isch._qrs_bounds(med, r_idx, fs)
