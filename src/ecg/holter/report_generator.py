@@ -468,8 +468,10 @@ def _full_disclosure_beat_times(session_dir: str, compute: bool = True) -> Optio
     scroll; on the signal without pacing spikes, ectopic_beats_detector.
     without_pacing_spikes -- a spike counted as a beat read 227 bpm in an
     AV-sequential paced rhythm, 2026-11-27 14:25:38). The report's Heart
-    Rate figures come from these, so a Min / Max / Avg on page 1 or in the
-    hourly table is one the strip prints.
+    Rate came from these until 2026-12-09 (now the PVC / PAC detector's
+    beats, hr_beat_pairs: on a lead with big artifact waves these read 273
+    bpm where the rhythm was ~70); page 1 still uses them when the
+    detector's beats cannot be read.
 
     Saved next to the recording (full_disclosure_beats_cache.json), keyed by
     the file (size / time), the strip's beat-finding code (panels/
@@ -529,38 +531,82 @@ def _full_disclosure_beat_times(session_dir: str, compute: bool = True) -> Optio
     return beats
 
 
-def _full_disclosure_hr_pairs(beat_times, skip_spans):
-    """(start s, end s, RR s) of every pair of consecutive Full Disclosure
-    beats whose HR the strip prints (60000 / RR ms under the pair), leaving
-    out the pairs that touch a span in `skip_spans` (start s, end s) -- the
-    strip hides its numbers inside VFib and Asystole; the report also leaves
-    out Unidentified (noise: no QRS to read)."""
+def hr_beat_pairs(beats, skip_spans):
+    """(start s, end s, RR s) of every pair of consecutive beats of `beats`
+    (dicts with 'timestamp' and 'label': the PVC / PAC detector's, with the
+    doctor's labels -- beat_label_edits; any order) the Heart Rate is read
+    from, leaving out
+      - a pair with an unreadable 'Q' beat (its QRS could not be read: maybe
+        no beat at all), and
+      - a pair touching a span in `skip_spans` (start s, end s): Unidentified
+        (noise, no QRS to read), VFib and Asystole -- no beat-to-beat rate.
+    The detector's own labels, not the report's relabelled list (which calls
+    every beat under an Artifact label 'Q': an SVT's beats there are still
+    beats)."""
+    seq = sorted((float(b.get('timestamp', 0.0) or 0.0), str(b.get('label', 'N')))
+                 for b in beats or [])
     pairs = []
-    for t0, t1 in zip(beat_times, beat_times[1:]):
-        if t1 <= t0 or any(s <= t1 and t0 <= e for s, e in skip_spans):
+    for (t0, l0), (t1, l1) in zip(seq, seq[1:]):
+        if l0 == 'Q' or l1 == 'Q' or t1 <= t0 or any(s <= t1 and t0 <= e for s, e in skip_spans):
             continue
         pairs.append((t0, t1, t1 - t0))
     return pairs
 
 
+def saved_hr_pairs(session_dir: str):
+    """hr_beat_pairs of the recording in `session_dir` from its saved PVC /
+    PAC beats (the doctor's labels), Unidentified / VFib (the auto segments
+    with the doctor's changes) and Asystole left out, as recording_stats
+    reads them; None when the beats are not saved."""
+    path = os.path.join(session_dir or '', 'recording.ecgh')
+    if not session_dir or not os.path.exists(path):
+        return None
+    from .beat_label_edits import edited_cached_beats
+    beats = edited_cached_beats(path)
+    if beats is None:
+        return None
+    try:
+        from .auto_segment_arrthymia_detection import get_cached_detection
+        from .auto_segment_edits import apply_edits_to_segments
+        segments = apply_edits_to_segments(get_cached_detection(path), session_dir) or []
+    except Exception as e:
+        print(f"[HolterReport] auto segments unavailable for the HR: {e}")
+        segments = []
+    skip = _stat_spans(segments, STATS_NO_QRS_LABELS) + _stat_spans(_load_asystole_events(session_dir))
+    return hr_beat_pairs(beats, skip)
+
+
 def _hr_min_avg_max(pairs):
-    """Heart rate of the pairs from _full_disclosure_hr_pairs:
-    {'avg', 'min', 'min_t', 'max', 'max_t'} -- Min / Max the slowest /
-    fastest beat-to-beat HR (60 / RR, as the strip prints it), one value
-    each, at the first pair that has it (RRs equal to 10 ms count as equal,
-    the time is the pair's first beat); Avg the pairs counted / the time
-    they span. None without a pair."""
+    """Heart rate of the pairs from hr_beat_pairs (time order):
+    {'avg', 'min', 'min_t', 'max', 'max_t'}.
+      Min / Max -- the slowest / fastest mean RR of HR_AVG_BEATS beats in a
+        row (HR_AVG_BEATS - 1 pairs sharing their beats; 60 / that mean),
+        one value each, at the first stretch that has it (mean RRs equal to
+        10 ms count as equal; the time is the stretch's first beat). When no
+        stretch has that many beats in a row, the longest one there is.
+      Avg -- the pairs counted / the time they span.
+    None without a pair."""
     if not pairs:
         return None
+    total = sum(rr for _t0, _t1, rr in pairs)
+    # stretches of pairs sharing their beats (one pair's end is the next one's start)
+    runs, run = [], []
+    for p in pairs:
+        if run and abs(p[0] - run[-1][1]) > 1e-6:
+            runs.append(run)
+            run = []
+        run.append(p)
+    runs.append(run)
+    width = max(1, min(HR_AVG_BEATS - 1, max(len(r) for r in runs)))
     slow = fast = None
-    total = 0.0
-    for t0, _t1, rr in pairs:
-        total += rr
-        cs = int(round(rr * 100.0))
-        if slow is None or cs > slow[0]:
-            slow = (cs, rr, t0)
-        if fast is None or cs < fast[0]:
-            fast = (cs, rr, t0)
+    for run in runs:
+        for k in range(len(run) - width + 1):
+            mean_rr = sum(rr for _t0, _t1, rr in run[k:k + width]) / width
+            cs = int(round(mean_rr * 100.0))
+            if slow is None or cs > slow[0]:
+                slow = (cs, mean_rr, run[k][0])
+            if fast is None or cs < fast[0]:
+                fast = (cs, mean_rr, run[k][0])
     return {'avg': 60.0 * len(pairs) / total,
             'min': 60.0 / slow[1], 'min_t': slow[2],
             'max': 60.0 / fast[1], 'max_t': fast[2]}
@@ -575,19 +621,20 @@ def _hr_min_avg_max(pairs):
 # had real values):
 #   - total beats, VE / SVE, paced beats: the PVC / PAC detector
 #     (ectopic_beats_detector) -- the report's page-1 denominator;
-#   - Avg / Max / Min HR: the Full Disclosure beats (60 / RR of each pair, as
-#     the strip prints), pairs touching Unidentified, Ventricular Fibrillation
-#     or Asystole left out -- report page 1 (hr_focus too);
+#   - Avg / Max / Min HR: the detector's beat pairs (hr_beat_pairs: pairs
+#     with an unreadable 'Q' beat or touching Unidentified, Ventricular
+#     Fibrillation or Asystole left out); Max / Min the mean of HR_AVG_BEATS
+#     beats in a row (_hr_min_avg_max) -- report page 1 (hr_focus too);
 #   - Sinus Max / Min HR: hr_focus (the detector's sinus N-N intervals);
 #   - Longest RR and the pauses (>= PAUSE_SEC): the detector's beats,
 #     Unidentified / VFib stretches left out;
-#   - Tachy / Brady time: the Full Disclosure beat pairs, runs of
-#     RATE_RUN_BEATS beats (rate_time);
+#   - Tachy / Brady time: the same beat pairs, runs of RATE_RUN_BEATS beats
+#     (rate_time);
 #   - X (artifact beats): the Lorenz plots' X class (lorenz_beats);
 #   - AF / Flutter: the auto segments the report counts
 #     (_load_auto_segment_events: only when "Auto Arrhythmia Detection" is on,
-#     deleted segments left out), their HR from the Full Disclosure beat
-#     pairs inside them;
+#     deleted segments left out), their HR from the same beat pairs inside
+#     them;
 #   - paced rate: the pacing interval (paced_stats).
 # ---------------------------------------------------------------------------
 STATS_NO_QRS_LABELS = ('Unidentified', 'Ventricular Fibrillation')
@@ -598,14 +645,23 @@ STATS_NO_QRS_LABELS = ('Unidentified', 'Ventricular Fibrillation')
 # rate-responsive pacemaker.
 PACING_PAUSE_FRACTION = 1.5
 PACING_RECENT = 8
-# Tachy / Brady time: Full Disclosure beat pairs (the report's HR) faster
-# than TACHY_BPM / slower than BRADY_BPM, only in runs of at least
+# Tachy / Brady time: the beat pairs of the report's HR (hr_beat_pairs)
+# faster than TACHY_BPM / slower than BRADY_BPM, only in runs of at least
 # RATE_RUN_BEATS beats in a row -- a lone fast PVC coupling or one long RR is
 # no tachycardia / bradycardia (was: every live 5 s chunk whose mean HR was
 # over / under, counted as 4 s).
 TACHY_BPM = 100.0
 BRADY_BPM = 60.0
 RATE_RUN_BEATS = 5
+# Max / Min HR (report page 1, OVERVIEW / REPLAY, EDIT STRIPS): the mean RR
+# of this many beats in a row (_hr_min_avg_max), as the Tachy / Brady runs --
+# one RR alone is no heart rate: a PVC's short coupling, one beat put a
+# little off or one extra / missed beat made it. 2026-12-09 (the user, E58):
+# with the Full Disclosure strip's beats, one RR each, the human recording
+# 2026-10-29_16-36-56 read Max 273 bpm at 16:39:52 -- Lead I's big artifact
+# waves read as beats every 0.22 s (the beat finder's shortest gap), the
+# rhythm ~70 there -- and Min 40 at 16:49:53 (two beats missed).
+HR_AVG_BEATS = RATE_RUN_BEATS
 # A pause: an RR of at least this between two of the detector's beats (the
 # Longest RR's beats). Was: the live 5 s chunks' RRs -- a beat the live pass
 # missed made one, a pause across two chunks was not seen.
@@ -781,8 +837,8 @@ def fast_run_parts(run: Sequence[Dict[str, Any]], grid_pos: Dict[int, int]) -> L
 
 
 def rate_time(pairs: Sequence[Tuple[float, float, float]]) -> Tuple[float, float]:
-    """(tachy s, brady s) from Full Disclosure beat pairs (t0, t1, RR s;
-    _full_disclosure_hr_pairs, skipped stretches already out): the RRs of
+    """(tachy s, brady s) from the HR beat pairs (t0, t1, RR s;
+    hr_beat_pairs, skipped beats and stretches already out): the RRs of
     runs of at least RATE_RUN_BEATS beats in a row (pairs sharing a beat)
     all faster than TACHY_BPM, or all slower than BRADY_BPM."""
     totals = {'tachy': 0.0, 'brady': 0.0}
@@ -869,13 +925,10 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
         'hr': None, 'sinus_max': None, 'sinus_min': None,
     }
 
-    # Avg / Max / Min HR: report page 1; Tachy / Brady time from the same
-    # beat pairs
-    fd = _full_disclosure_beat_times(session_dir, compute=False)
-    pairs = []
-    if fd:
-        pairs = _full_disclosure_hr_pairs(fd, no_qrs + _stat_spans(asystole))
-        out['hr'] = _hr_min_avg_max(pairs)
+    # Avg / Max / Min HR: report page 1, from the detector's beats (the
+    # doctor's labels); Tachy / Brady time from the same beat pairs
+    pairs = hr_beat_pairs(beats, no_qrs + _stat_spans(asystole))
+    out['hr'] = _hr_min_avg_max(pairs)
     tachy, brady = rate_time(pairs)
     out['tachy'] = {'sec': tachy, 'pct': (100.0 * tachy / duration) if duration > 0 else 0.0}
     out['brady'] = {'sec': brady, 'pct': (100.0 * brady / duration) if duration > 0 else 0.0}
@@ -892,8 +945,8 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
     out['longest_rr_ms'], out['longest_rr_t'] = longest_rr(beat_times, no_qrs)
     out['pauses'] = pause_list(beat_times, no_qrs)
 
-    # AF / Flutter: the report's auto segments; their HR from the Full
-    # Disclosure beat pairs inside them (pairs / time, as Avg HR)
+    # AF / Flutter: the report's auto segments; their HR from the HR beat
+    # pairs inside them (pairs / time, as Avg HR)
     def _is_af(label: str) -> bool:
         lbl = str(label or '').lower()
         return ('fibrillation' in lbl or 'flutter' in lbl) and 'ventricular' not in lbl
@@ -1906,20 +1959,23 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             _report_pause_list = pause_list(
                 [float(_b.get('timestamp', 0.0) or 0.0) for _b in _grid_beats], _no_qrs)
             _report_pauses = len(_report_pause_list)
-        # Heart Rate panel (and the hourly table on page 2): the HR the Full
-        # Disclosure strip prints -- its own beats over the whole recording
-        # (_full_disclosure_beat_times), 60000 / RR under every beat pair.
-        #   Min / Max -- the slowest / fastest of those numbers, one value
-        #     each, at the first beat pair that has it (10 ms steps).
+        # Heart Rate panel: the PVC / PAC detector's beats with their own
+        # labels (_ectopic_raw, the doctor's included; not _grid_beats, whose
+        # beats under an Artifact label are 'Q' here), as OVERVIEW / REPLAY
+        # (recording_stats) -- hr_beat_pairs, _hr_min_avg_max:
+        #   Min / Max -- the slowest / fastest mean RR of HR_AVG_BEATS beats
+        #     in a row, at the first stretch that has it (10 ms steps).
         #   Avg -- the pairs counted / the time they span.
-        # Pairs the strip shows no number for (VFib, Asystole) are left out,
-        # and so is Unidentified (noise: no QRS to read).
-        # Was: the PVC / PAC detector's beats (N-N pairs) -- a beat it put in
-        # the wrong place gave "Max 294 @ 16:22:50" on 2026-11-12_16-19-27
-        # (it put beats at 16:22:51.11 / 51.51 and missed 16:22:51.31; the
-        # signal and the strip are a steady 150 there, the strip's highest is
-        # 201), a number the strip never shows. Before that: the live 5 s
-        # chunks' mean HR (a 5 s average, at the chunk's elapsed time).
+        # Pairs with an unreadable 'Q' beat or touching VFib, Asystole or
+        # Unidentified (noise: no QRS to read) are left out.
+        # Was (until 2026-12-09, E58): the Full Disclosure strip's own beats
+        # (_full_disclosure_beat_times), one RR each -- Lead I's big artifact
+        # waves read as beats every 0.22 s gave "Max 273 @ 16:39:52" on
+        # 2026-10-29_16-36-56 (the rhythm ~70 there). Before that: the
+        # detector's N-N pairs, one RR each -- "Max 294 @ 16:22:50" on
+        # 2026-11-12_16-19-27 (a beat put in the wrong place; a steady 150
+        # there); and the live 5 s chunks' mean HR.
+        # The Full Disclosure beats only when the detector's cannot be read.
         _hr_skip_spans = []
         for _e in (_grid_segments or _report_auto_segment_events):
             if str(_e.get('label', '')) in ('Unidentified', 'Ventricular Fibrillation'):
@@ -1932,9 +1988,12 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                 _hr_skip_spans.append((float(_e.get('start_sec', 0.0) or 0.0), float(_e.get('end_sec', 0.0) or 0.0)))
             except (TypeError, ValueError):
                 pass
-        _fd_beat_times = _full_disclosure_beat_times(session_dir)
-        _fd_hr_pairs = _full_disclosure_hr_pairs(_fd_beat_times, _hr_skip_spans) if _fd_beat_times else []
-        _report_hr = _hr_min_avg_max(_fd_hr_pairs)
+        if _ectopic_raw:
+            _hr_beats = _ectopic_raw
+        else:
+            _hr_beats = [{'timestamp': _t, 'label': 'N'}
+                         for _t in (_full_disclosure_beat_times(session_dir) or [])]
+        _report_hr = _hr_min_avg_max(hr_beat_pairs(_hr_beats, _hr_skip_spans))
         # HR of each PVC / PAC (60 / the RR that ends on it: the rate it came
         # at), for the VE / SVE rows of the statistics overview -- from the
         # PVC / PAC detector, the only source that says which beat is one
@@ -2125,8 +2184,9 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     avg_hr = summary.get('avg_hr', 0)
     max_hr = summary.get('max_hr', 0)
     min_hr = summary.get('min_hr', 0)
-    # the Full Disclosure strip's HR (see _report_hr in the grid above), so
-    # the Clinical Impression and page 2 say what the Heart Rate panel says
+    # the Heart Rate panel's HR (see _report_hr in the grid above: the
+    # detector's beats), so the Clinical Impression and page 2 say what the
+    # Heart Rate panel says
     _report_hr = locals().get('_report_hr')
     if _report_hr:
         avg_hr, max_hr, min_hr = _report_hr['avg'], _report_hr['max'], _report_hr['min']

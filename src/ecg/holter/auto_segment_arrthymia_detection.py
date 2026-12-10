@@ -1058,7 +1058,10 @@ def _detect_arrhythmias_uncached(
                     peak_sec = pad_start + (float(p_idx) / float(fs))
                     if peak_sec < t_cursor or peak_sec >= t_end:
                         continue
-                    if not all_r_peaks or (peak_sec - all_r_peaks[-1]) >= 0.20:
+                    # Pan-Tompkins' own shortest gap (0.16 s, ~375 bpm); was
+                    # 0.20 s, which dropped beats of a ~300 bpm rhythm (RR
+                    # 198-202 ms) here (2026-12-09, E58)
+                    if not all_r_peaks or (peak_sec - all_r_peaks[-1]) >= 0.16:
                         all_r_peaks.append(peak_sec)
             all_r_peaks.extend(_beats_missed_on_best_lead(
                 chunk_data, best_lead_idx, peak_detection_lead_indices, all_r_peaks,

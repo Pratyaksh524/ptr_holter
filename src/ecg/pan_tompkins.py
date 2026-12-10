@@ -58,14 +58,19 @@ def pan_tompkins(ecg, fs=500, step_shape_match=True, split_shape_match=False):
 
     # FIX-PT1: Adaptive refractory period - prevents T-wave double-detection.
     # FIX-PT2: Was 0.20*fs (200ms) = exactly RR at 300 BPM -> find_peaks
-    # missed every other peak -> false 150 BPM.
-    # Now 0.16*fs (160ms at 500Hz = 80 samples) -> supports up to ~375 BPM.
+    # missed every other peak -> false 150 BPM. Then 0.16*fs (~375 BPM).
+    # Since 2026-06-02 it is 0.22*fs (110 samples at 500 Hz): one peak per
+    # 0.22 s, so above ~273 BPM every other beat is lost here -- FIX-PT5
+    # below adds those back. 0.22 itself stays: at 0.16 a P / flutter wave
+    # or noise 0.16-0.22 s from a QRS came in as a beat (MIT-BIH 2026-12-09:
+    # Full Disclosure +112 beats, 222 / 108 / 103 most).
     # Pass-2 below still adapts refractory for low HR to kill T-wave ghosts.
     min_distance = max(1, int(round(0.22 * fs)))
     mean_mwa = float(np.mean(mwa)) if mwa.size else 0.0
     std_mwa = float(np.std(mwa)) if mwa.size else 0.0
 
     peaks = np.array([], dtype=int)
+    first_thr = None
     for k in (0.50, 0.30, 0.15, 0.10):
         thr = mean_mwa + k * std_mwa
         try:
@@ -73,7 +78,17 @@ def pan_tompkins(ecg, fs=500, step_shape_match=True, split_shape_match=False):
         except Exception:
             peaks = np.array([], dtype=int)
         if peaks.size >= 2:
+            first_thr = thr
             break
+
+    # FIX-PT5 (2026-12-10, E58): beats of a rhythm faster than the 0.22 s
+    # gap above allows, found here and added after step 7 (see
+    # _fast_rate_beats). Nothing is added unless a whole run of them is
+    # there -- every other array comes out exactly as before.
+    fast = []
+    if peaks.size >= 3 and first_thr is not None:
+        if float(np.median(np.diff(peaks))) / fs * 1000.0 <= 600:
+            fast = _fast_rate_beats(mwa, fs, peaks, first_thr)
 
     # FIX-PT1 continued: if HR looks < 100 BPM, rerun with tighter refractory
     # to kill T-wave false peaks that appear at ~0.33*RR after true R.
@@ -315,12 +330,116 @@ def pan_tompkins(ecg, fs=500, step_shape_match=True, split_shape_match=False):
     # nothing added -- identical to before.
     added, shape_added = _beats_at_size_steps(filtered, mwa, fs, dedup,
                                               shape_match=step_shape_match or split_shape_match)
+
+    # FIX-PT5 continued: the fast-rate beats, each moved to its R peak the
+    # same way as step 6 (+-75 ms) and kept when it is at least
+    # FAST_GAP_SEC from every beat above -- FIX-PT4 is handed only the beats
+    # it always had, so it works exactly as before.
+    if fast:
+        gap = max(1, int(round(FAST_GAP_SEC * fs)))
+        have = np.asarray(sorted(dedup + added + shape_added), dtype=int)
+        extra = []
+        for p in fast:
+            left = max(0, int(p) - search_half)
+            right = min(filtered.size, int(p) + search_half + 1)
+            if right <= left:
+                continue
+            r = left + int(np.argmax(np.abs(filtered[left:right])))
+            j = int(np.searchsorted(have, r))
+            if all(abs(r - int(have[q])) >= gap for q in (j - 1, j) if 0 <= q < have.size):
+                if not extra or r - extra[-1] >= gap:
+                    extra.append(r)
+        dedup = dedup + extra
+
     without_shape = np.array(sorted(dedup + added), dtype=int)
     if split_shape_match:
         return np.array(sorted(dedup + added + shape_added), dtype=int), without_shape
     if step_shape_match and shape_added:
         return np.array(sorted(dedup + added + shape_added), dtype=int)
     return without_shape
+
+
+# Fast-rate beats (FIX-PT5). The first pass keeps one peak per 0.22 s, so a
+# rhythm faster than ~273 BPM (RR < 0.22 s) loses every other beat there --
+# seen 2026-11-12 16:22:50 (QRS every 200 ms on every lead, read 150) and
+# 2026-11-06 11:53:21 (every 207 ms, read 145). The same search with a 0.16 s
+# gap finds them, but on its own also takes a P / flutter wave or noise
+# 0.16-0.22 s from a QRS as a beat (tried 2026-12-09: Full Disclosure on
+# MIT-BIH +112 beats). So a peak only the 0.16 s search finds is added when
+# all of these hold. Measured 2026-12-10 on every such peak in MIT-BIH (48
+# records), INCART (72) and 52 simulator recordings; a peak is real when it
+# is on an annotated beat (simulator: a QRS on >= 4 of 8 leads at the same
+# moment) that no first-pass peak is on already:
+#  - it is >= FAST_GAP_SEC from every first-pass peak;
+#  - it is as big as a QRS: envelope >= FAST_SIZE_FRAC of the biggest
+#    first-pass peak within 0.22 s of it. Real beats of the 300 BPM
+#    stretches: 0.82 smallest, 10th percentile 0.88-0.98 per recording;
+#  - it sits mid-way between the first-pass peaks on each side (shorter /
+#    longer gap >= FAST_MIDDLE_FRAC). Real 300 BPM beats: 95% >= 0.835.
+#    A tall P wave ~0.2 s before every QRS at 120 BPM (simulator
+#    2026-10-31_15-33-42, 140-168 s) has size 0.67-0.99 but sits at
+#    0.62-0.75 -- this check is what keeps it out;
+#  - it is one of a run of >= FAST_RUN_MIN such peaks, each within
+#    FAST_LINK_SEC of the next (0.65 s lets one first-pass peak land on the
+#    second hump of a beat, seen at 300 BPM). One peak passing the checks
+#    above is not enough: 10 on INCART and 1 on MIT-BIH 222 (in atrial
+#    flutter) did that and were not beats -- each of them on its own.
+# Result on those peaks (the simulator's counted once per analysis window, 60 s
+# and 10 s): MIT-BIH and INCART none kept; simulator 1317 of the 1553 real
+# ones kept, 0 false. Margin: size 0.6 or runs of 3 also keep 0 false; runs
+# of 2 keep 2. Whole-recording regression 2026-12-10: MIT-BIH and INCART
+# beats and segments identical to the 0.22 s code; simulator beats changed
+# only in the 300 BPM recordings, every added beat on an independent QRS.
+# Not covered: a premature beat 0.16-0.22 s after the one before it (INCART
+# 106 such, each on its own, not mid-way) -- missed here, as before.
+FAST_GAP_SEC = 0.16
+FAST_SIZE_FRAC = 0.80
+FAST_MIDDLE_FRAC = 0.80
+FAST_LINK_SEC = 0.65
+FAST_RUN_MIN = 4
+
+
+def _fast_rate_beats(mwa, fs, peaks, thr):
+    """Envelope peaks (sample indices) of a rhythm faster than the first
+    pass's 0.22 s gap allows -- see FAST_*. `peaks` are the first pass's own
+    peaks, `thr` the threshold they were found at."""
+    from scipy.signal import find_peaks
+    d22 = max(1, int(round(0.22 * fs)))
+    d16 = max(1, int(round(FAST_GAP_SEC * fs)))
+    try:
+        p16, _ = find_peaks(mwa, height=thr, distance=d16)
+    except Exception:
+        return []
+    pk = np.sort(np.asarray(peaks, dtype=int))
+    have = set(int(p) for p in pk)
+    good = []
+    for p in p16:
+        p = int(p)
+        if p in have:
+            continue
+        j = int(np.searchsorted(pk, p))
+        if j == 0 or j >= pk.size:
+            continue          # needs a first-pass peak on each side
+        prev_gap, next_gap = p - int(pk[j - 1]), int(pk[j]) - p
+        near = [int(q) for q in pk[max(0, j - 2):j + 2] if abs(int(q) - p) < d22]
+        if not near or min(abs(q - p) for q in near) < d16:
+            continue
+        if float(mwa[p]) < FAST_SIZE_FRAC * max(float(mwa[q]) for q in near):
+            continue
+        if min(prev_gap, next_gap) < FAST_MIDDLE_FRAC * max(prev_gap, next_gap):
+            continue
+        good.append(p)
+    link = int(round(FAST_LINK_SEC * fs))
+    out, run = [], []
+    for p in good:
+        if run and p - run[-1] > link:
+            if len(run) >= FAST_RUN_MIN:
+                out.extend(run)
+            run = []
+        run.append(p)
+    if len(run) >= FAST_RUN_MIN:
+        out.extend(run)
+    return out
 
 
 # Beat-size step detection (FIX-PT4). Values measured on recorded data

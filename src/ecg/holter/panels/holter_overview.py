@@ -463,7 +463,7 @@ class HolterExpertReviewPanel(QWidget):
                     _pacing_min = f"{_pc['min']:.0f} bpm"
             if _stats.get('longest_rr_ms'):
                 _longest_str = f"{_stats['longest_rr_ms']/1000:.2f}s {_clock(_stats, _stats['longest_rr_t'])}".strip()
-            # Tachy / Brady: Full Disclosure beat pairs, runs of >= 5 beats
+            # Tachy / Brady: the HR beat pairs (the detector's), runs of >= 5 beats
             _tachy_str = f"{_fmt_dur(_stats['tachy']['sec'])} {_stats['tachy']['pct']:.2f}%"
             _brady_str = f"{_fmt_dur(_stats['brady']['sec'])} {_stats['brady']['pct']:.2f}%"
             # X: artifact beats (the Lorenz X class); was the pause count

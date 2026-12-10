@@ -115,7 +115,13 @@ CACHE_FILENAME = 'ectopic_beats_cache.json'
 
 PIECE_SEC = 60.0
 PAD_SEC = 3.0
-MIN_BEAT_GAP_SEC = 0.20
+# A beat is kept only this far from the one before it: Pan-Tompkins' own
+# shortest gap (0.16 s, ~375 bpm). Was 0.20 s, which dropped beats of a
+# ~300 bpm rhythm (RR 198-202 ms) -- 2026-12-09, E58.
+MIN_BEAT_GAP_SEC = 0.16
+# Search-back (_search_back) looks for a missed beat at least this far from
+# both neighbours (the old 0.20 s gap, unchanged).
+SEARCHBACK_EDGE_SEC = 0.20
 LEAD_DEAD_FRACTION = 0.10      # a lead whose 60 s peak-to-peak falls under this x its first 30 s is off there
 SEARCHBACK_RR_RATIO = 1.6        # an RR this many times the local RR is searched
 SEARCHBACK_MIN_SLOPE = 0.35      # a QRS there: combined slope >= this x neighbours'
@@ -722,7 +728,7 @@ def _slope_energy(leads: np.ndarray, fs: float) -> np.ndarray:
 
 def _search_back(peaks, energy, t0, fs):
     """Beats added where an RR is >= SEARCHBACK_RR_RATIO x the local RR: the
-    highest slope-energy point >= MIN_BEAT_GAP_SEC from both neighbours,
+    highest slope-energy point >= SEARCHBACK_EDGE_SEC from both neighbours,
     when it reaches SEARCHBACK_MIN_SLOPE of the neighbours' own."""
     added = []
     for k in range(1, len(peaks)):
@@ -735,8 +741,8 @@ def _search_back(peaks, energy, t0, fs):
         ref = float(np.median(local))
         if b - a < SEARCHBACK_RR_RATIO * ref:
             continue
-        i0 = int((a + MIN_BEAT_GAP_SEC - t0) * fs)
-        i1 = int((b - MIN_BEAT_GAP_SEC - t0) * fs)
+        i0 = int((a + SEARCHBACK_EDGE_SEC - t0) * fs)
+        i1 = int((b - SEARCHBACK_EDGE_SEC - t0) * fs)
         ia, ib = int((a - t0) * fs), int((b - t0) * fs)
         if i0 < 0 or i1 >= energy.size or i1 <= i0 or ia < 0 or ib >= energy.size:
             continue

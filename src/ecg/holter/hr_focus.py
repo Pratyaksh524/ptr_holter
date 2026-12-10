@@ -1,10 +1,13 @@
 """Heart-rate focus points of a recording -- the EDIT SEGMENTS cards: Max /
 Min HR and Sinus Max / Min HR, each with the moment (s) it happens.
 
-Max / Min: the report's page-1 Heart Rate (report_generator._hr_min_avg_max):
-the Full Disclosure strip's own beats, 60 / RR of every beat pair, the pairs
+Max / Min: the report's page-1 Heart Rate (report_generator.hr_beat_pairs,
+_hr_min_avg_max): the PVC / PAC detector's beats, the fastest / slowest mean
+RR of HR_AVG_BEATS beats in a row, the pairs with an unreadable 'Q' beat or
 inside Ventricular Fibrillation / Unidentified / Asystole left out -- the
-same value at the same time as the report and the strip.
+same value at the same time as the report, OVERVIEW and REPLAY. (Until
+2026-12-09 the Full Disclosure strip's own beats, one RR each: 273 bpm on
+artifact waves at 2026-10-29 16:39:52.)
 
 Sinus Max / Min: sinus beats only. An interval counts when
   - both of its beats are the PVC / PAC detector's 'N' and next to each
@@ -106,26 +109,30 @@ def hr_focus_points(session_dir: str) -> Dict[str, Optional[Point]]:
         print(f"[HR focus] auto segments unavailable: {e}")
         segments, asystole = [], []
 
-    # Max / Min: exactly the report's page-1 numbers
-    try:
-        from .report_generator import _full_disclosure_beat_times, _full_disclosure_hr_pairs, _hr_min_avg_max
-        fd_beats = _full_disclosure_beat_times(session_dir, compute=False)
-        if fd_beats:
-            skip = _spans(segments, _REPORT_HR_SKIP_LABELS) + _spans(asystole)
-            hr = _hr_min_avg_max(_full_disclosure_hr_pairs(fd_beats, skip))
-            if hr:
-                out['max_hr'] = (float(hr['max']), float(hr['max_t']))
-                out['min_hr'] = (float(hr['min']), float(hr['min_t']))
-    except Exception as e:
-        print(f"[HR focus] Full Disclosure beats unavailable: {e}")
-
-    # Sinus Max / Min: the detector's sinus N-N intervals
     try:
         from .beat_label_edits import edited_cached_beats
         beats = edited_cached_beats(path)       # the doctor's beat labels (beat_label_edits)
-        if beats:
-            bad = _spans(segments, NON_SINUS_LABELS) + _spans(asystole)
-            out['sinus_max_hr'], out['sinus_min_hr'] = _sinus_extremes(beats, bad)
     except Exception as e:
         print(f"[HR focus] PVC / PAC beats unavailable: {e}")
+        beats = None
+    if not beats:
+        return out
+
+    # Max / Min: exactly the report's page-1 numbers
+    try:
+        from .report_generator import _hr_min_avg_max, hr_beat_pairs
+        skip = _spans(segments, _REPORT_HR_SKIP_LABELS) + _spans(asystole)
+        hr = _hr_min_avg_max(hr_beat_pairs(beats, skip))
+        if hr:
+            out['max_hr'] = (float(hr['max']), float(hr['max_t']))
+            out['min_hr'] = (float(hr['min']), float(hr['min_t']))
+    except Exception as e:
+        print(f"[HR focus] Max / Min HR unavailable: {e}")
+
+    # Sinus Max / Min: the detector's sinus N-N intervals
+    try:
+        bad = _spans(segments, NON_SINUS_LABELS) + _spans(asystole)
+        out['sinus_max_hr'], out['sinus_min_hr'] = _sinus_extremes(beats, bad)
+    except Exception as e:
+        print(f"[HR focus] sinus HR unavailable: {e}")
     return out

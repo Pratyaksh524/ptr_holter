@@ -426,14 +426,17 @@ class HolterInsightPanel(QFrame):
         # tab's sleep apnea screening; 2026-12-09: the ST ANALYSIS page's
         # "ST / T Conclusion:" in a box as the HRV one's, always, the HRV
         # SUMMARY page's "HRV Conclusion:", the SLEEP APNEA page's "Sleep
-        # Apnea Conclusion:") builds every kept preview again once. (The Conclusions' own changes need no bump: hrv_events.json
+        # Apnea Conclusion:"; then page 1's Heart Rate, Tachy / Brady time
+        # and AF Avg HR from the PVC / PAC detector's beats, Max / Min the
+        # mean of 5 beats in a row -- E58) builds every kept preview again
+        # once. (The Conclusions' own changes need no bump: hrv_events.json
         # and st_tendency.json are among the files above; so are qt_dispersion_cache.json,
         # sleep_apnea_events.json and record_settings.json -- the Day / Night
         # hours RECORD SETTINGS saves.)
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'conclusion-headings-2026-12-09'
+    _REPORT_CONTENT_VERSION = 'hr-detector-beats-2026-12-09'
 
     def _finish_build(self):
         self._building = False
