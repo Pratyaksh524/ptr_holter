@@ -13,7 +13,7 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QThread, QTimer, Qt, QObject, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QPixmap
+from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import (
     QApplication, QAbstractItemView, QButtonGroup, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
@@ -83,6 +83,144 @@ try:
 except ImportError:
     def _remove_mains(x, fs):
         return x
+
+
+# ---------------------------------------------------------------------------
+# The strip's display filters with their coefficients designed once
+# (2026-12-10, scroll smoothness). enhanced_filter.remove_mains and
+# ecg_filters.apply_dft_filter design their notch / Butterworth and call
+# scipy's filtfilt, which works out the filter's steady state (lfilter_zi)
+# on every call: for the 12 strips of one scroll frame that was 24 designs
+# and 96 steady states, ~40 ms of a ~95 ms filter pass, none of it depending
+# on the data. _filtfilt_cached is scipy.signal.filtfilt step for step
+# (method 'pad', odd extension of 3 * max(len(a), len(b)) samples, the
+# steady state scaled by the first sample, forward, then backward) with the
+# design and steady state kept per (filter, fs); its output is bit for bit
+# scipy's (np.array_equal on 4 positions x 12 leads of 2026-12-10_10-54-52).
+# Those two modules are left as they are: the ischemia / axis caches are
+# keyed on their contents, and StableBeatTimes / _display_filtered keep
+# calling them. Without scipy both fall back to the originals.
+try:
+    from scipy.signal import butter as _sp_butter, lfilter as _sp_lfilter, lfilter_zi as _sp_lfilter_zi
+    from scipy.signal._arraytools import odd_ext as _sp_odd_ext
+    from ...enhanced_filter import make_notch as _make_notch_for_cache
+except ImportError:
+    _sp_butter = None
+
+_filter_design_cache = {}
+
+
+def _filtfilt_cached(b, a, zi, x):
+    """scipy.signal.filtfilt(b, a, x) with the steady state `zi` given."""
+    edge = 3 * max(len(a), len(b))
+    ext = _sp_odd_ext(x, edge, axis=-1)
+    y, _ = _sp_lfilter(b, a, ext, axis=-1, zi=zi * ext[0])
+    y, _ = _sp_lfilter(b, a, y[::-1], axis=-1, zi=zi * y[-1])
+    return y[::-1][edge:-edge]
+
+
+def _notch_cached(x, fs):
+    """enhanced_filter.remove_mains (50 and 60 Hz zero-phase notches), same
+    output, coefficients and steady state designed once per fs."""
+    if _sp_butter is None:
+        return _remove_mains(x, fs)
+    x = np.asarray(x, dtype=float)
+    for mains_hz in (50.0, 60.0):
+        if mains_hz < fs / 2.0:
+            key = ('notch', mains_hz, fs)
+            if key not in _filter_design_cache:
+                bq = _make_notch_for_cache(mains_hz, fs)
+                b, a = np.asarray(bq.b, dtype=float), np.asarray(bq.a, dtype=float)
+                _filter_design_cache[key] = (b, a, _sp_lfilter_zi(b, a))
+            b, a, zi = _filter_design_cache[key]
+            x = _filtfilt_cached(b, a, zi, x)
+    return x
+
+
+def _highpass_05_cached(x, fs):
+    """ecg_filters.apply_dft_filter(x, fs, "0.5") (2nd-order Butterworth
+    high-pass, filtfilt twice), same output, designed once per fs."""
+    if _sp_butter is None or apply_dft_filter is None:
+        return apply_dft_filter(x, fs, "0.5") if apply_dft_filter is not None else x
+    normalized_cutoff = 0.5 / (fs / 2.0)
+    if normalized_cutoff <= 0 or normalized_cutoff >= 0.5:      # apply_dft_filter's own guard
+        return x
+    key = ('hp05', fs)
+    if key not in _filter_design_cache:
+        b, a = _sp_butter(2, normalized_cutoff, btype='high')
+        _filter_design_cache[key] = (b, a, _sp_lfilter_zi(b, a))
+    b, a, zi = _filter_design_cache[key]
+    x = np.asarray(x, dtype=float)
+    return _filtfilt_cached(b, a, zi, _filtfilt_cached(b, a, zi, x))
+
+
+def _display_tail(x, fs):
+    """The strip's last display steps: 3-point median (tiny isolated spikes)
+    then one zero-phase 25 Hz Gaussian pass (no overshoot / ringing, so no
+    false notch at the J point)."""
+    x = np.asarray(x, dtype=float)
+    if gaussian_lowpass is None:
+        return x
+    if x.size >= 3:
+        p = np.pad(x, (1, 1), mode="edge")
+        x = np.median(np.stack((p[:-2], p[1:-1], p[2:]), axis=0), axis=0)
+    return gaussian_lowpass(x, 25.0, fs)
+
+
+def display_filter_block(padded, fs, pad_start_sec, baseline_on=False, mask_spans_sec=None):
+    """ECGStripCanvas's display filtering of one lead over `padded` (a strip
+    or block of the recording with real samples around it; `pad_start_sec`
+    is padded[0]'s recording time). Returns (display, wiggle_input), both the
+    length of `padded` and WITHOUT the strip's own level (set_data adds the
+    strip's raw median back; a 0.5 Hz high-pass has removed the DC anyway).
+
+    display: adaptive 50 Hz cleanup, 50 / 60 Hz notches, baseline wander
+    removal when `baseline_on` (two_stage_median_baseline_filter, bridged
+    across the `mask_spans_sec` wide beats), 0.5 Hz high-pass, then
+    _display_tail. wiggle_input: notches, 0.5 Hz high-pass, _display_tail
+    only -- the older path the Artifact wiggle and Unidentified markings
+    are judged on (_visible_mains_wiggle), unchanged on purpose.
+
+    Shared by set_data (its own padded strip) and Full Disclosure's block
+    cache (holter_full_disclosure._DisplayFilterCache: 30 s blocks filtered
+    once, every scroll frame then only slices them). The filters are
+    zero-phase and local (notch and high-pass transients die within the 2 s
+    of real padding, the medians and the Gaussian see a fixed window), so a
+    slice out of a filtered block equals the strip filtered on its own
+    within 0.35% of the trace's peak-to-peak (median 0.0002 ADC; 10 and 30 s
+    windows at 5 positions of 2026-12-10_10-54-52, 2026-12-10) -- under a
+    tenth of a pixel on an 80 px strip.
+    """
+    fs = float(fs or 500.0)
+    padded = np.asarray(padded, dtype=float)
+    # The older filtered input for Artifact / Unidentified marking and
+    # StableBeatTimes. Only the display copy below gets the stronger
+    # interpolated AC cleanup.
+    marking = _notch_cached(padded, fs)
+    # The adaptive cleaner runs on the un-notched display copy; pre-notching
+    # would hide the tone its phase / slip tracker measures.
+    x = padded
+    if apply_ac_filter_multi is not None:
+        x = apply_ac_filter_multi(x, fs, "50")
+    if apply_ac_third_harmonic_multi is not None:
+        # Harmonic cleanup before the median smoother, which can otherwise
+        # fold 150 Hz into 50 Hz.
+        x = apply_ac_third_harmonic_multi(x, fs, "50")
+    x = _notch_cached(x, fs)
+    # Baseline wander removal (on in Full Disclosure): the two-stage median
+    # baseline is taken out before the 0.5 Hz high-pass, which then runs as
+    # it always has. The Artifact wiggle is judged WITHOUT this step.
+    if baseline_on:
+        try:
+            from ...holter.two_stage_median_baseline_filter import remove_baseline_wander
+            spans = [(int((a - pad_start_sec) * fs), int((b - pad_start_sec) * fs))
+                     for a, b in (mask_spans_sec or [])]
+            x = remove_baseline_wander(x, fs, spans)
+        except Exception:
+            pass
+    x = _highpass_05_cached(x, fs)
+    marking = _highpass_05_cached(marking, fs)
+    return _display_tail(x, fs), _display_tail(marking, fs)
 
 
 # Waveform colour (and lead I "A" mark) for the visible mains wiggle of an
@@ -1309,6 +1447,52 @@ class LorenzCanvas(QWidget):
         painter.drawText(2, h - 4, "Time-sharing  (16 panels)")
 
 # 6b. ECG STRIP CANVAS
+def _trace_points(xs, ys, width):
+    """The points a trace (the strip's whole trace, or one coloured piece of
+    it) is drawn through: all of them while there are at most two samples
+    per pixel column the piece spans, otherwise each column's lowest and
+    highest sample (in time order) -- what the other samples of that column
+    would have drawn lies between those two on the same column. Flat
+    stretches (asystole, lead off) give one point per column."""
+    n = xs.size
+    if width <= 0 or n < 3:
+        return xs, ys
+    col = np.minimum(xs.astype(np.int64), int(width) - 1)        # monotonic: xs = index * x_scale
+    if n <= 2 * (int(col[-1]) - int(col[0]) + 1):
+        return xs, ys
+    starts = np.flatnonzero(np.diff(col)) + 1
+    bounds = np.concatenate(([0], starts))
+    counts = np.diff(np.concatenate((bounds, [n])))
+    mins = np.repeat(np.minimum.reduceat(ys, bounds), counts)
+    maxs = np.repeat(np.maximum.reduceat(ys, bounds), counts)
+    cand_min = np.flatnonzero(ys == mins)
+    cand_max = np.flatnonzero(ys == maxs)
+    _, first_min = np.unique(col[cand_min], return_index=True)   # first sample at the column's minimum
+    _, first_max = np.unique(col[cand_max], return_index=True)
+    keep = np.union1d(cand_min[first_min], cand_max[first_max])
+    return xs[keep], ys[keep]
+
+
+def _polyline(xs, ys):
+    """QPolygonF through (xs, ys), its points written straight from numpy
+    into the polygon's own buffer (a QPointF is two float64) instead of one
+    lineTo call per point -- the 3,200 calls a strip's trace took were
+    ~1.3 ms of its ~4 ms paint, x 12 strips a frame. None if PyQt does not
+    hand out the buffer (the caller then builds a QPainterPath as before)."""
+    try:
+        n = int(xs.size)
+        poly = QPolygonF(n)
+        if n:
+            buf = poly.data()
+            buf.setsize(n * 16)
+            arr = np.frombuffer(buf, dtype=np.float64).reshape(n, 2)
+            arr[:, 0] = xs
+            arr[:, 1] = ys
+        return poly
+    except Exception:
+        return None
+
+
 class ECGStripCanvas(QWidget):
     """Simple ECG strip renderer with interactive measurement tools."""
     def __init__(self, parent=None, height: int = 80, color: str = "#00FF00", pen_width: float = 0.7, lead_name: str = "", show_vertical_lines: bool = True, show_annotations: bool = True, disable_all_coloring: bool = False, show_rr_numbers: bool = True, draw_background: bool = True):
@@ -1467,7 +1651,12 @@ class ECGStripCanvas(QWidget):
         self.update()
 
     def set_data(self, *args, beat_annotations=None, start_sec=0.0, structured_events=None, fast_preview=False,
-                 context_before=None, context_after=None):
+                 context_before=None, context_after=None, prefiltered=None):
+        """New samples for this strip. `prefiltered`: (display, wiggle_input)
+        for exactly these samples, already through display_filter_block
+        (Full Disclosure's block cache hands them over while scrolling);
+        the filter pass is then skipped. `fast_preview`: a scroll frame
+        between two full ones (see paintEvent: no Pan-Tompkins on lead I)."""
         if len(args) == 2:
             raw_data = np.asarray(args[1], dtype=float)
         elif len(args) == 1:
@@ -1483,94 +1672,49 @@ class ECGStripCanvas(QWidget):
         self._raw_context_before = before
         self._raw_context_after = after
 
-        # Filtering always runs for display.  Use the shared enhanced-filter
-        # Gaussian low-pass instead of a zero-phase Butterworth: the latter
-        # can ring around QRS edges and create a false J-point notch.  50/60 Hz
-        # mains is removed by narrow notches ahead of the Gaussian (see below).
+        # Filtering always runs for display (display_filter_block: adaptive
+        # 50 Hz cleanup, 50 / 60 Hz notches, baseline wander removal when on,
+        # 0.5 Hz zero-phase Butterworth high-pass -- the same DFT filter the
+        # 12-lead dashboard uses, zero phase so the ST segment is not
+        # shifted -- then a 3-point median and one 25 Hz Gaussian pass, which
+        # unlike a Butterworth low-pass does not ring around QRS edges into a
+        # false J-point notch). The strip is padded with up to 2 s of real
+        # neighbouring samples on each side first (_padded_raw): a 0.5 Hz
+        # high-pass run on a short page bends its first and last second.
+        # Display-only: _raw_data below stays unfiltered for PR/QRS
+        # measurement, and detection reads the recording itself.
+        self._wiggle_input = None
         if len(raw_data) > 15:
             try:
-                # Baseline drift (breathing, movement) removed for display with
-                # the same DFT filter the 12-lead dashboard uses: 0.5 Hz
-                # zero-phase Butterworth high-pass (apply_dft_filter). Zero
-                # phase, so the ST segment is not shifted. The strip is padded
-                # by mirroring up to 2 s on each side first: a 0.5 Hz high-pass
-                # run on a short page bends its first and last second.
-                # Display-only: _raw_data below stays unfiltered for PR/QRS
-                # measurement, and detection reads the recording itself.
-                display_input = raw_data
-                if raw_data.size > 30 and (apply_dft_filter is not None or make_notch is not None):
-                    fs = float(self._fs or 500)
+                fs = float(self._fs or 500)
+                level = float(np.median(raw_data))
+                if prefiltered is not None:
+                    # Filtered already (Full Disclosure's block cache); only
+                    # the strip's own level is put back, as below.
+                    disp, wig = prefiltered
+                    self._data = np.asarray(disp, dtype=float) + level
+                    self._wiggle_input = np.asarray(wig, dtype=float) + level
+                elif raw_data.size > 30 and (apply_dft_filter is not None or make_notch is not None):
                     padded, lead_in = self._padded_raw(raw_data, fs)
-                    # Preserve the old filtered input for artifact/unidentified
-                    # marking and StableBeatTimes. Only the separate display
-                    # copy receives the stronger interpolated AC cleanup.
-                    marking_padded = np.asarray(_remove_mains(padded, fs), dtype=float)
-                    # Run the adaptive cleaner on the un-notched display copy;
-                    # pre-notching it would hide the tone that the adaptive
-                    # phase/slip tracker needs to measure.
-                    padded = np.asarray(padded, dtype=float)
-                    if apply_ac_filter_multi is not None:
-                        padded = apply_ac_filter_multi(padded, fs, "50")
-                    if apply_ac_third_harmonic_multi is not None:
-                        # Keep the original display filter order intact and
-                        # add harmonic cleanup before its existing median
-                        # smoother, which can otherwise fold 150 Hz into 50 Hz.
-                        padded = apply_ac_third_harmonic_multi(padded, fs, "50")
-                    padded = _remove_mains(padded, fs)
-                    # Baseline wander removal (on in Full Disclosure): the
-                    # two-stage median baseline is taken out here, before
-                    # the 0.5 Hz high-pass, which then runs as it always has.
-                    # The Artifact wiggle (_visible_mains_wiggle, below) is
-                    # judged on the strip WITHOUT this step, so the "A" marks
-                    # stay where they were before the filter was added.
-                    padded_no_bw = padded
-                    marking_no_bw = marking_padded
-                    if getattr(self, '_baseline_filter_on', False):
-                        try:
-                            from ...holter.two_stage_median_baseline_filter import remove_baseline_wander
-                            pad_start_sec = start_sec - lead_in / fs
-                            spans = [(int((a - pad_start_sec) * fs), int((b - pad_start_sec) * fs))
-                                     for a, b in (getattr(self, '_baseline_mask_spans_sec', None) or [])]
-                            padded = remove_baseline_wander(padded, fs, spans)
-                        except Exception:
-                            padded = padded_no_bw
-                    if apply_dft_filter is not None:
-                        padded = np.asarray(apply_dft_filter(padded, fs, "0.5"), dtype=float)
-                        marking_no_bw = np.asarray(apply_dft_filter(marking_no_bw, fs, "0.5"), dtype=float)
-                    display_input = np.asarray(padded, dtype=float)[lead_in:lead_in + raw_data.size]
-                    # This private input deliberately remains on the old
-                    # filtering path. The displayed waveform can be cleaner
-                    # without changing auto Artifact wiggles, Unidentified
-                    # markings, or any other existing classification logic.
-                    self._wiggle_input = (np.asarray(marking_no_bw, dtype=float)[lead_in:lead_in + raw_data.size]
-                                          + float(np.median(raw_data)))
+                    disp, wig = display_filter_block(
+                        padded, fs, start_sec - lead_in / fs,
+                        baseline_on=getattr(self, '_baseline_filter_on', False),
+                        mask_spans_sec=getattr(self, '_baseline_mask_spans_sec', None))
                     # Keep the strip's own level: the high-pass removes the
-                    # DC offset too, and the vertical placement below works
-                    # from the signal's median.
-                    display_input = display_input + float(np.median(raw_data))
-                if gaussian_lowpass is not None:
-                    # Remove tiny isolated display spikes before the
-                    # morphology-safe Gaussian. This is display-only and
-                    # does not alter measurement or arrhythmia input.
-                    if display_input.size >= 3:
-                        padded = np.pad(display_input, (1, 1), mode="edge")
-                        display_data = np.median(
-                            np.stack((padded[:-2], padded[1:-1], padded[2:]), axis=0),
-                            axis=0,
-                        )
-                    else:
-                        display_data = display_input
-                    # One zero-phase 25 Hz Gaussian pass, display-only. A
-                    # Gaussian has no overshoot/ringing, so unlike the old
-                    # Butterworth path it adds no false notch at the
-                    # QRS-to-ST transition (J point).
-                    self._data = gaussian_lowpass(display_data, 25.0, self._fs)
+                    # DC offset too, and the vertical placement in
+                    # _get_display_signal works from the signal's median.
+                    self._data = disp[lead_in:lead_in + raw_data.size] + level
+                    # The older filtering path, kept on purpose: the auto
+                    # Artifact wiggles and Unidentified markings are judged
+                    # on it (_visible_mains_wiggle below).
+                    self._wiggle_input = wig[lead_in:lead_in + raw_data.size] + level
                 else:
-                    self._data = display_input
+                    self._data = _display_tail(raw_data, fs)
             except Exception:
                 self._data = raw_data
         else:
             self._data = raw_data
+        self._fast_preview = bool(fast_preview)
 
         # Kept alongside the filtered self._data so PR/QRS measurement code
         # (e.g. holter_full_disclosure._update_pr_qrs_label) can read the
@@ -1581,14 +1725,13 @@ class ECGStripCanvas(QWidget):
         self._structured_events = structured_events or []
         self._start_sec = start_sec
         try:
+            # _wiggle_input has had the same median / Gaussian steps as the
+            # displayed data (display_filter_block); judged per strip, as
+            # _visible_mains_wiggle compares the wiggle with the strip's own
+            # quiet level.
             wig_src = getattr(self, '_wiggle_input', None)
             if wig_src is None or wig_src.size != self._data.size:
                 wig_src = np.asarray(self._data, dtype=float)
-            else:
-                # same median / Gaussian steps as the displayed data
-                if gaussian_lowpass is not None and wig_src.size >= 3:
-                    pw = np.pad(wig_src, (1, 1), mode="edge")
-                    wig_src = gaussian_lowpass(np.median(np.stack((pw[:-2], pw[1:-1], pw[2:]), axis=0), axis=0), 25.0, self._fs)
             self._artifact_wiggle = _visible_mains_wiggle(
                 wig_src, float(self._fs or 500), start_sec, self._structured_events)
         except Exception:
@@ -2461,16 +2604,30 @@ class ECGStripCanvas(QWidget):
         # large windows like 1 Min / 2 Min, and the main cause of scrollbar-drag lag),
         # cutting per-frame Qt paint calls from O(n) down to O(1) + a handful for
         # colored arrhythmia/annotation sub-segments.
+        # The path takes at most two samples per pixel column (_trace_points:
+        # the column's lowest and highest, in time order), which draws the
+        # same pixels as every sample would -- a 10 s strip has 3 samples per
+        # column, a 2 Min strip 37, and the 60,000 lineTo calls of one 2 Min
+        # frame were ~30 ms of it. xs / ys stay full length: the coloured
+        # sub-segments and the marks below index them by sample.
         painter.setPen(default_pen)
-        trace_path = QPainterPath()
-        trace_path.moveTo(xs[0], ys[0])
-        for xv, yv in zip(xs[1:], ys[1:]):
-            trace_path.lineTo(xv, yv)
-        painter.drawPath(trace_path)
+        txs, tys = _trace_points(xs, ys, w)
+        poly = _polyline(txs, tys)
+        if poly is not None:
+            painter.drawPolyline(poly)
+        else:
+            trace_path = QPainterPath()
+            trace_path.moveTo(txs[0], tys[0])
+            for xv, yv in zip(txs[1:].tolist(), tys[1:].tolist()):
+                trace_path.lineTo(xv, yv)
+            painter.drawPath(trace_path)
 
         # Overlay colored sub-segments (arrhythmia regions / annotated beats) on top
-        # of the base trace — only a handful of these exist per window, so drawing
-        # each as its own short path is cheap.
+        # of the base trace. Each goes through the same per-pixel-column points
+        # and polyline as the base trace (_trace_points, _polyline): a 2 Min
+        # strip with ~35 PVC / PAC marks drew ~9,000 samples one lineTo at a
+        # time, 1.6 million calls and ~2.4 s over 20 drag frames of 9 strips
+        # (2026-12-11, 10-54-52 at 11:23).
         for start_idx, end_idx, color in colored_intervals:
             start_idx = max(0, start_idx)
             end_idx = min(n - 1, end_idx)
@@ -2481,11 +2638,16 @@ class ECGStripCanvas(QWidget):
             seg_pen.setCapStyle(Qt.RoundCap)
             seg_pen.setJoinStyle(Qt.RoundJoin)
             painter.setPen(seg_pen)
-            seg_path = QPainterPath()
-            seg_path.moveTo(xs[start_idx], ys[start_idx])
-            for xv, yv in zip(xs[start_idx + 1:end_idx + 1], ys[start_idx + 1:end_idx + 1]):
-                seg_path.lineTo(xv, yv)
-            painter.drawPath(seg_path)
+            sxs, sys_ = _trace_points(xs[start_idx:end_idx + 1], ys[start_idx:end_idx + 1], w)
+            seg_poly = _polyline(sxs, sys_)
+            if seg_poly is not None:
+                painter.drawPolyline(seg_poly)
+            else:
+                seg_path = QPainterPath()
+                seg_path.moveTo(sxs[0], sys_[0])
+                for xv, yv in zip(sxs[1:].tolist(), sys_[1:].tolist()):
+                    seg_path.lineTo(xv, yv)
+                painter.drawPath(seg_path)
 
         artifact_wiggle = getattr(self, '_artifact_wiggle', [])
         if artifact_wiggle and not self._disable_all_coloring and getattr(self, 'lead_name', '') == 'I':
@@ -2592,9 +2754,37 @@ class ECGStripCanvas(QWidget):
             # (resize, overlay refresh, etc.) should not re-run scipy.find_peaks
             # over the whole window again.
             data_key = id(self._data)
+            preview_source = getattr(self, '_beat_time_source', None) if getattr(self, '_fast_preview', False) else None
             if getattr(self, '_peak_cache_key', None) == data_key and getattr(self, '_peak_cache_start_sec', None) == self._start_sec:
                 detected_peaks = self._detected_peaks_cache
                 organized_map = getattr(self, '_peak_organized_cache', {})
+            elif preview_source is not None:
+                # A scroll frame between two full ones (set_data fast_preview,
+                # Full Disclosure scrubbing): no Pan-Tompkins + measure_beat
+                # on this slice (~80 ms of a frame, 2026-12-10). The vertical
+                # lines take the fixed-chunk beats the RR / HR numbers use
+                # anyway (StableBeatTimes); every beat counts as organized
+                # here, so a number inside a chaotic stretch can show until
+                # the next full frame, which judges the slice itself (the
+                # release of the scrollbar always is one).
+                organized_map = {}
+                try:
+                    detected_peaks = list(preview_source.peaks_between(self._start_sec, end_sec))
+                except Exception as e:
+                    print(f"[ECGStripCanvas] preview beat times error: {e}")
+                    detected_peaks = []
+                parent = self.parent()
+                while parent is not None:
+                    if hasattr(parent, '_detected_r_peaks'):
+                        parent._detected_r_peaks = detected_peaks
+                        parent._r_peak_start_sec = self._start_sec
+                        parent._r_peak_data_len = len(d)
+                        break
+                    parent = parent.parent()
+                self._detected_peaks_cache = detected_peaks
+                self._peak_cache_key = data_key
+                self._peak_cache_start_sec = self._start_sec
+                self._peak_organized_cache = organized_map
             else:
                 organized_map = {}
                 # Detect R-peaks using the full Pan-Tompkins algorithm
