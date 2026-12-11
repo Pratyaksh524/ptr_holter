@@ -3505,6 +3505,17 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     except Exception as _sa_e:
         print(f"[HolterReport] SLEEP APNEA REPORT page skipped: {_sa_e}")
 
+    #    ECG STRIPS (2026-12-11, the user): the strips added in Full Disclosure
+    #    (Add Event) and the auto strips (Max / Min HR, pause, V / SV runs, AF,
+    #    ST) on the pages just above Full Disclosure -- report_strips.py
+    #    (strip_flowables); no strips, no pages.
+    try:
+        from .report_strips import strip_flowables
+        story.extend(strip_flowables(session_dir, title_style, body_style, small_style,
+                                     ORANGE, BORDER, GRAY, DARK))
+    except Exception as _strips_e:
+        print(f"[HolterReport] ECG STRIPS pages skipped: {_strips_e}")
+
     #    FULL DISCLOSURE ECG STRIPS                                              
     # User requested: "all waves should be attached to the report for how many time it has run all 12 lead data should go with time stamp"
     ecgh_path = os.path.join(session_dir, 'recording.ecgh')

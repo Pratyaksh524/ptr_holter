@@ -428,15 +428,19 @@ class HolterInsightPanel(QFrame):
         # SUMMARY page's "HRV Conclusion:", the SLEEP APNEA page's "Sleep
         # Apnea Conclusion:"; then page 1's Heart Rate, Tachy / Brady time
         # and AF Avg HR from the PVC / PAC detector's beats, Max / Min the
-        # mean of 5 beats in a row -- E58) builds every kept preview again
-        # once. (The Conclusions' own changes need no bump: hrv_events.json
+        # mean of 5 beats in a row -- E58; 2026-12-11: the ECG STRIPS pages
+        # before Full Disclosure, then the auto strips on them, then no
+        # "Strip <n>:" in a strip's header and its beats' HR / RR bold black,
+        # then the "HR" / "ms" row names too -- report_strips.py) builds
+        # every kept preview again once. (The
+        # Conclusions' own changes need no bump: hrv_events.json
         # and st_tendency.json are among the files above; so are qt_dispersion_cache.json,
         # sleep_apnea_events.json and record_settings.json -- the Day / Night
         # hours RECORD SETTINGS saves.)
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'hr-detector-beats-2026-12-09'
+    _REPORT_CONTENT_VERSION = 'ecg-strips-hr-ms-bold-2026-12-11'
 
     def _finish_build(self):
         self._building = False
@@ -500,10 +504,16 @@ class HolterInsightPanel(QFrame):
         # than a poster; zoom in for more.
         return max(0.3, min(self._FIT_MAX, avail / float(widest)))
 
-    def _render(self):
+    def _render(self, keep_view: bool = False):
+        """Lay the pages out at the zoom and render them. `keep_view` (zoom
+        - / +, Fit Width, a resize): the page at the middle of the view stays
+        there, at the same point of it (_view_anchor / _restore_anchor) --
+        the scroll position used to stay the same in pixels, so 175% -> 150%
+        on page 23 of 30 showed page 27 (2026-12-11, the user)."""
         if not self._pdf_path or not self._page_sizes:
             return
         self._needs_render = False
+        anchor = self._view_anchor() if keep_view else None
         if self._fit_width:
             self._zoom = self._fit_zoom()
         self._zoom_label.setText(f"{int(round(self._zoom * 100))}%")
@@ -540,6 +550,67 @@ class HolterInsightPanel(QFrame):
         th.finished.connect(lambda t=th: self._threads.remove(t) if t in self._threads else None)
         self._threads.append(th)
         th.start()
+        if anchor is not None:
+            # Lay the new pages out now and put the view back on its page at
+            # once: Qt would show and place them only after the event loop is
+            # free again (~0.5-0.7 s of page drawing on a 34-page report), the
+            # view showing another page meanwhile. Resizing the page area
+            # updates the scroll bar's range right away (QScrollArea watches it).
+            for k in range(self._pages_layout.count()):
+                w = self._pages_layout.itemAt(k).widget()
+                if w is not None:
+                    w.show()
+            self._pages_layout.activate()
+            need = self._pages_layout.minimumSize()
+            vp = self._scroll.viewport()
+            self._desk.resize(max(vp.width(), need.width()), max(vp.height(), need.height()))
+            self._restore_anchor(anchor, token)
+
+    def _view_anchor(self):
+        """(page index, how far down it 0-1, how far across it 0-1) of the
+        point at the middle of the view; a point between two pages counts as
+        the page above. None before any page is laid out."""
+        if not self._page_labels:
+            return None
+        vp = self._scroll.viewport()
+        cy = self._scroll.verticalScrollBar().value() + vp.height() / 2.0
+        cx = self._scroll.horizontalScrollBar().value() + vp.width() / 2.0
+        idx = 0
+        for i, lbl in enumerate(self._page_labels):
+            if lbl.geometry().top() <= cy:
+                idx = i
+        g = self._page_labels[idx].geometry()
+        fy = min(1.0, max(0.0, (cy - g.top()) / float(max(1, g.height()))))
+        fx = min(1.0, max(0.0, (cx - g.left()) / float(max(1, g.width()))))
+        return idx, fy, fx
+
+    def _restore_anchor(self, anchor, token, tries: int = 60):
+        """Scroll so the anchor's point of its page is at the middle of the
+        view again. Called by _render right after it lays the new pages out;
+        should they not be laid out yet (Qt on its own places them later: all
+        at the top first, then squeezed into the old height when zooming in,
+        then the full height and the scroll bar's range), this looks again
+        every 15 ms (up to 60 times) until the pages sit one under the other
+        inside a page area of the full height and the scroll bar reaches it."""
+        if token != self._token:
+            return
+        idx, fy, fx = anchor
+        if idx >= len(self._page_labels):
+            return
+        vp = self._scroll.viewport()
+        vbar = self._scroll.verticalScrollBar()
+        full_h = self._pages_layout.minimumSize().height()
+        first, last = self._page_labels[0].geometry(), self._page_labels[-1].geometry()
+        laid_out = ((len(self._page_labels) == 1 or last.top() > first.top())
+                    and last.bottom() < self._desk.height()
+                    and self._desk.height() >= full_h - 1
+                    and vbar.maximum() >= self._desk.height() - vp.height() - 1)
+        if not laid_out and tries > 0:
+            QTimer.singleShot(15, lambda: self._restore_anchor(anchor, token, tries - 1))
+            return
+        g = self._page_labels[idx].geometry()
+        vbar.setValue(int(round(g.top() + fy * g.height() - vp.height() / 2.0)))
+        self._scroll.horizontalScrollBar().setValue(int(round(g.left() + fx * g.width() - vp.width() / 2.0)))
 
     def _on_page(self, token, index, img, dpr):
         if token != self._token or index >= len(self._page_labels):
@@ -561,11 +632,11 @@ class HolterInsightPanel(QFrame):
             nxt = next((z for z in reversed(steps) if z < cur - 1e-3), steps[0])
         self._fit_width = False
         self._zoom = nxt
-        self._render()
+        self._render(keep_view=True)
 
     def _set_fit_width(self):
         self._fit_width = True
-        self._render()
+        self._render(keep_view=True)
 
     def _open_external(self):
         if self._pdf_path and os.path.isfile(self._pdf_path):
@@ -576,7 +647,7 @@ class HolterInsightPanel(QFrame):
     def _on_resized(self):
         if self._fit_width and self._pdf_path and self.isVisible():
             if abs(self._fit_zoom() - self._zoom) > 0.01:
-                self._render()
+                self._render(keep_view=True)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

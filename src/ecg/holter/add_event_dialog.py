@@ -8,10 +8,16 @@ Allows users to add custom events with:
 - Print length (seconds)
 - Heart rate
 - Strip label (event type)
+- Strip note
 - Print orientation (Vertical/Horizontal)
 - Preview channel selection
-- Print channel selection (12-lead: I, II, III, aVR, aVL, aVF, V1-V6)
+- Print channel selection (12-lead: I, II, III, aVR, aVL, aVF, V1-V6;
+  3-CH = II, V1, V5)
 - Lead exchange options
+
+"Add Event" in Full Disclosure saves the strip for the report, and Edit
+strip reopens this popup filled in (load_strip): see report_strips.py.
+"Set as default" keeps the length, leads, gains, ... (report_strips).
 """
 
 from datetime import datetime
@@ -22,6 +28,13 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QDateTime, pyqtSignal
 from PyQt5.QtGui import QFont
+
+# Report strips (report_strips.py): default leads II + V1 + V5 and the
+# "Set as default" settings.
+try:
+    from .report_strips import DEFAULT_STRIP_LEADS, load_dialog_defaults, save_dialog_defaults
+except ImportError:
+    from ecg.holter.report_strips import DEFAULT_STRIP_LEADS, load_dialog_defaults, save_dialog_defaults
 
 try:
     from .theme import COL_BLACK, COL_GREEN, COL_GREEN_DRK, COL_TEXT, UI_BORDER, UI_TEXT, UI_PANEL_ALT
@@ -81,7 +94,9 @@ class AddEventDialog(QDialog):
         
         self._build_ui()
         self._apply_styles()
-    
+        # the doctor's "Set as default" (length, leads, gains, ...)
+        self._apply_settings(load_dialog_defaults())
+
     def _build_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -154,7 +169,11 @@ class AddEventDialog(QDialog):
         note_lbl = QLabel("Strip note")
         note_lbl.setStyleSheet("color:#E5E7EB;font-size:12px;font-weight:700;background:transparent;")
         layout.addWidget(note_lbl)
-        
+        # the note printed with the strip (report_strips: 'note')
+        self.note_edit = QLineEdit()
+        self.note_edit.setPlaceholderText("Optional note for this strip")
+        layout.addWidget(self.note_edit)
+
         # ========== Row 4: Print orientation, Preview channel, Strip Display Type ==========
         row4 = QHBoxLayout()
         row4.setSpacing(16)
@@ -221,7 +240,7 @@ class AddEventDialog(QDialog):
             ch_box.setSpacing(6)
             
             check = QCheckBox(lead)
-            check.setChecked(i < 3)  # Default: first 3 leads checked (I, II, III)
+            check.setChecked(lead in DEFAULT_STRIP_LEADS)  # Default: II, V1, V5 (report_strips)
             
             gain_combo = QComboBox()
             gain_combo.addItems(["5mm/mV", "10mm/mV", "20mm/mV", "40mm/mV"])
@@ -495,9 +514,9 @@ class AddEventDialog(QDialog):
                 check.setChecked(lead == "II")
                 check.setEnabled(False)
         elif self.radio_3ch.isChecked():
-            # Enable leads I, II, III
+            # Leads II, V1, V5 (report_strips.DEFAULT_STRIP_LEADS; was I, II, III)
             for lead, check in self.channel_checks.items():
-                check.setChecked(lead in ["I", "II", "III"])
+                check.setChecked(lead in DEFAULT_STRIP_LEADS)
                 check.setEnabled(False)
         else:  # Custom
             # Enable all checkboxes for manual selection
@@ -532,11 +551,70 @@ class AddEventDialog(QDialog):
         self.accept()
     
     def _on_set_default(self):
-        """Save current settings as default."""
-        # TODO: Save settings to config file
+        """Save current settings as default: Print Len., orientation, preview
+        channel, display type, channel mode, leads and gains
+        (report_strips.save_dialog_defaults; was a message only, nothing saved)."""
         from PyQt5.QtWidgets import QMessageBox
         from .panels.holter_hrv import themed_message_box     # readable OK
-        themed_message_box(self, QMessageBox.Information, "Settings Saved", "Current settings have been saved as default.")
+        if save_dialog_defaults(self._collect_event_data()):
+            themed_message_box(self, QMessageBox.Information, "Settings Saved", "Current settings have been saved as default.")
+        else:
+            themed_message_box(self, QMessageBox.Warning, "Settings Not Saved", "The default settings could not be saved.")
+
+    def _apply_settings(self, d: dict):
+        """Fill the popup from saved values (the "Set as default" ones, or a
+        strip's own when it is edited): Print Len., orientation, preview
+        channel, display type, channel mode, leads and gains."""
+        if not d:
+            return
+        if d.get('print_length_sec'):
+            text = str(int(d['print_length_sec']))
+            if self.len_combo.findText(text) < 0:
+                self.len_combo.addItem(text)
+            self.len_combo.setCurrentText(text)
+        if d.get('orientation') == 'horizontal':
+            self.radio_horizontal.setChecked(True)
+        elif d.get('orientation') == 'vertical':
+            self.radio_vertical.setChecked(True)
+        if d.get('preview_channel') and self.preview_combo.findText(d['preview_channel']) >= 0:
+            self.preview_combo.setCurrentText(d['preview_channel'])
+        if d.get('display_type') and self.display_combo.findText(d['display_type']) >= 0:
+            self.display_combo.setCurrentText(d['display_type'])
+        mode = d.get('channel_mode')
+        radio = {'1-CH': self.radio_1ch, '3-CH': self.radio_3ch, 'Custom': self.radio_custom}.get(mode)
+        if radio is not None:
+            radio.setChecked(True)
+            self._on_channel_mode_changed()
+        leads = d.get('selected_channels') or d.get('leads')
+        if mode == 'Custom' and leads:
+            for lead, check in self.channel_checks.items():
+                check.setChecked(lead in leads)
+        for lead, gain in (d.get('channel_gains') or d.get('gains') or {}).items():
+            combo = self.channel_gains.get(lead)
+            if combo is not None and combo.findText(str(gain)) >= 0:
+                combo.setCurrentText(str(gain))
+
+    def load_strip(self, strip: dict):
+        """Edit an added strip (report_strips.ReportStripController.edit):
+        every field from the strip, and the "Add Event" button reads "Save"."""
+        if strip.get('start_epoch'):
+            self.time_edit.setDateTime(QDateTime.fromSecsSinceEpoch(int(strip['start_epoch'])))
+        self._apply_settings(strip)
+        if strip.get('hr'):
+            self.hr_edit.setText(str(int(strip['hr'])))
+        label = strip.get('label', '')
+        if self.label_combo.findText(label) < 0 and label:
+            self.label_combo.addItem(label)
+        if label:
+            self.label_combo.setCurrentText(label)
+        self.note_edit.setText(strip.get('note', '') or '')
+        self.limb_check.setChecked(bool(strip.get('limb_reversal')))
+        self.chest_check.setChecked(bool(strip.get('chest_exchange')))
+        if strip.get('chest_from'):
+            self.chest_from_combo.setCurrentText(strip['chest_from'])
+        if strip.get('chest_to'):
+            self.chest_to_combo.setCurrentText(strip['chest_to'])
+        self.btn_add.setText("Save")
     
     def _collect_event_data(self) -> dict:
         """Collect all form data into a dictionary."""
@@ -549,6 +627,7 @@ class AddEventDialog(QDialog):
             'print_length_sec': int(self.len_combo.currentText()),
             'hr': int(self.hr_edit.text()) if self.hr_edit.text().isdigit() else 0,
             'label': self.label_combo.currentText(),
+            'note': self.note_edit.text().strip(),
             'orientation': 'vertical' if self.radio_vertical.isChecked() else 'horizontal',
             'preview_channel': self.preview_combo.currentText(),
             'display_type': self.display_combo.currentText(),

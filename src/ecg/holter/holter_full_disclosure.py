@@ -2471,6 +2471,18 @@ class HolterFullDisclosureDialog(QDialog):
         self._segment_overlay.setGeometry(canvas_frame.rect())
         self._segment_overlay.raise_()
         self._segment_overlay.show()
+
+        # Report strips added with Add Event: dashed boxes over the strips,
+        # right-click Edit / Delete, Undo (all in report_strips.py).
+        try:
+            from .report_strips import ReportStripController
+        except ImportError:
+            from ecg.holter.report_strips import ReportStripController
+        try:
+            self._report_strips = ReportStripController(self, canvas_frame)
+        except Exception as e:
+            print(f"[Full Disclosure] Report strips unavailable: {e}")
+            self._report_strips = None
         
         # Install event filter BEFORE adding canvas_frame to layout
         # (self._canvas_frame was already assigned up top, before any child
@@ -2764,7 +2776,9 @@ class HolterFullDisclosureDialog(QDialog):
                 # canvas width every time a resize happens so segments always
                 # line up, on first open and on every subsequent resize.
                 self._refresh_segment_overlay()
-        
+            if getattr(self, '_report_strips', None) is not None:
+                self._report_strips.sync_overlay()
+
         # Only process mouse events from canvas_frame and canvases, NOT from other widgets
         is_canvas_event = (obj == self._canvas_frame or obj in self._canvases)
         if not is_canvas_event:
@@ -2833,8 +2847,25 @@ class HolterFullDisclosureDialog(QDialog):
                             clicked_segment = seg
                             break
 
+            # An added report strip under the click (its dashed box):
+            # "Edit strip" / "Delete strip" in the menu (report_strips.py).
+            clicked_strip = None
+            if getattr(self, '_report_strips', None) is not None:
+                clicked_strip = self._report_strips.strip_at_sec(click_sec)
+
             if self._selection_mode == 'segment':
-                if clicked_segment is not None:
+                if clicked_segment is None and clicked_strip is not None and self._pending_segment is None:
+                    self._report_strips.show_strip_menu(clicked_strip, event.globalPos(), f"""
+                        QMenu {{
+                            background-color: {COL_DARK};
+                            color: {COL_WHITE};
+                            border: 1px solid {COL_GRID_MAJOR};
+                            font-size: 13px; font-weight: bold;
+                        }}
+                        QMenu::item:selected {{ background-color: {COL_GRID_MAJOR}; }}
+                        QMenu::item {{ padding: 6px 20px; }}
+                    """)
+                elif clicked_segment is not None:
                     # Show segment deletion menu
                     from PyQt5.QtWidgets import QMenu, QAction
                     menu = QMenu(self)
@@ -2851,13 +2882,17 @@ class HolterFullDisclosureDialog(QDialog):
                     del_act = QAction("Delete segment", self)
                     del_act.triggered.connect(lambda: self._delete_segment(clicked_segment))
                     menu.addAction(del_act)
+                    if clicked_strip is not None:
+                        menu.addSeparator()
+                        self._report_strips.add_menu_actions(menu, clicked_strip)
                     menu.exec_(event.globalPos())
                 else:
                     # In segment mode: show labeling menu for pending segment
                     self._show_segment_context_menu(event.globalPos())
             else:
                 # In parallel mode (single or multi): original beat-level context menu with segment option if on a segment
-                self._show_beat_context_menu(click_x, event.globalPos(), clicked_segment=clicked_segment)
+                self._show_beat_context_menu(click_x, event.globalPos(), clicked_segment=clicked_segment,
+                                             clicked_strip=clicked_strip)
             return True  # Consume the event
 
 
@@ -3397,6 +3432,9 @@ class HolterFullDisclosureDialog(QDialog):
             'structured_events': copy.deepcopy(getattr(self._engine, '_structured_events', None)),
             'deleted_auto_segments': del_auto_snapshot,
             'relabeled_auto_segments': self._saved_relabels(),
+            # the report strips (Add Event), so Undo takes back an add / edit / delete
+            'report_strips': (self._report_strips.snapshot()
+                              if getattr(self, '_report_strips', None) is not None else None),
         }
         self._undo_stack.append(snapshot)
         if len(self._undo_stack) > self._UNDO_STACK_LIMIT:
@@ -3422,7 +3460,8 @@ class HolterFullDisclosureDialog(QDialog):
             print(f"[Full Disclosure] Error persisting segment annotations: {e}")
 
     def _undo_last_action(self):
-        """Revert the most recent beat/segment annotation action."""
+        """Revert the most recent beat/segment annotation action (or report
+        strip add / edit / delete)."""
         if not self._undo_stack:
             return
 
@@ -3460,6 +3499,10 @@ class HolterFullDisclosureDialog(QDialog):
                 save_edits(os.path.dirname(self._engine.ecgh_path), snapshot['relabeled_auto_segments'])
             except Exception as e:
                 print(f"[Full Disclosure] Error restoring relabeled_auto_segments on undo: {e}")
+
+        # Report strips as they were (saved again to report_strips.json).
+        if snapshot.get('report_strips') is not None and getattr(self, '_report_strips', None) is not None:
+            self._report_strips.restore(snapshot['report_strips'])
 
         # Undoing the "Auto Arrhythmia Detection" click itself additionally
         # hides all non-manual rhythm marking again (plain wave, no tint, no
@@ -3964,8 +4007,10 @@ class HolterFullDisclosureDialog(QDialog):
             self._update_canvases(self._current_start)
 
 
-    def _show_beat_context_menu(self, click_x: int, global_pos, clicked_segment=None):
-        """Show right-click context menu for beat labeling with hierarchical dropdown menus."""
+    def _show_beat_context_menu(self, click_x: int, global_pos, clicked_segment=None, clicked_strip=None):
+        """Show right-click context menu for beat labeling with hierarchical dropdown menus.
+        clicked_strip: the added report strip under the click, if any --
+        its "Edit strip" / "Delete strip" go under "Add/Print Strip(space)"."""
         from PyQt5.QtWidgets import QMenu, QAction
         
         menu = QMenu(self)
@@ -4100,6 +4145,8 @@ class HolterFullDisclosureDialog(QDialog):
         # (2026-12-08, the user; was connected to nothing)
         add_strip_action.triggered.connect(lambda _=False: HolterToolHandlers.handle_add_event(self))
         menu.addAction(add_strip_action)
+        if clicked_strip is not None and getattr(self, '_report_strips', None) is not None:
+            self._report_strips.add_menu_actions(menu, clicked_strip)
         # (Interval reanalysis, Add AFib / AF Evt., Set as starting / ending,
         # equal interval bulkinsert beats: taken out 2026-12-08, the user --
         # none of them did anything)
@@ -6539,6 +6586,10 @@ class HolterFullDisclosureDialog(QDialog):
             # Raise overlay to ensure it's visible on top of canvases
             self._segment_overlay.raise_()
 
+        # Report strips' dashed boxes follow the strips on every frame.
+        if getattr(self, '_report_strips', None) is not None:
+            self._report_strips.sync_overlay()
+
     def _refresh_segment_overlay(self):
         """Force refresh of segment overlay to ensure loaded segments are visible."""
         if hasattr(self, '_segment_overlay') and hasattr(self, '_segment_annotations'):
@@ -6598,6 +6649,8 @@ class HolterFullDisclosureDialog(QDialog):
             self._segment_overlay.update()
         else:
             print(f"[Full Disclosure] _refresh_segment_overlay: overlay or annotations not available")
+        if getattr(self, '_report_strips', None) is not None:
+            self._report_strips.sync_overlay()
 
 
 
@@ -7001,18 +7054,20 @@ class HolterToolHandlers:
     
     @staticmethod
     def _on_event_added(parent, event_data: dict):
-        """Handle event data from Add Event dialog."""
+        """Handle event data from Add Event dialog. "Add Event" saves a report
+        strip (report_strips.py: report_strips.json in the recording folder,
+        dashed box in Full Disclosure, Undo); was kept in memory only."""
         print(f"[Add Event] Event added: {event_data}")
-        
+
         # Add event to parent's event list
         if hasattr(parent, '_custom_events'):
             parent._custom_events.append(event_data)
         else:
             parent._custom_events = [event_data]
-        
+
         # Handle different actions
         action = event_data.get('action', 'add_event')
-        
+
         if action == 'instant_print':
             # TODO: Implement instant print
             print("[Add Event] Instant print triggered")
@@ -7020,14 +7075,7 @@ class HolterToolHandlers:
             # TODO: Implement PDF export
             print("[Add Event] PDF export triggered")
         elif action == 'add_event':
-            # Just add to event list
             print(f"[Add Event] Event added at timestamp {event_data['timestamp']}")
-        if action == 'instant_print':
-            # TODO: Implement instant print
-            print("[Add Event] Instant print triggered")
-        elif action == 'export_pdf':
-            # TODO: Implement PDF export
-            print("[Add Event] PDF export triggered")
-        elif action == 'add_event':
-            # Just add to event list
-            print(f"[Add Event] Event added at timestamp {event_data['timestamp']}")
+            controller = getattr(parent, '_report_strips', None)
+            if controller is not None:
+                controller.add_from_dialog(event_data)
