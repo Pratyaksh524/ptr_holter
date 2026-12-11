@@ -66,6 +66,80 @@ from PyQt5.QtCore import pyqtSignal, QObject
 import threading
 
 
+class _AutoDetectProgressDialog(QDialog):
+    """The popup shown while "Auto Arrhythmia Detection" runs its first
+    (uncached) detection of a recording, in the app's dark style (as the ST
+    trend's progress popup): a busy bar and the seconds gone. It has no
+    Cancel -- the background detection cannot be stopped -- and Esc does not
+    close it; finish() closes it once the result has arrived
+    (_on_auto_segments_ready). Window-modal on Full Disclosure, so the
+    button and the strips cannot be used meanwhile."""
+
+    def __init__(self, parent):
+        super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint)
+        try:
+            from .holter_helpers import UI_ACCENT, UI_BG, UI_BORDER, UI_MUTED, UI_PANEL, UI_TEXT
+        except ImportError:
+            from ecg.holter.holter_helpers import UI_ACCENT, UI_BG, UI_BORDER, UI_MUTED, UI_PANEL, UI_TEXT
+        import time as _time
+        from PyQt5.QtWidgets import QProgressBar
+        self._finished = False
+        self.setObjectName("autoDetectProgress")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setWindowModality(Qt.WindowModal)
+        self.setFixedSize(460, 140)
+        self.setStyleSheet(
+            f"QDialog#autoDetectProgress{{background:{UI_PANEL};border:1px solid {UI_ACCENT};border-radius:12px;}}"
+            f"QDialog#autoDetectProgress QLabel{{background:transparent;border:none;}}"
+            f"QDialog#autoDetectProgress QProgressBar{{background:{UI_BG};border:1px solid {UI_BORDER};"
+            f"border-radius:5px;}}"
+            f"QDialog#autoDetectProgress QProgressBar::chunk{{background:{UI_ACCENT};border-radius:5px;}}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(28, 22, 28, 20)
+        lay.setSpacing(10)
+        head = QHBoxLayout()
+        dot = QLabel("●")
+        dot.setStyleSheet(f"color:{UI_ACCENT};font-size:13px;")
+        head.addWidget(dot)
+        title = QLabel("Detecting...")
+        title.setStyleSheet(f"color:{UI_TEXT};font-size:14px;font-weight:bold;letter-spacing:1px;")
+        head.addWidget(title)
+        head.addStretch()
+        self._elapsed = QLabel("0 s")
+        self._elapsed.setStyleSheet(f"color:{UI_ACCENT};font-size:12px;font-weight:bold;")
+        head.addWidget(self._elapsed)
+        lay.addLayout(head)
+        what = QLabel("Auto Arrhythmia Detection is analysing this recording. "
+                      "This window closes by itself when it is done.")
+        what.setWordWrap(True)
+        what.setStyleSheet(f"color:{UI_MUTED};font-size:12px;")
+        lay.addWidget(what)
+        bar = QProgressBar()
+        bar.setRange(0, 0)                      # busy: the detector reports no progress
+        bar.setTextVisible(False)
+        bar.setFixedHeight(10)
+        lay.addWidget(bar)
+        t0 = _time.monotonic()
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(lambda: self._elapsed.setText(f"{int(_time.monotonic() - t0)} s"))
+        self._timer.start(500)
+
+    def finish(self):
+        self._finished = True
+        self._timer.stop()
+        self.close()
+
+    def reject(self):                           # Esc
+        if self._finished:
+            super().reject()
+
+    def closeEvent(self, event):
+        if self._finished:
+            super().closeEvent(event)
+        else:
+            event.ignore()
+
+
 class _DisplayFilterCache:
     """The strips' display-filtered signal, kept per fixed 30 s block of the
     recording so a scroll frame only slices it (2026-12-10, scroll
@@ -1537,7 +1611,10 @@ class HolterFullDisclosureDialog(QDialog):
         """"Auto Arrhythmia Detection" button: run (or apply the cached
         result of) auto rhythm-region detection and redraw the strips with
         it. Mirrors what used to run automatically on dialog open -- see
-        the comment above self._auto_segments_pending in __init__."""
+        the comment above self._auto_segments_pending in __init__. The first
+        (uncached) run shows the "Detecting..." popup; once the result is
+        applied the button is greyed out (_set_auto_button_applied) until
+        this action is undone."""
         if self._auto_segments_pending:
             return
         # Clear deleted auto segments file so report includes all detected segments again
@@ -1564,6 +1641,7 @@ class HolterFullDisclosureDialog(QDialog):
                     print(f"[Full Disclosure] Added {added} automatic rhythm regions.")
                 self._auto_marking_visible = True
                 self._persist_auto_marking_enabled()
+                self._set_auto_button_applied(True)
                 self._event_index_dirty = True
                 self._update_canvases(self._current_start)
                 self._refresh_segment_overlay()
@@ -1572,16 +1650,23 @@ class HolterFullDisclosureDialog(QDialog):
                 if hasattr(self, 'btn_auto_arrhythmia'):
                     self.btn_auto_arrhythmia.setEnabled(False)
                     self.btn_auto_arrhythmia.setText("⏳ Detecting...")
+                # First (uncached) run: the "Detecting..." popup until the
+                # result arrives (closed in _on_auto_segments_ready). A
+                # cached result is applied at once above, without a popup.
+                self._show_auto_detect_popup()
                 detect_arrhythmias_async(reader_path, self._on_auto_segments_ready)
         except Exception as e:
             print(f"[Full Disclosure] Automatic rhythm detection unavailable: {e}")
 
     def _on_auto_segments_ready(self, segments):
         """Background auto-segment detection finished (see
-        _run_auto_arrhythmia_detection)."""
+        _run_auto_arrhythmia_detection). Closes the "Detecting..." popup;
+        the button gets its text back but stays greyed out -- the detection
+        has been applied (_set_auto_button_applied); Undo of this action
+        makes it clickable again."""
         self._auto_segments_pending = False
+        self._close_auto_detect_popup()
         if hasattr(self, 'btn_auto_arrhythmia'):
-            self.btn_auto_arrhythmia.setEnabled(True)
             self.btn_auto_arrhythmia.setText("⚡ Auto Arrhythmia Detection")
         # Clear deleted auto segments file
         try:
@@ -1603,9 +1688,48 @@ class HolterFullDisclosureDialog(QDialog):
             print(f"[Full Disclosure] Automatic rhythm detection unavailable: {e}")
         self._auto_marking_visible = True
         self._persist_auto_marking_enabled()
+        self._set_auto_button_applied(True)
         self._event_index_dirty = True
         self._update_canvases(self._current_start)
         self._refresh_segment_overlay()
+
+    def _show_auto_detect_popup(self):
+        """Show the "Detecting..." popup (_AutoDetectProgressDialog) over
+        Full Disclosure while the first detection runs."""
+        self._close_auto_detect_popup()
+        try:
+            dlg = _AutoDetectProgressDialog(self)
+            dlg.move(self.geometry().center() - dlg.rect().center())
+            dlg.show()
+            self._auto_detect_popup = dlg
+        except Exception as e:
+            print(f"[Full Disclosure] Could not show the detecting popup: {e}")
+
+    def _close_auto_detect_popup(self):
+        dlg = getattr(self, '_auto_detect_popup', None)
+        self._auto_detect_popup = None
+        if dlg is not None:
+            try:
+                dlg.finish()
+                dlg.deleteLater()
+            except RuntimeError:
+                pass                            # already gone with the dialog
+
+    def _set_auto_button_applied(self, applied: bool):
+        """Grey out "Auto Arrhythmia Detection" once its result is applied
+        (clicking it again would bring back the auto segments the doctor
+        deleted -- see _run_auto_arrhythmia_detection), and make it
+        clickable again when that action is undone. The text stays the
+        same; only the tooltip says why it is greyed."""
+        btn = getattr(self, 'btn_auto_arrhythmia', None)
+        if btn is None:
+            return
+        btn.setEnabled(not applied)
+        btn.setToolTip(
+            "Auto arrhythmia detection is already applied to this recording - Undo it to run it again"
+            if applied else
+            "Run rule-based arrhythmia detection and draw the rhythm markings for this recording"
+        )
 
     def _on_lead_off_spans_ready(self, spans):
         """Background lead-off scan finished: refresh the "Lead off" label."""
@@ -1764,6 +1888,12 @@ class HolterFullDisclosureDialog(QDialog):
                     print(f"[Full Disclosure] Error applying deleted auto segments filter on restore: {_de}")
             self._auto_marking_visible = True
             self._event_index_dirty = True
+            # Greyed out as right after the click -- but only when the
+            # marking was re-applied from the cache; without it (detector
+            # code changed) the button stays clickable to redo detection.
+            # Undo (the snapshot above) makes it clickable again either way.
+            if cached is not None:
+                self._set_auto_button_applied(True)
         except Exception as e:
             print(f"[Full Disclosure] Could not restore auto-marking state: {e}")
 
@@ -3334,11 +3464,12 @@ class HolterFullDisclosureDialog(QDialog):
         # Undoing the "Auto Arrhythmia Detection" click itself additionally
         # hides all non-manual rhythm marking again (plain wave, no tint, no
         # auto rhythm label -- same as before the button was ever clicked)
-        # and un-persists the report-visibility flag. Manual beat/segment
-        # undos never touch this.
+        # and un-persists the report-visibility flag, and makes the greyed
+        # button clickable again. Manual beat/segment undos never touch this.
         if snapshot.get('action') == "Auto Arrhythmia Detection":
             self._auto_marking_visible = False
             self._clear_auto_marking_enabled()
+            self._set_auto_button_applied(False)   # clickable again
 
         # Persist the reverted state to disk so it stays consistent with
         # report generation and future reloads.
