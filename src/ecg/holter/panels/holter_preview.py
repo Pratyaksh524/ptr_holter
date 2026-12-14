@@ -431,16 +431,17 @@ class HolterInsightPanel(QFrame):
         # mean of 5 beats in a row -- E58; 2026-12-11: the ECG STRIPS pages
         # before Full Disclosure, then the auto strips on them, then no
         # "Strip <n>:" in a strip's header and its beats' HR / RR bold black,
-        # then the "HR" / "ms" row names too -- report_strips.py) builds
-        # every kept preview again once. (The
-        # Conclusions' own changes need no bump: hrv_events.json
+        # then the "HR" / "ms" row names too -- report_strips.py; 2026-12-14:
+        # the ARRHYTHMIA SUMMARY table's rows run on to the next page, its
+        # header printed again there) builds every kept preview again once.
+        # (The Conclusions' own changes need no bump: hrv_events.json
         # and st_tendency.json are among the files above; so are qt_dispersion_cache.json,
         # sleep_apnea_events.json and record_settings.json -- the Day / Night
         # hours RECORD SETTINGS saves.)
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'ecg-strips-hr-ms-bold-2026-12-11'
+    _REPORT_CONTENT_VERSION = 'arrhythmia-table-split-2026-12-14'
 
     def _finish_build(self):
         self._building = False

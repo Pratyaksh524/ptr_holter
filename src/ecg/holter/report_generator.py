@@ -3031,17 +3031,31 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                     if mb.get('label') == label:
                         occurring.append(_format_system_time(session_dir, float(mb.get('timestamp', 0.0) or 0.0)))
 
-            # Format each occurring time on its own separate line below the previous one
-            occ_html = "<br/>".join(occurring) if occurring else "-"
+            # Each occurring time on its own line below the previous one: a
+            # Paragraph each (2026-12-14) -- the row is cut between them at a
+            # page end; one Paragraph joined by <br/> cut there left an
+            # empty first line on the next page (ReportLab's split keeps the
+            # <br/>)
+            occ_para = ([Paragraph(x, arrhy_cell_style) for x in occurring] if occurring
+                        else Paragraph("-", arrhy_cell_style))
 
             type_para = Paragraph(f"<b>{label}</b>", arrhy_cell_style)
             episodes_para = Paragraph(str(count), arrhy_cell_center)
-            occ_para = Paragraph(occ_html, arrhy_cell_style)
             source_para = Paragraph(source_str, arrhy_cell_center)
 
             arrhy_data.append([type_para, episodes_para, occ_para, source_para])
 
-        arrhy_table = Table(arrhy_data, colWidths=[55*mm, 20*mm, 75*mm, 25*mm])
+        # A row may run on to the next page, the header row printed again
+        # there (repeatRows): a rhythm's "Occurring Time" is one line per
+        # episode, so many episodes made a row taller than a page and the
+        # whole report failed (2026-12-14: 118 Sinus Bradycardia episodes,
+        # a 1304 pt row in a 750 pt frame -- LayoutError, no report
+        # preview). The table is cut inside a row first (splitByRow=0) --
+        # cut between rows first, the rest of the page got a second header
+        # over the next tall row --, and only where at least 3 lines of it
+        # stay on the page (splitInRow, pt), else between rows.
+        arrhy_table = Table(arrhy_data, colWidths=[55*mm, 20*mm, 75*mm, 25*mm],
+                            repeatRows=1, splitByRow=0, splitInRow=3 * 11 + 8)
         arrhy_table.setStyle(TableStyle([
             # Red is reserved for clinically abnormal status values; the
             # table itself uses the report's calm clinical navy treatment.
