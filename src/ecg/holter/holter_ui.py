@@ -135,6 +135,87 @@ def _load_patient_info_from_session(session_dir: str, fallback_info: Optional[di
     return _normalize_patient_info(merged)
 
 
+# ----------------------------------------------------------------------
+# Edit Details (RECORDINGS list, right-click) -> the open recording's window
+# ----------------------------------------------------------------------
+# 2026-12-14, the user: "if recording is analysed and some one edit the
+# details using right click and edit details then in preview report or
+# generate report vale me also these details should be updated".
+#
+# Edit Details (panels/holter_recordings._edit_record_details) writes the
+# name, age and gender to the recording's patient.json and session.json. The
+# window reads the patient details from those files only when a recording is
+# opened (HolterMainWindow._load_session) and hands what it read to PREVIEW
+# (_build_report_preview) and Generate Report (_generate_report). So an edit
+# of the recording already open -- e.g. the newest analysed one, which
+# "Previous Recordings" opens behind the list (main._open_previous) --
+# printed the old name / age / gender until the recording was opened again
+# (checked on a copy of 2026-12-14_10-58-27: "test2 / 20 / Female" after an
+# edit to "Edited Name Test / 20 / Male").
+#
+# Now, after a saved edit of the open recording (the panel's details_edited
+# signal), the window reads the details again from its files, the same way
+# as on opening, and passes them on: PREVIEW (its preview key holds the
+# details, so the next preview is built again with them), Generate Report,
+# and the Patient chip in the session bar. Nothing else of the window
+# changes. An edit of another recording changes nothing here: that one reads
+# its files when it is opened. An age change still makes the recording "Not
+# analyzed" (the age is part of the analysis key: the SVT rate bound is
+# 220 - age); the window's tabs keep their results until it is opened again.
+# (Was a file of its own, patient_details_sync.py, until 2026-12-15.)
+def _is_open_recording(window, session_dir: str) -> bool:
+    """True when session_dir is the recording open in the window."""
+    open_dir = getattr(window, 'session_dir', '') or ''
+    if not open_dir or not session_dir:
+        return False
+    return (os.path.normcase(os.path.abspath(open_dir))
+            == os.path.normcase(os.path.abspath(session_dir)))
+
+
+def _reload_patient_details(window, session_dir: str) -> bool:
+    """After Edit Details saved session_dir's details: when it is the open
+    recording, read its patient details again (as HolterMainWindow.
+    _load_session does on opening -- session.json, then patient.json on top)
+    and show them. True when the window was updated. Never raises: the edit
+    is saved by then, and the panel would report a failure to save."""
+    try:
+        if not _is_open_recording(window, session_dir):
+            return False
+        window.patient_info = _load_patient_info_from_session(window.session_dir, window.patient_info)
+        if isinstance(getattr(window, '_summary', None), dict):
+            window._summary['patient_info'] = dict(window.patient_info)
+        _pass_patient_details_to_preview(window)
+        _show_patient_details_in_session_bar(window)
+    except Exception as e:
+        print(f"[Edit Details] Could not show the new patient details in the open recording: {e}")
+        return False
+    print(f"[Edit Details] Open recording's patient details read again: "
+          f"{window.patient_info.get('name', '')} / {window.patient_info.get('age', '')} / "
+          f"{window.patient_info.get('gender', '')}")
+    return True
+
+
+def _pass_patient_details_to_preview(window) -> None:
+    """PREVIEW keeps its own copy of the details (HolterInsightPanel.
+    update_text, part of its preview key)."""
+    panel = getattr(window, '_insight_panel', None)
+    if panel is not None:
+        panel.update_text(window.patient_info, getattr(window, '_summary', None) or {})
+
+
+def _show_patient_details_in_session_bar(window) -> None:
+    """The Patient / Doctor chips, the same text as HolterMainWindow.
+    _refresh_ui writes."""
+    info = window.patient_info or {}
+    chip = getattr(window, '_patient_chip', None)
+    if chip is not None:
+        name = info.get("patient_name") or info.get("name") or "Unknown Patient"
+        chip.setText(_chip_html("Patient", name, UI_SUCCESS))
+    chip = getattr(window, '_doctor_chip', None)
+    if chip is not None:
+        chip.setText(_chip_html("Doctor", info.get("doctor") or "No referring doctor"))
+
+
 
 def _metrics_duration_sec(metrics_list: list) -> float:
     return float(sum(m.get('duration', 0.0) or 0.0 for m in metrics_list))
@@ -2095,6 +2176,9 @@ class HolterMainWindow(QDialog):
         )
         # double-click and Import open through the analysis popup
         self._record_mgmt_panel.session_selected.connect(self._open_recording)
+        # right-click Edit Details on the open recording: its new name / age /
+        # gender to PREVIEW, Generate Report and the Patient chip at once
+        self._record_mgmt_panel.details_edited.connect(lambda sd: _reload_patient_details(self, sd))
         if self.session_dir:
             self._record_mgmt_panel.set_active_session(self.session_dir)
         _recordings_tab_idx = self._tabs.addTab(self._record_mgmt_panel, _make_icon("RECORDINGS"), "RECORDINGS")

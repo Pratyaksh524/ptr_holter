@@ -433,7 +433,11 @@ class HolterInsightPanel(QFrame):
         # "Strip <n>:" in a strip's header and its beats' HR / RR bold black,
         # then the "HR" / "ms" row names too -- report_strips.py; 2026-12-14:
         # the ARRHYTHMIA SUMMARY table's rows run on to the next page, its
-        # header printed again there) builds every kept preview again once.
+        # header printed again there, then the Full Disclosure pages' trace
+        # a thin dark grey for black; 2026-12-15: page 1's heading band with
+        # the recording start date / time and the patient details form --
+        # report_generator._page1_header_flowables --, then its heading "COMPREHENSIVE
+        # HOLTER ECG SUMMARY") builds every kept preview again once.
         # (The Conclusions' own changes need no bump: hrv_events.json
         # and st_tendency.json are among the files above; so are qt_dispersion_cache.json,
         # sleep_apnea_events.json and record_settings.json -- the Day / Night
@@ -441,7 +445,7 @@ class HolterInsightPanel(QFrame):
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'arrhythmia-table-split-2026-12-14'
+    _REPORT_CONTENT_VERSION = 'page1-holter-summary-heading-2026-12-15'
 
     def _finish_build(self):
         self._building = False

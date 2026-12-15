@@ -1520,6 +1520,258 @@ def _grid_hms_static(sec: float) -> str:
     return f"{s_ // 3600:02d}:{s_ % 3600 // 60:02d}:{s_ % 60:02d}"
 
 
+# ----------------------------------------------------------------------
+# Page 1's top: the heading band and the patient details (2026-12-15)
+# ----------------------------------------------------------------------
+# The user, from a standard Holter report summary (a heading band with
+# "Recording Start Date" / "Recording Start Time" in its corners, then
+# Patient Name, ID#, Address, Pacemaker, Supervising Physician, Indications,
+# Medications, Age, DOB, Sex, Weight, Height, Referring Physician or
+# Facility): the heading "COMPREHENSIVE HOLTER ECG SUMMARY" (was
+# "COMPREHENSIVE ECG ANALYSIS REPORT"), the recording's start date
+# (dd-mm-yyyy) and start time in the band's corners, the details in that
+# manner, Email and Phone kept. Was: the title line, then a 5 x 4 grid --
+# Patient Name, Age / Gender, Doctor, Organisation, Email | Recording
+# Duration, Report Date, Recording Start, Recording End, Phone. The fields
+# the software does not ask for yet get a popup of their own (the user's);
+# these functions only print what the recording's details hold.
+#
+# The keys read from the patient details (the window's patient_info:
+# patient.json over session.json "patient_info"):
+#   printed as              key (first one with a value)   asked by
+#   Patient Name            name, patient_name             setup dialog, Edit Details
+#   Age                     age                            setup dialog, Edit Details
+#   Sex                     gender, sex                    setup dialog, Edit Details
+#   Referring Physician     doctor                         setup dialog
+#   Facility                org, Org.                      setup dialog
+#   Phone                   phone, doctor_mobile           setup dialog
+#   Email                   email                          setup dialog
+#   ID#                     patient_id                     the new popup
+#   DOB                     dob                            the new popup
+#   Weight                  weight_kg                      the new popup
+#   Height                  height_cm                      the new popup
+#   Address                 address                        the new popup
+#   Pacemaker               pacemaker                      the new popup
+#   Supervising Physician   supervising_physician          the new popup
+#   Indications             indications                    the new popup
+#   Medications             medications                    the new popup
+# A field without a value prints an empty line, as on the paper form
+# ("Select" gender and "Unknown" name count as no value); a date YYYY-MM-DD
+# (DOB) prints as DD-MM-YYYY; a plain number gets its unit (Age "years",
+# Weight "kg", Height "cm").
+#
+# Size: page 1 is the summary page ending in the doctor's sign-off; with the
+# old header only ~5 mm was left under the sign-off's empty signing row
+# (recording 2026-12-14_11-13-55), so this header is no taller than the old
+# one (a first version 24 mm taller pushed the Clinical Impression and the
+# sign-off to page 2; one 5 mm taller left the empty signing row alone on a
+# page 2 of its own). So the recording's duration, end and the report date
+# are one 7 pt line under the heading, and the details are 7 rows.
+_P1_DATE_FMT = '%d-%m-%Y'             # the user, 2026-12-15: dd-mm-yyyy
+_P1_TITLE_PT = 14.0                   # 104 mm at 14 pt, in the band's 118 mm centre
+_P1_SUB_PT = 7.0                      # the duration / end / report date line: ~110 mm
+_P1_LABEL_PT = 8.0
+_P1_VALUE_PT = 8.8
+# Full width: A4 210 mm - 2 x 15 mm margins, as the old 180 mm grid. (The
+# frame inside the margins is 175.8 mm; a 180 mm table sits centred over it,
+# lined up with the page header's rule.)
+_P1_WIDTH_MM = 180.0
+_P1_BAND_CORNER_MM = 31.0             # "Recording Start Date" at 7.5 pt: 26 mm + padding
+_P1_INNER_MM = 176.0                  # the details' rows inside their box
+_P1_PAIR_COLS_MM = (34, 60, 24, 58)   # label | value || label | value ("Supervising Physician:" 31 mm)
+_P1_WIDE_COLS_MM = (34, 142)          # label | value across
+_P1_BODY_COLS_MM = (9, 24, 9, 20, 10, 25, 14, 21, 14, 30)   # Age | Sex | DOB | Weight | Height
+_P1_VALUE_LINE = '#9AA9B8'            # the line under a value
+_P1_SUBTLE = '#607080'                # the corner captions, the line under the heading
+
+
+def _page1_value(info: dict, *keys) -> str:
+    """The first key with a value, as text; '' when none has one."""
+    for key in keys:
+        raw = (info or {}).get(key)
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if text and text.lower() not in ('select', 'unknown', 'unknown patient'):
+            return text
+    return ''
+
+
+def _page1_with_unit(text: str, unit: str) -> str:
+    """'70' -> '70 kg'; text that is not a plain number stays as it is."""
+    import re
+    return f"{text} {unit}" if re.fullmatch(r'\d+(\.\d+)?', text or '') else text
+
+
+def _page1_dmy(text: str) -> str:
+    """'1965-09-12' -> '12-09-1965'; any other text as it is."""
+    try:
+        return datetime.strptime(text, '%Y-%m-%d').strftime(_P1_DATE_FMT)
+    except (TypeError, ValueError):
+        return text
+
+
+def _page1_escape(text: str) -> str:
+    return (text or '').replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+
+
+def _page1_recording_times(session_dir: str, duration_sec: float):
+    """(start datetime, end datetime) of the recording, None each when they
+    cannot be read -- _get_recording_start_end, the same times the report
+    printed before."""
+    out = []
+    for text in _get_recording_start_end(session_dir, duration_sec):
+        try:
+            out.append(datetime.strptime(text, '%Y-%m-%d %H:%M:%S'))
+        except (TypeError, ValueError):
+            out.append(None)
+    return out[0], out[1]
+
+
+def _page1_patient_fields(info: dict) -> dict:
+    """Every printed field's text ('' without a value), by printed name."""
+    v = _page1_value
+    return {
+        'Patient Name': v(info, 'name', 'patient_name'),
+        'ID#': v(info, 'patient_id'),
+        'Age': _page1_with_unit(v(info, 'age'), 'years'),
+        'Sex': v(info, 'gender', 'sex'),
+        'DOB': _page1_dmy(v(info, 'dob')),
+        'Weight': _page1_with_unit(v(info, 'weight_kg'), 'kg'),
+        'Height': _page1_with_unit(v(info, 'height_cm'), 'cm'),
+        'Address': v(info, 'address'),
+        'Phone': v(info, 'phone', 'doctor_mobile'),
+        'Email': v(info, 'email'),
+        'Referring Physician': v(info, 'doctor'),
+        'Facility': v(info, 'org', 'Org.'),
+        'Supervising Physician': v(info, 'supervising_physician'),
+        'Pacemaker': v(info, 'pacemaker'),
+        'Indications': v(info, 'indications'),
+        'Medications': v(info, 'medications'),
+    }
+
+
+def _page1_heading_band(title: str, start_dt, end_dt, duration_text: str, navy, gray):
+    """[Recording Start Date | the heading, and under it the duration, end
+    and report date | Recording Start Time], full width."""
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, Table, TableStyle
+    subtle = colors.HexColor(_P1_SUBTLE)
+    cap_l = ParagraphStyle('BandCapL', fontName='Helvetica', fontSize=7.5, leading=9,
+                           textColor=subtle, alignment=TA_LEFT)
+    val_l = ParagraphStyle('BandValL', fontName='Helvetica-Bold', fontSize=11, leading=13,
+                           textColor=navy, alignment=TA_LEFT)
+    cap_r = ParagraphStyle('BandCapR', parent=cap_l, alignment=TA_RIGHT)
+    val_r = ParagraphStyle('BandValR', parent=val_l, alignment=TA_RIGHT)
+    head = ParagraphStyle('BandTitle', fontName='Helvetica-Bold', fontSize=_P1_TITLE_PT,
+                          leading=_P1_TITLE_PT + 3, textColor=navy, alignment=TA_CENTER)
+    sub = ParagraphStyle('BandSub', fontName='Helvetica', fontSize=_P1_SUB_PT, leading=_P1_SUB_PT + 2,
+                         textColor=subtle, alignment=TA_CENTER)
+    date_text = start_dt.strftime(_P1_DATE_FMT) if start_dt else '--'
+    time_text = start_dt.strftime('%H:%M:%S') if start_dt else '--'
+    end_text = end_dt.strftime(f'{_P1_DATE_FMT} %H:%M:%S') if end_dt else '--'
+    sep = '&nbsp;&nbsp;&middot;&nbsp;&nbsp;'
+    sub_text = (f"<b>Duration:</b> {duration_text}{sep}<b>Recording End:</b> {end_text}{sep}"
+                f"<b>Report Date:</b> {datetime.now().strftime(f'{_P1_DATE_FMT} %H:%M')}")
+    band = Table([[
+        [Paragraph('Recording Start Date', cap_l), Paragraph(date_text, val_l)],
+        [Paragraph(title, head), Paragraph(sub_text, sub)],
+        [Paragraph('Recording Start Time', cap_r), Paragraph(time_text, val_r)],
+    ]], colWidths=[_P1_BAND_CORNER_MM * mm, (_P1_WIDTH_MM - 2 * _P1_BAND_CORNER_MM) * mm,
+                   _P1_BAND_CORNER_MM * mm])
+    band.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, -1), gray),
+        ('BOX', (0, 0), (-1, -1), 0.9, navy),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 6),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 6),
+        ('TOPPADDING', (0, 0), (-1, -1), 3),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 3.5),
+    ]))
+    return band
+
+
+def _page1_detail_row(pairs, widths_mm, navy, dark):
+    """One row of label / value pairs; a line under each value."""
+    from reportlab.lib import colors
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, Table, TableStyle
+    lab = ParagraphStyle('PdLabel', fontName='Helvetica-Bold', fontSize=_P1_LABEL_PT,
+                         leading=_P1_LABEL_PT + 2, textColor=navy)
+    val = ParagraphStyle('PdValue', fontName='Helvetica', fontSize=_P1_VALUE_PT,
+                         leading=_P1_VALUE_PT + 1.4, textColor=dark)
+    cells = []
+    for label, text in pairs:
+        cells.append(Paragraph(f"{label}:", lab))
+        cells.append(Paragraph(_page1_escape(text), val))
+    row = Table([cells], colWidths=[w * mm for w in widths_mm])
+    style = [
+        ('VALIGN', (0, 0), (-1, -1), 'BOTTOM'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 2),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+        ('TOPPADDING', (0, 0), (-1, -1), 2.0),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 1.0),
+    ]
+    line = colors.HexColor(_P1_VALUE_LINE)
+    for k in range(len(pairs)):
+        style.append(('LINEBELOW', (2 * k + 1, 0), (2 * k + 1, 0), 0.6, line))
+    row.setStyle(TableStyle(style))
+    return row
+
+
+def _page1_details_block(info: dict, navy, dark, border):
+    """The patient details, 7 rows in a thin box; Age, Sex, DOB, Weight and
+    Height share one, as on the form."""
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Table, TableStyle
+    f = _page1_patient_fields(info)
+    row = _page1_detail_row
+    pair, wide = _P1_PAIR_COLS_MM, _P1_WIDE_COLS_MM
+    rows = [
+        row([('Patient Name', f['Patient Name']), ('ID#', f['ID#'])], pair, navy, dark),
+        row([('Age', f['Age']), ('Sex', f['Sex']), ('DOB', f['DOB']),
+             ('Weight', f['Weight']), ('Height', f['Height'])], _P1_BODY_COLS_MM, navy, dark),
+        row([('Address', f['Address'])], wide, navy, dark),
+        row([('Phone', f['Phone']), ('Email', f['Email'])], pair, navy, dark),
+        row([('Referring Physician', f['Referring Physician']), ('Facility', f['Facility'])], pair, navy, dark),
+        row([('Supervising Physician', f['Supervising Physician']), ('Pacemaker', f['Pacemaker'])],
+            pair, navy, dark),
+        row([('Indications', f['Indications']), ('Medications', f['Medications'])], pair, navy, dark),
+    ]
+    pad = (_P1_WIDTH_MM - _P1_INNER_MM) / 2 * mm
+    box = Table([[rows]], colWidths=[_P1_WIDTH_MM * mm])
+    box.setStyle(TableStyle([
+        ('BOX', (0, 0), (-1, -1), 0.8, border),
+        ('LEFTPADDING', (0, 0), (-1, -1), pad),
+        ('RIGHTPADDING', (0, 0), (-1, -1), pad),
+        ('TOPPADDING', (0, 0), (-1, -1), 0.5),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), pad),
+    ]))
+    return box
+
+
+def _page1_header_flowables(session_dir: str, patient_info: dict, summary: dict, title: str,
+                            navy, orange, dark, gray, border) -> list:
+    """Page 1's top: heading band, the orange rule, the patient details.
+    Colours are the report's own (_generate_pdf_report). No space after
+    them: the next heading ("1. RECORDING SUMMARY") brings its own 5 mm."""
+    from reportlab.lib.units import mm
+    from reportlab.platypus import HRFlowable
+    duration = float((summary or {}).get('duration_sec', 0) or 0)
+    start_dt, end_dt = _page1_recording_times(session_dir, duration)
+    d = int(duration)
+    duration_text = f"{d // 3600}h {(d % 3600) // 60}m {d % 60}s"
+    return [
+        _page1_heading_band(title, start_dt, end_dt, duration_text, navy, gray),
+        HRFlowable(width="100%", thickness=2, color=orange, spaceBefore=1.2 * mm, spaceAfter=2.2 * mm),
+        _page1_details_block(patient_info or {}, navy, dark, border),
+    ]
+
+
 def _generate_pdf_report(session_dir, patient_info, summary, output_path, settings_manager):
     # HRV from the NN intervals (panels.holter_hrv), as the HRV tab / OVERVIEW / REPLAY
     summary = _with_nn_hrv(session_dir, summary)
@@ -1600,44 +1852,22 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
 
     story = []
 
-    #    PAGE 1: FINAL SUMMARY                                                   
-    story.append(Paragraph("COMPREHENSIVE ECG ANALYSIS REPORT", title_style))
-    story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=4*mm))
-
-    # Patient info table
+    #    PAGE 1: FINAL SUMMARY
+    # Duration, name and start time: also the conclusion's and the HRV
+    # pages' text below
     dur_h = int(summary.get('duration_sec', 0) // 3600)
     dur_m = int((summary.get('duration_sec', 0) % 3600) // 60)
     dur_s = int(summary.get('duration_sec', 0) % 60)
     pname = patient_info.get('name', patient_info.get('patient_name', 'Unknown'))
     
     st_time_str, end_time_str = _get_recording_start_end(session_dir, float(summary.get('duration_sec', 0)))
-    
-    pinfo_data = [
-        ['Patient Name', pname,              'Recording Duration', f"{dur_h}h {dur_m}m {dur_s}s"],
-        ['Age / Gender', f"{patient_info.get('age','--')} / {patient_info.get('gender','--')}",
-         'Report Date', datetime.now().strftime('%Y-%m-%d %H:%M')],
-        ['Doctor',       patient_info.get('doctor', '--'),
-         'Recording Start', st_time_str],
-        ['Organisation', patient_info.get('Org.', patient_info.get('org', '--')),
-         'Recording End', end_time_str],
-        ['Email',        patient_info.get('email', '--'),
-         'Phone',        patient_info.get('phone', patient_info.get('doctor_mobile', '--'))],
-    ]
 
-    pinfo_table = Table(pinfo_data, colWidths=[35*mm, 55*mm, 45*mm, 45*mm])
-    pinfo_table.setStyle(TableStyle([
-        ('BACKGROUND', (0, 0), (0, -1), GRAY),
-        ('BACKGROUND', (2, 0), (2, -1), GRAY),
-        ('TEXTCOLOR', (0, 0), (-1, -1), DARK),
-        ('FONTSIZE', (0, 0), (-1, -1), 9),
-        ('FONTNAME', (0, 0), (0, -1), 'Helvetica-Bold'),
-        ('FONTNAME', (2, 0), (2, -1), 'Helvetica-Bold'),
-        ('GRID', (0, 0), (-1, -1), 0.5, BORDER),
-        ('ROWBACKGROUNDS', (0, 0), (-1, -1), [colors.white, LIGHT]),
-        ('PADDING', (0, 0), (-1, -1), 4.5),
-    ]))
-    story.append(pinfo_table)
-    story.append(Spacer(1, 4*mm))
+    # The heading band -- the recording's start date / time in its corners --
+    # and the patient details: _page1_header_flowables (2026-12-15; were
+    # the title line and a 5 x 4 Patient Name ... Phone grid)
+    story.extend(_page1_header_flowables(session_dir, patient_info, summary,
+                                         "COMPREHENSIVE HOLTER ECG SUMMARY",
+                                         navy=NAVY, orange=ORANGE, dark=DARK, gray=GRAY, border=BORDER))
 
     story.append(Paragraph("1. RECORDING SUMMARY", h1_style))
     story.append(HRFlowable(width="100%", thickness=1, color=ORANGE, spaceAfter=2*mm))
@@ -3642,7 +3872,14 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                     x_time = np.linspace(start_t, end_t, len(ch2_data))
                     
                     ax = axes[r]
-                    ax.plot(x_time, ch2_data, color='black', linewidth=0.5)
+                    # A thin dark grey trace, as Holter full disclosure pages
+                    # print (2026-12-14, the user: "bhot dark dikh rhi ...
+                    # light kro"): was black 0.5 pt, the page printed too
+                    # dark (now 35-45 % less ink on a page at print size,
+                    # each page's PNG ~10 % bigger). Only the line style:
+                    # the signal, its scale per row and its noise are
+                    # drawn as before.
+                    ax.plot(x_time, ch2_data, color='#404040', linewidth=0.2)
                     
                     # --- Overlay manually marked QRS beats for this time window ---
                     if manual_beats:
