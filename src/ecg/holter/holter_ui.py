@@ -23,6 +23,7 @@ Screens:
  16. HolterReportTablePanel   - Hour-by-hour report table
  17. HolterUtilitiesPanel     - UTILITIES tab, right of HRV: QT Dispersion (to come) / Sleep Apnea screening
  18. HolterMainWindow         - Orchestrates all panels in tabbed layout
+ 19. HolterEditPreviewPanel   - EDIT PREVIEW tab, left of PREVIEW (what it holds: to come)
 """
 
 import os
@@ -1207,6 +1208,7 @@ from .panels.holter_edit_segments import HolterEditSegmentsPanel
 from .panels.holter_report_table import HolterReportTablePanel
 from .panels.holter_recordings import HolterRecordManagementPanel
 from .panels.holter_preview import HolterInsightPanel
+from .panels.holter_edit_preview import HolterEditPreviewPanel
 from .panels.holter_hrv import HolterHRVPanel
 from .panels.holter_utilities import HolterUtilitiesPanel
 from .panels.holter_record_settings import HolterRecordSettingsPanel
@@ -2014,6 +2016,16 @@ class HolterMainWindow(QDialog):
                 path.lineTo(15, 8)
                 painter.drawPath(path)
 
+            elif tab_type == "EDIT PREVIEW":
+                # Document with a pencil: PREVIEW's page, an edit stroke over it
+                painter.setPen(QPen(QColor('#42A5F5'), 1.8))
+                painter.drawRect(4, 4, 11, 16)
+                painter.drawLine(7, 8, 12, 8)
+                painter.drawLine(7, 12, 10, 12)
+                painter.setPen(QPen(QColor('#FF7043'), 1.8))
+                painter.drawLine(12, 20, 20, 9)
+                painter.drawLine(18, 7, 21, 10)
+
             elif tab_type == "PREVIEW":
                 # Eye / document preview
                 painter.setPen(QPen(QColor('#42A5F5'), 1.8))
@@ -2188,6 +2200,12 @@ class HolterMainWindow(QDialog):
         # in twelve_lead_test.py, which scans tabText()/setCurrentIndex()),
         # it's just not offered as something the user clicks into from here.
         self._tabs.tabBar().setTabVisible(_recordings_tab_idx, False)
+
+        # Edit Preview: the tab left of PREVIEW (2026-12-15, the user); what it
+        # holds is to come (panels/holter_edit_preview.py)
+        self._edit_preview_panel = HolterEditPreviewPanel()
+        self._edit_preview_panel.set_session_dir(self.session_dir)
+        self._tabs.addTab(self._edit_preview_panel, _make_icon("EDIT PREVIEW"), "EDIT PREVIEW")
 
         # Report Preview
         scroll_insight = QScrollArea()

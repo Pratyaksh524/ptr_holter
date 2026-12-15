@@ -1770,12 +1770,15 @@ def _page1_detail_row(pairs, widths_mm, navy, dark):
         cells.append(Paragraph(f"{label}:", lab))
         cells.append(Paragraph(_page1_escape(text), val))
     row = Table([cells], colWidths=[w * mm for w in widths_mm])
+    # padding 0.8 / 0.6 pt (was 2.0 / 1.0; the user, 2026-12-15: "patient
+    # details ko thoda uper shift krke space chaiye ho toh"): the 7 rows
+    # 4 mm shorter, for the SIGNIFICANT ECG EVENTS box on page 1
     style = [
         ('VALIGN', (0, 0), (-1, -1), 'BOTTOM'),
         ('LEFTPADDING', (0, 0), (-1, -1), 2),
         ('RIGHTPADDING', (0, 0), (-1, -1), 4),
-        ('TOPPADDING', (0, 0), (-1, -1), 2.0),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 1.0),
+        ('TOPPADDING', (0, 0), (-1, -1), 0.8),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 0.6),
     ]
     line = colors.HexColor(_P1_VALUE_LINE)
     for k in range(len(pairs)):
@@ -1823,7 +1826,8 @@ def _page1_header_flowables(session_dir: str, patient_info: dict, summary: dict,
     navy bar and the strip; until 2026-12-15 an orange rule under the box),
     the patient details. Colours are the report's own (_generate_pdf_report).
     No space after them: the next heading ("1. RECORDING SUMMARY") brings
-    its own 5 mm."""
+    its own (2.5 mm on page 1). 1 mm between the two boxes (2.4 until
+    2026-12-15, room for the SIGNIFICANT ECG EVENTS box)."""
     from reportlab.lib.units import mm
     from reportlab.platypus import Spacer
     duration = float((summary or {}).get('duration_sec', 0) or 0)
@@ -1832,7 +1836,7 @@ def _page1_header_flowables(session_dir: str, patient_info: dict, summary: dict,
     duration_text = f"{d // 3600}h {(d % 3600) // 60}m {d % 60}s"
     return [
         _page1_heading_band(title, start_dt, end_dt, duration_text, navy, orange, gray, border),
-        Spacer(1, 2.4 * mm),
+        Spacer(1, 1.0 * mm),
         _page1_details_block(patient_info or {}, navy, dark, border),
     ]
 
@@ -2012,8 +2016,20 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                                          "COMPREHENSIVE HOLTER ECG SUMMARY",
                                          navy=NAVY, orange=ORANGE, dark=DARK, gray=GRAY, border=BORDER))
 
-    story.append(Paragraph("1. RECORDING SUMMARY", h1_style))
-    story.append(HRFlowable(width="100%", thickness=1, color=ORANGE, spaceAfter=2*mm))
+    # page 1's body, from here to the sign-off: one block, shrunk to fit
+    # the page when it is too long (below, before the PageBreak)
+    _page1_body_start = len(story)
+    # Page 1's headings closer to what is around them than elsewhere (the
+    # user, 2026-12-15, with a standard Holter summary page: "uper vali
+    # headings and all ko thoda uper shift kr do naa taaki spacing mile"):
+    # "1. RECORDING SUMMARY" 2.5 mm under the details box (h1_style: 5 mm),
+    # 1 mm to its orange line (2 mm), the line 1.2 mm over "Brief Summary"
+    # (2 mm); h2_page1 2.5 mm above "Brief Summary" / "Clinical Impression"
+    # (h2_style: 4 mm)
+    h2_page1 = ParagraphStyle('H2Page1', parent=h2_style, spaceBefore=2.5*mm)
+    story.append(Paragraph("1. RECORDING SUMMARY", ParagraphStyle('H1Page1', parent=h1_style,
+                                                                   spaceBefore=2.5*mm, spaceAfter=1*mm)))
+    story.append(HRFlowable(width="100%", thickness=1, color=ORANGE, spaceAfter=1.2*mm))
 
     # ------------------------------------------------------------------
     # Six-panel clinical summary grid (Brief Summary / Heart Rate / AFib-
@@ -2391,7 +2407,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
 
         # Brief Summary as prose, not a table cell -- the same numbers the
         # grid panel below used to show for this, pulled into one sentence.
-        story.append(Paragraph("Brief Summary", h2_style))
+        story.append(Paragraph("Brief Summary", h2_page1))
         _afib_sentence = (
             f"The atrial fibrillation/flutter burden was <b>{_afib_burden_pct:.2f}%</b> of the recording."
             if _afib_events else
@@ -2418,27 +2434,50 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             f"{_afib_sentence}{_paced_sentence}"
         )
         story.append(Paragraph(_brief_summary_text, body_style))
-        story.append(Spacer(1, 3*mm))
+        story.append(Spacer(1, 1.5*mm))    # 3 mm until 2026-12-15 (page 1 room)
 
         # Made larger per request -- bigger title/body text, more padding,
         # and 2 wide columns instead of 3 narrower ones (Brief Summary above
         # is no longer a panel here, so there are 5 panels left; Heart Rate
-        # Variability, the longest one, spans the full width on its own row).
+        # Variability spans the full width on its own row -- 8 lines, the
+        # longest box, until 2026-12-15; its 8 figures in 4 columns since).
+        # title space after 1.5 pt (was 3) and body leading 10.2 pt (was
+        # 11.2), same font sizes: room on page 1 for the SIGNIFICANT ECG
+        # EVENTS box under the grid (2026-12-15)
         grid_title_style = ParagraphStyle('GridTitle', parent=styles['Normal'], fontSize=10.2,
                                            textColor=TEAL, alignment=TA_CENTER, fontName='Helvetica-Bold',
-                                           spaceAfter=3)
+                                           spaceAfter=1.5)
         grid_body_style = ParagraphStyle('GridBody', parent=styles['Normal'], fontSize=8.5,
-                                          leading=11.2, textColor=DARK)
+                                          leading=10.2, textColor=DARK)
+
+        # cell padding (pt): 4, was 6 -- with the SIGNIFICANT ECG EVENTS box
+        # under the grid (2026-12-15) page 1 had to give up room
+        _grid_pad = 4
 
         def _grid_panel(title, rows):
             lines = "<br/>".join(f"<b>{k}:</b> {v}" for k, v in rows)
             return [Paragraph(title, grid_title_style), Paragraph(lines, grid_body_style)]
 
+        def _grid_panel_columns(title, rows, n_cols, width):
+            # `rows` in n_cols equal columns, filled line by line, in a box
+            # `width` wide (its padding included): the HRV box's 8 figures
+            # on 2 lines, not 8 (2026-12-15, for the SIGNIFICANT ECG EVENTS
+            # box under the grid; page 1 stays one page)
+            items = [Paragraph(f"<b>{k}:</b> {v}", grid_body_style) for k, v in rows]
+            lines = [items[i:i + n_cols] for i in range(0, len(items), n_cols)]
+            lines[-1] += [''] * (n_cols - len(lines[-1]))
+            inner = Table(lines, colWidths=[(width - 2 * _grid_pad) / n_cols] * n_cols)
+            inner.setStyle(TableStyle([
+                ('PADDING', (0, 0), (-1, -1), 0),
+                ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ]))
+            return [Paragraph(title, grid_title_style), inner]
+
         def _longest_run_text(longest):
             # "49 beats, 158 bpm @ 11-28 15:08:13" (the time as Max / Min HR
             # above); "0" when there is no V / SV run (_longest_run). One row
             # at the largest numbers too ("9999 beats, 300 bpm @ ..." 79 mm
-            # of 83).
+            # of 87; of 83 in the 87 mm columns before 2026-12-15).
             if not longest:
                 return "0"
             _n, _bpm, _t0 = longest
@@ -2497,7 +2536,9 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             ("Longest SV run", _longest_run_text(_longest_sve)),     # 3+ S beats > 100 bpm
             ("Total SVE", str(_sve_total)),
         ])
-        hrv_panel = _grid_panel("Heart Rate Variability", [
+        # 4 columns: the time-domain figures on the first line, the
+        # frequency-domain ones on the second (_grid_panel_columns)
+        hrv_panel = _grid_panel_columns("Heart Rate Variability", [
             ("SDNN (ms)", f"{_hrv.get('sdnn', 0):.1f}" if _hrv else "-"),
             ("rMSSD (ms)", f"{_hrv.get('rmssd', 0):.1f}" if _hrv else "-"),
             ("pNN50 (%)", f"{_hrv.get('pnn50', 0):.2f}" if _hrv else "-"),
@@ -2512,7 +2553,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             ("HF (ms\u00b2)" if _nn_units else "HF", "--" if _fd_invalid(summary) else
              f"{_hrv.get('hf', 0):{'.1f' if _nn_units else '.3f'}}" if _hrv else "-"),
             ("LF/HF", "--" if _fd_invalid(summary) else f"{_hrv.get('lf_hf_ratio', 0):.3f}" if _hrv else "-"),
-        ])
+        ], 4, 180*mm)
         # four rows, as before (one more would push page 1's last Clinical
         # Impression line onto page 2): Total with the Paced %, the paced
         # kinds on one row, Max / Min on one row
@@ -2536,17 +2577,32 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
              [ve_panel, sve_panel],
              [hrv_panel, ''],
              [paced_panel, others_panel]],
-            colWidths=[87*mm, 87*mm],
+            # 2 x 90 mm (was 2 x 87, until 2026-12-15): as wide as the heading
+            # box and the patient details above, the SIGNIFICANT ECG EVENTS
+            # box and the sign-off below (P1_EV_WIDTH_MM, _P1_WIDTH_MM)
+            colWidths=[90*mm, 90*mm],
         )
         grid_table.setStyle(TableStyle([
             ('GRID', (0, 0), (-1, -1), 0.6, BORDER),
             ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-            ('PADDING', (0, 0), (-1, -1), 6),
+            ('PADDING', (0, 0), (-1, -1), _grid_pad),
             ('BACKGROUND', (0, 0), (-1, -1), PANEL),
             ('SPAN', (0, 2), (1, 2)),
         ]))
         story.append(grid_table)
-        story.append(Spacer(1, 4*mm))
+        # SIGNIFICANT ECG EVENTS (the user, 2026-12-15): the events of the
+        # boxes above as strips, and the HRV spectrum / R-R histogram, right
+        # under the grid (its title in a band as the grid's box titles),
+        # above the Clinical Impression -- _page1_events_flowables
+        story.extend(_page1_events_flowables(
+            session_dir,
+            beats=_grid_beats if _grid_beats_from_detector else [],
+            raw_beats=_ectopic_raw, hr=_report_hr,
+            longest_rr=(_longest_rr_ms, _longest_rr_t), longest_v=_longest_ve,
+            wallclock=_grid_wallclock, navy=NAVY, dark=DARK, border=BORDER, background=colors.white,
+            title_colour=TEAL, band=PANEL))
+        # no 4 mm Spacer here any more (2026-12-15): the Clinical Impression
+        # heading's own 4 mm above it is the gap, as above every heading
     except Exception as _grid_err:
         print(f"[HolterReport] Could not build the summary grid panel: {_grid_err}")
 
@@ -2680,7 +2736,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             continue
         filtered_arrhy_counts[label] = count
 
-    story.append(Paragraph("Clinical Impression", h2_style))
+    story.append(Paragraph("Clinical Impression", h2_page1))
     top_events = ", ".join(f"{label} ({count} episode{'s' if count > 1 else ''})" for label, count in sorted(filtered_arrhy_counts.items(), key=lambda item: -item[1])[:4]) or "No significant arrhythmias detected"
     avg_quality = summary.get('avg_quality', 0) * 100
     impression_text = (
@@ -2698,16 +2754,33 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         ['Reference Report Confirmed by', 'Doctor Name', 'Doctor Sign'],
         ['', patient_info.get('doctor', ''), ''],
     ]
-    sig_table = Table(sig_data, colWidths=[70*mm, 50*mm, 60*mm])
-    sig_table.setStyle(TableStyle([
+    _sig_style = TableStyle([
         ('FONTNAME', (0, 0), (-1, 0), 'Helvetica'),
         ('FONTSIZE', (0, 0), (-1, -1), 8),
         ('GRID', (0, 0), (-1, -1), 0.5, BORDER),
         ('ROWBACKGROUNDS', (0, 0), (-1, 0), [GRAY]),
-        ('MINROWHEIGHT', (0, 1), (-1, 1), 18*mm),
         ('PADDING', (0, 0), (-1, -1), 4),
-    ]))
-    story.append(sig_table)
+    ])
+
+    def _sign_off(sign_row_h=None):
+        # sign_row_h: the signing row's height (points), its own (~6 mm)
+        # when None. It takes what page 1 has left, up to 18 mm --
+        # _page1_body_fit's grow_last (2026-12-15); until then a
+        # ('MINROWHEIGHT', ..., 18*mm) style line, which is no reportlab
+        # command, so the row stayed ~6 mm
+        t = Table(sig_data, colWidths=[70*mm, 50*mm, 60*mm], rowHeights=[None, sign_row_h])
+        t.setStyle(_sig_style)
+        return t
+    story.append(_sign_off())
+
+    # Page 1 is one page (the user, 2026-12-15): its body, "1. RECORDING
+    # SUMMARY" to the sign-off, as one block shrunk, centred, just enough
+    # to fit under the patient details when it is too long (a long
+    # "Arrhythmias detected" list put the sign-off on a page 2 of its own,
+    # the statistics on page 3); at full size when it fits -- _page1_body_fit.
+    # The heading band and the patient details are never shrunk. Room
+    # left over goes to the sign-off's signing row (up to 18 mm).
+    story[_page1_body_start:] = [_page1_body_fit(story[_page1_body_start:], grow_last=(_sign_off, 18*mm))]
 
     # Start the detailed statistics and numerical summary on page 2 while
     # keeping the confirmation/signature block attached to page 1.
@@ -4111,7 +4184,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             story.append(Paragraph(f"Could not generate waveforms: {e}", body_style))
 
 
-    doc.build(story, onFirstPage=_draw_page_chrome, onLaterPages=_draw_page_chrome)
+    _build_with_page1_frame(doc, story, _draw_page_chrome, P1_FRAME_TOP_MM * mm, P1_FRAME_BOTTOM_MM * mm)
     print(f"[HolterReport] PDF saved: {output_path}")
     return output_path
 
@@ -4541,6 +4614,559 @@ def _rr_histogram_chart(points, title: str, span: str, size_mm=_HRV_SUMMARY_MM) 
     ch.yticks = _hrv_ticks(top * 1.15)
     ch.xlabel, ch.xlabel_right = 'ms', True
     return ch
+
+
+# ---------------------------------------------------------------------------
+# Page 1: SIGNIFICANT ECG EVENTS (the user, 2026-12-15, from a reference
+# Holter report: "I need this thing in my holter monitor report in 1st page
+# above clinical impression ... this should remain in this single page
+# only"). One box between the summary grid and the Clinical Impression, two
+# rows of four cells:
+#     V-Run   | SVE    | Longest R-R | Spectral HRV
+#     Min HR  | Max HR | ST Segment  | Time Domain HRV
+# A strip cell: Leads II, V1, V5 (the report strips' leads,
+# report_strips.DEFAULT_STRIP_LEADS) filtered as Full Disclosure shows them
+# (report_strips._read_mv), the event's date and system time over them, its
+# name and value under them. Each event is the one page 1 prints itself:
+#   V-Run        the VE box's Longest V run, its V beats green;
+#   SVE          a typical single SVE: the median ratio of its RR to the RR
+#                before it (_page1_typical_sve; the most premature can be a
+#                false one), magenta; any SVE when none is single;
+#   Longest R-R  the Heart Rate box's Longest RR Interval, bracketed;
+#   Min / Max HR the Heart Rate box's Min / Max (HR_AVG_BEATS beats in a row);
+#   ST Segment   the ST ANALYSIS page's episode with the largest ST change
+#                (report_strips._st_extremes), its lead in place of V5.
+# Spectral HRV: the HRV-FD Entire spectrum (hrv_frequency, as the HRV SUMMARY
+# page), 0 - 0.5 Hz in % of its peak, the band powers over it. Time Domain
+# HRV: the R-R histogram of every beat (lorenz_points, as the HRV SUMMARY
+# page's RR Histogram), 0 - 2000 ms. A cell with nothing to show says so.
+# The traces are thumbnails: one gain for a cell's three leads (at most
+# P1_EV_MAX_MM_PER_MV, less when its tallest lead would not fit its row) and
+# P1_EV_SEC s squeezed into the cell's width -- not 25 mm/s, 10 mm/mV paper;
+# the ECG STRIPS pages print these events true size.
+# ---------------------------------------------------------------------------
+P1_EV_SEC = 6.0                 # seconds of ECG in a strip cell
+P1_EV_MAX_SEC = 15.0            # a longer Longest R-R / Min HR stretch: it and 1 s each side, up to this
+P1_EV_TITLE = 'Significant ECG Events'
+P1_EV_TITLE_MM = 5.6            # the title band on top (the grid's box titles' font and colours)
+P1_EV_ROW_MM = 21.0             # one row of four cells
+P1_EV_WIDTH_MM = 180.0          # the summary grid's width above it (2 x 90 mm), as the heading box
+# Page 1's frame (mm from the page's top / bottom edge; pages 2 on: the doc's
+# 14 / 14 mm): page 1 has no header line -- _build_with_page1_frame. The
+# footer's line is 11 mm from the bottom.
+P1_FRAME_TOP_MM = 7.0
+P1_FRAME_BOTTOM_MM = 12.0
+P1_EV_MAX_MM_PER_MV = 5.0
+P1_EV_COLORS = {'V': '#2E7D32', 'S': '#C2185B'}           # V beats green, S beats magenta
+P1_EV_BEAT_SPAN_SEC = {'V': (0.10, 0.35), 'S': (0.12, 0.12)}   # coloured around a beat: before, after
+P1_EV_RR_AXIS_MS = 2000.0       # the R-R histogram's axis
+_P1_EV_TOP_MM = 3.4             # the time / figures line on top of a cell
+_P1_EV_BOTTOM_MM = 3.6          # the name / value line under it
+_P1_EV_LEAD_COL_MM = 3.8        # the lead names left of the traces
+
+
+def _page1_typical_sve(beats) -> Optional[Tuple[float, float, float]]:
+    """(its RR / the RR before, beat s, its RR s) of a typical single SVE of
+    `beats` (the report's beats in time order, relabelled by class, with
+    label_beat_sequences' patterns): the one of median prematurity (its RR /
+    the RR before it; the later of the middle two, an even count; the
+    earliest of equals). An S beat whose two beats before it are readable;
+    single = no run, couplet, triplet, quadruplet, bigeminy or trigeminy.
+    Among the SVEs of any pattern when none is single; None without one.
+    Not the most premature: on 2026-12-10 10:54:52 that was a false one, a
+    26 ms spike taken for a beat at 11:26:35 (1903.574 s) split a normal
+    cycle into 1288 + 210 ms (ratio 0.16); the 4 real single PACs,
+    11:13:53 - 11:14:11, are 492 ms after 750 ms (0.66)."""
+    singles, others = [], []
+    for k in range(2, len(beats)):
+        b, b1, b2 = beats[k], beats[k - 1], beats[k - 2]
+        if _beat_code(b) != 'S' or _beat_code(b1) == 'Q' or _beat_code(b2) == 'Q':
+            continue
+        t = float(b.get('timestamp', 0.0) or 0.0)
+        t1 = float(b1.get('timestamp', 0.0) or 0.0)
+        t2 = float(b2.get('timestamp', 0.0) or 0.0)
+        rr, rr_before = t - t1, t1 - t2
+        if rr <= 0 or rr_before <= 0:
+            continue
+        pattern = str(b.get('rhythm_pattern', '') or '').lower()
+        single = not any(w in pattern for w in ('run', 'geminy', 'couplet', 'triplet', 'quadruplet'))
+        (singles if single else others).append((rr / rr_before, t, rr))
+    found = sorted(singles or others)
+    return found[len(found) // 2] if found else None
+
+
+def _page1_event_window(centre: float, need_sec: float, duration: float) -> Tuple[float, float]:
+    """(start s, end s) of a strip cell: P1_EV_SEC s, or need_sec + 2 s up to
+    P1_EV_MAX_SEC, centred on `centre`, moved inside the recording."""
+    length = min(P1_EV_MAX_SEC, max(P1_EV_SEC, need_sec + 2.0))
+    t0 = max(0.0, min(centre - length / 2.0, duration - length))
+    return t0, min(duration, t0 + length)
+
+
+def _page1_events_cells(session_dir: str, beats, raw_beats, hr, longest_rr, longest_v, wallclock) -> list:
+    """The eight cells of the SIGNIFICANT ECG EVENTS box (see the note above),
+    in their order. `beats`: the report's beats (time order, relabelled by
+    class, with their patterns); `raw_beats`: the PVC / PAC detector's (their
+    QRS widths, for the Full Disclosure filter); `hr`: the Heart Rate box's
+    {'max', 'max_t', 'min', 'min_t'} or None; `longest_rr`: (ms, s of its
+    first beat); `longest_v`: (beats, bpm, s of the first) or None;
+    `wallclock`: seconds -> the box's date and time text."""
+    from .file_format import ECGHFileReader
+    from .report_strips import DEFAULT_STRIP_LEADS, _pvc_spans, _read_mv, _st_extremes
+    path = os.path.join(session_dir, 'recording.ecgh')
+    leads3 = list(DEFAULT_STRIP_LEADS)
+    reader = ECGHFileReader(path)
+    try:
+        duration = float(reader.duration_sec)
+        names = list(reader.lead_names)
+
+        def strip(title, event_t, centre, need_sec, value, leads=None, colour_code=None, bracket=None):
+            t0, t1 = _page1_event_window(centre, need_sec, duration)
+            sig, fs = _read_mv(reader, t0, t1, _pvc_spans(raw_beats or [], t0, t1))
+            coloured = []
+            if colour_code:
+                before, after = P1_EV_BEAT_SPAN_SEC[colour_code]
+                for b in beats:
+                    t = float(b.get('timestamp', 0.0) or 0.0)
+                    if t0 - after <= t <= t1 + before and _beat_code(b) == colour_code:
+                        coloured.append((t - before, t + after, P1_EV_COLORS[colour_code]))
+            return {'kind': 'strip', 'title': title, 'value': value, 'time': wallclock(event_t),
+                    't0': t0, 't1': t1, 'fs': fs, 'sig': sig,
+                    'leads': [l for l in (leads or leads3) if l in names], 'coloured': coloured,
+                    'bracket': bracket}
+
+        def empty(title, note):
+            return {'kind': 'strip', 'title': title, 'value': '', 'time': '', 'note': note}
+
+        cells = {}
+        if longest_v:
+            n, bpm, t_first = longest_v
+            run_sec = (n - 1) * 60.0 / bpm if bpm > 0 else 0.0
+            # from 1 s before the run: its onset in view, as much of it as fits
+            t_start = max(0.0, t_first - 1.0)
+            cells['v_run'] = strip('V-Run', t_first, t_start + P1_EV_SEC / 2.0, 0.0,
+                                   f"{n} beats, {bpm:.0f} bpm", colour_code='V')
+        else:
+            cells['v_run'] = empty('V-Run', 'No V run')
+        sve = _page1_typical_sve(beats)
+        if sve:
+            ratio, t_sve, rr_sve = sve
+            cells['sve'] = strip('SVE', t_sve, t_sve, 0.0,
+                                 f"coupling {rr_sve * 1000.0:.0f} ms ({ratio * 100.0:.0f}%)", colour_code='S')
+        else:
+            cells['sve'] = empty('SVE', 'No SVE')
+        rr_ms, rr_t = longest_rr or (0.0, 0.0)
+        if rr_ms > 0:
+            rr_s = rr_ms / 1000.0
+            cells['longest_rr'] = strip('Longest R-R', rr_t, rr_t + rr_s / 2.0, rr_s, f"{rr_s:.2f} s",
+                                        bracket=(rr_t, rr_t + rr_s, f"{rr_s:.2f} s"))
+        else:
+            cells['longest_rr'] = empty('Longest R-R', 'No R-R interval')
+        for key, title in (('min', 'Min HR'), ('max', 'Max HR')):
+            if hr and hr.get(key):
+                bpm, t_first = float(hr[key]), float(hr[key + '_t'])
+                span = (HR_AVG_BEATS - 1) * 60.0 / bpm
+                cells[key + '_hr'] = strip(title, t_first, t_first + span / 2.0, span, f"{bpm:.0f} bpm")
+            else:
+                cells[key + '_hr'] = empty(title, 'No heart rate')
+        st = None
+        try:
+            extremes = _st_extremes(path, session_dir)
+            if extremes:
+                st = max((ep for _kind, ep in extremes), key=lambda ep: abs(float(ep.get('st_mv', 0.0) or 0.0)))
+        except Exception as exc:
+            print(f"[HolterReport] Significant events: ST episodes unavailable: {exc}")
+        if st is not None:
+            s0, s1 = float(st.get('start_sec', 0.0) or 0.0), float(st.get('end_sec', 0.0) or 0.0)
+            lead = str(st.get('_lead') or 'II')
+            leads = leads3 if lead in leads3 else leads3[:-1] + [lead]
+            kind = 'Elevation' if 'elev' in str(st.get('label', '')).lower() else 'Depression'
+            # inside the episode: from its start, as much of it as fits
+            cells['st'] = strip('ST Segment', s0, s0 + min(P1_EV_SEC, max(0.0, s1 - s0)) / 2.0, 0.0,
+                                f"{kind} {float(st.get('st_mv', 0.0) or 0.0):+.2f} mV ({lead})", leads=leads)
+        else:
+            cells['st'] = empty('ST Segment', 'No ST episode')
+    finally:
+        try:
+            reader.close()
+        except Exception:
+            pass
+
+    # Spectral HRV and Time Domain HRV
+    psd = {'kind': 'psd', 'title': 'Spectral HRV', 'value': 'Hz, % of peak', 'fd': None}
+    rrh = {'kind': 'rr_hist', 'title': 'Time Domain HRV', 'value': 'all R-R, ms', 'rr': None}
+    got = _nn_hrv_periods(session_dir)
+    if got is not None:
+        nn, _t0, dur, _periods = got
+        try:
+            from .panels.holter_hrv import hrv_frequency
+            psd['fd'] = hrv_frequency(nn, 0.0, dur)
+        except Exception as exc:
+            print(f"[HolterReport] Significant events: HRV spectrum unavailable: {exc}")
+    try:
+        from .lorenz_beats import lorenz_points
+        points = lorenz_points(session_dir)
+        if points:
+            rrh['rr'] = np.asarray([p[1] for p in points], dtype=float)
+    except Exception as exc:
+        print(f"[HolterReport] Significant events: R-R histogram unavailable: {exc}")
+    return [cells['v_run'], cells['sve'], cells['longest_rr'], psd,
+            cells['min_hr'], cells['max_hr'], cells['st'], rrh]
+
+
+class _Page1EventsPanel(_Flowable):
+    """The SIGNIFICANT ECG EVENTS box (see the note above): its title in a
+    band on top (P1_EV_TITLE, as the summary grid's box titles: Helvetica-
+    Bold 10.2 pt, centred, `title_colour` on `band`), then eight cells
+    (_page1_events_cells) in two rows of four, drawn on the page in the
+    report's Helvetica, the traces as lines. One flowable, so the box is
+    never split across pages."""
+
+    def __init__(self, cells, navy, dark, border, background, title_colour, band):
+        super().__init__()
+        self.cells = cells
+        self.width = P1_EV_WIDTH_MM * 72.0 / 25.4
+        self.title_h = P1_EV_TITLE_MM * 72.0 / 25.4
+        self.height = self.title_h + 2 * P1_EV_ROW_MM * 72.0 / 25.4
+        self.hAlign = 'CENTER'
+        self.navy, self.dark, self.border, self.background = navy, dark, border, background
+        self.title_colour, self.band = title_colour, band
+
+    def wrap(self, avail_w, avail_h):
+        return self.width, self.height
+
+    def draw(self):
+        c = self.canv
+        body_h = self.height - self.title_h
+        cw, rh = self.width / 4.0, body_h / 2.0
+        c.saveState()
+        c.setFillColor(self.band)
+        c.rect(0, body_h, self.width, self.title_h, stroke=0, fill=1)
+        c.setFillColor(self.title_colour)
+        c.setFont('Helvetica-Bold', 10.2)
+        c.drawCentredString(self.width / 2.0, body_h + (self.title_h - 10.2 * 0.7) / 2.0, P1_EV_TITLE)
+        c.setFillColor(self.background)
+        c.rect(0, 0, self.width, body_h, stroke=0, fill=1)
+        for i, cell in enumerate(self.cells[:8]):
+            c.saveState()
+            c.translate((i % 4) * cw, body_h - (i // 4 + 1) * rh)
+            try:
+                if cell.get('kind') == 'psd':
+                    self._psd(c, cell, cw, rh)
+                elif cell.get('kind') == 'rr_hist':
+                    self._rr_hist(c, cell, cw, rh)
+                else:
+                    self._strip(c, cell, cw, rh)
+            except Exception as exc:
+                print(f"[HolterReport] Significant events: cell {cell.get('title')} not drawn: {exc}")
+            c.restoreState()
+        c.setStrokeColor(self.border)
+        c.setLineWidth(0.6)
+        c.rect(0, 0, self.width, self.height, stroke=1, fill=0)
+        c.line(0, body_h, self.width, body_h)
+        c.line(0, rh, self.width, rh)
+        for k in (1, 2, 3):
+            c.line(k * cw, 0, k * cw, body_h)
+        c.restoreState()
+
+    # -- pieces ---------------------------------------------------------------
+    @staticmethod
+    def _fit(c, text, font, size, room):
+        """`text` cut to `room` points wide (ending in '...')."""
+        if c.stringWidth(text, font, size) <= room:
+            return text
+        while text and c.stringWidth(text + '...', font, size) > room:
+            text = text[:-1]
+        return text.rstrip() + '...'
+
+    def _top_line(self, c, text, w, h, bold=True, size=6.8, centre=False):
+        font = 'Helvetica-Bold' if bold else 'Helvetica'
+        mm_ = 72.0 / 25.4
+        while size > 4.6 and c.stringWidth(text, font, size) > w - 2.4 * mm_:
+            size -= 0.2
+        text = self._fit(c, text, font, size, w - 2.4 * mm_)
+        c.setFont(font, size)
+        c.setFillColor(self.navy if bold else self.dark)
+        y = h - _P1_EV_TOP_MM * mm_ + 1.0 * mm_
+        if centre:
+            c.drawCentredString(w / 2.0, y, text)
+        else:
+            c.drawString(1.4 * mm_, y, text)
+
+    def _caption(self, c, cell, w):
+        """The cell's name (bold) and value under it, centred."""
+        mm_ = 72.0 / 25.4
+        title, value = str(cell.get('title', '')), str(cell.get('value', '') or '')
+        t_font, t_size, v_font, v_size = 'Helvetica-Bold', 7.0, 'Helvetica', 6.4
+        gap = '  ' if value else ''
+        room = w - 2.0 * mm_
+        value = self._fit(c, value, v_font, v_size, max(0.0, room - c.stringWidth(title + gap, t_font, t_size)))
+        total = c.stringWidth(title + gap, t_font, t_size) + c.stringWidth(value, v_font, v_size)
+        x = (w - total) / 2.0
+        y = 1.15 * mm_
+        c.setFillColor(self.navy)
+        c.setFont(t_font, t_size)
+        c.drawString(x, y, title + gap)
+        c.setFillColor(self.dark)
+        c.setFont(v_font, v_size)
+        c.drawString(x + c.stringWidth(title + gap, t_font, t_size), y, value)
+
+    def _note(self, c, text, x0, y0, x1, y1):
+        from reportlab.lib import colors
+        c.setFillColor(colors.HexColor('#8A97A5'))
+        c.setFont('Helvetica', 6.4)
+        c.drawCentredString((x0 + x1) / 2.0, (y0 + y1) / 2.0 - 2.0, text)
+
+    @staticmethod
+    def _polyline(c, xs, ys, colour, width):
+        """xs, ys as one line; more points than ~3 a point of width are cut to
+        each slice's lowest and highest (the QRS peaks stay)."""
+        n = len(xs)
+        if n < 2:
+            return
+        cols = max(2, int((xs[-1] - xs[0]) * 3.0))
+        if n > 2 * cols:
+            edges = np.linspace(0, n, cols + 1).astype(int)
+            keep = []
+            for a, b in zip(edges[:-1], edges[1:]):
+                if b <= a:
+                    continue
+                seg = ys[a:b]
+                lo, hi = a + int(np.argmin(seg)), a + int(np.argmax(seg))
+                keep.extend((lo, hi) if lo <= hi else (hi, lo))
+            xs, ys = xs[keep], ys[keep]
+        p = c.beginPath()
+        p.moveTo(float(xs[0]), float(ys[0]))
+        for x, y in zip(xs[1:], ys[1:]):
+            p.lineTo(float(x), float(y))
+        c.setStrokeColor(colour)
+        c.setLineWidth(width)
+        c.drawPath(p, stroke=1, fill=0)
+
+    def _strip(self, c, cell, w, h):
+        from reportlab.lib import colors
+        mm_ = 72.0 / 25.4
+        self._caption(c, cell, w)
+        x0, x1 = _P1_EV_LEAD_COL_MM * mm_, w - 1.0 * mm_
+        y0, y1 = _P1_EV_BOTTOM_MM * mm_, h - _P1_EV_TOP_MM * mm_
+        if cell.get('note') or not cell.get('sig'):
+            self._note(c, cell.get('note') or 'No signal', 0.0, y0, w, y1)
+            return
+        self._top_line(c, cell.get('time', ''), w, h)
+        leads = cell['leads']
+        sig, fs, t0, t1 = cell['sig'], float(cell['fs']), float(cell['t0']), float(cell['t1'])
+        row = (y1 - y0) / max(1, len(leads))
+        ranges = []
+        for name in leads:
+            x = sig.get(name)
+            if x is not None and x.size > 1:
+                lo, hi = np.percentile(x, [0.5, 99.5])
+                ranges.append(float(hi - lo))
+        gain = min(P1_EV_MAX_MM_PER_MV * mm_, 0.92 * row / max(max(ranges, default=0.0), 0.05))
+        to_x = lambda t: x0 + (t - t0) / max(t1 - t0, 1e-6) * (x1 - x0)
+        black = colors.black
+        for k, name in enumerate(leads):
+            base = y1 - (k + 0.5) * row
+            c.setFillColor(colors.HexColor('#607080'))
+            c.setFont('Helvetica-Bold', 5.0)
+            c.drawString(0.6 * mm_, base - 1.8, name)
+            x = sig.get(name)
+            if x is None or x.size < 2:
+                continue
+            lo, hi = np.percentile(x, [0.5, 99.5])
+            ts = t0 + np.arange(x.size) / fs
+            xs = to_x(ts)
+            ys = np.clip(base + (x - (lo + hi) / 2.0) * gain, y0, y1)
+            c.saveState()
+            clip = c.beginPath()
+            clip.rect(x0, y0, x1 - x0, y1 - y0)
+            c.clipPath(clip, stroke=0, fill=0)
+            self._polyline(c, xs, ys, black, 0.45)
+            for a, b, col in cell.get('coloured') or []:
+                m = (ts >= a) & (ts <= b)
+                if m.sum() >= 2:
+                    self._polyline(c, xs[m], ys[m], colors.HexColor(col), 0.6)
+            c.restoreState()
+        bracket = cell.get('bracket')
+        if bracket:
+            a, b, text = bracket
+            xa, xb = to_x(max(t0, a)), to_x(min(t1, b))
+            yb = y1 - 0.7 * mm_
+            c.setStrokeColor(self.navy)
+            c.setLineWidth(0.6)
+            c.line(xa, yb, xb, yb)
+            c.line(xa, yb - 1.2 * mm_, xa, yb + 0.3 * mm_)
+            c.line(xb, yb - 1.2 * mm_, xb, yb + 0.3 * mm_)
+            c.setFont('Helvetica-Bold', 5.6)
+            tw = c.stringWidth(text, 'Helvetica-Bold', 5.6)
+            c.setFillColor(colors.white)
+            c.rect((xa + xb - tw) / 2.0 - 1.0, yb - 2.2, tw + 2.0, 6.0, stroke=0, fill=1)
+            c.setFillColor(self.navy)
+            c.drawCentredString((xa + xb) / 2.0, yb - 1.3, text)
+
+    def _axes(self, c, w, h, xticks, xmax, yticks, ymax):
+        """The plot frame of an HRV cell with its tick labels; returns the
+        frame (x0, y0, x1, y1)."""
+        from reportlab.lib import colors
+        mm_ = 72.0 / 25.4
+        x0, x1 = 6.4 * mm_, w - 2.2 * mm_
+        y0, y1 = (_P1_EV_BOTTOM_MM + 3.0) * mm_, h - _P1_EV_TOP_MM * mm_ - 0.8 * mm_
+        c.setStrokeColor(colors.black)
+        c.setLineWidth(0.5)
+        c.rect(x0, y0, x1 - x0, y1 - y0, stroke=1, fill=0)
+        c.setFillColor(self.dark)
+        c.setFont('Helvetica', 4.8)
+        for v, t in xticks:
+            x = x0 + v / xmax * (x1 - x0)
+            c.line(x, y0, x, y0 - 1.5)
+            c.drawCentredString(x, y0 - 1.6 * mm_ - 1.0, t)
+        for v, t in yticks:
+            y = y0 + v / ymax * (y1 - y0)
+            c.line(x0, y, x0 - 1.5, y)
+            c.drawRightString(x0 - 2.2, y - 1.6, t)
+        return x0, y0, x1, y1
+
+    def _psd(self, c, cell, w, h):
+        from reportlab.lib import colors
+        self._caption(c, cell, w)
+        fd = cell.get('fd') or {}
+        ok = bool(fd.get('valid'))
+
+        def v(key):
+            x = fd.get(key) if ok else None
+            return '--' if x is None else f"{x:.1f}"
+        self._top_line(c, f"Power {v('tp')}  VLF {v('vlf')}  LF {v('lf')}  HF {v('hf')} ms²",
+                       w, h, bold=False, size=6.0, centre=True)
+        x0, y0, x1, y1 = self._axes(c, w, h, [(x, f"{x:.1f}") for x in (0.0, 0.1, 0.2, 0.3, 0.4, 0.5)], 0.5,
+                                    [(0.0, '0'), (50.0, '50'), (100.0, '100')], 100.0)
+        if not ok:
+            self._note(c, 'Data invalid' if fd else 'No normal beats', x0, y0, x1, y1)
+            return
+        freqs, psd = np.asarray(fd['freqs'], dtype=float), np.asarray(fd['psd'], dtype=float)
+        m = freqs <= 0.5
+        if not m.any() or float(psd[m].max()) <= 0:
+            self._note(c, 'No spectrum', x0, y0, x1, y1)
+            return
+        xs = x0 + freqs[m] / 0.5 * (x1 - x0)
+        ys = y0 + psd[m] / float(psd[m].max()) * (y1 - y0)
+        c.setStrokeColor(colors.HexColor('#9AA9B8'))
+        c.setLineWidth(0.4)
+        c.setDash(2, 1.5)
+        for f in (0.04, 0.15, 0.40):
+            c.line(x0 + f / 0.5 * (x1 - x0), y0, x0 + f / 0.5 * (x1 - x0), y1)
+        c.setDash()
+        self._polyline(c, xs, ys, colors.black, 0.6)
+
+    def _rr_hist(self, c, cell, w, h):
+        from reportlab.lib import colors
+        from .panels.holter_hrv import _TRI_BIN_MS
+        self._caption(c, cell, w)
+        rr = cell.get('rr')
+        n = 0 if rr is None else int(rr.size)
+        self._top_line(c, (f"RRs {n:,}  Mean {float(rr.mean()):.0f} ms" if n else "RRs --"),
+                       w, h, bold=False, size=6.0, centre=True)
+        counts = None
+        top = 1.0
+        if n:
+            edges = np.arange(0.0, P1_EV_RR_AXIS_MS + _TRI_BIN_MS, _TRI_BIN_MS)
+            counts, edges = np.histogram(rr, bins=edges)
+            top = float(max(1, counts.max()))
+        x0, y0, x1, y1 = self._axes(c, w, h, [(x, str(int(x))) for x in (0, 500, 1000, 1500, 2000)],
+                                    P1_EV_RR_AXIS_MS, [(0.0, '0'), (top, f"{int(top):,}")], top * 1.1)
+        if counts is None:
+            self._note(c, 'No saved beats', x0, y0, x1, y1)
+            return
+        c.setFillColor(colors.black)
+        bw = (x1 - x0) * _TRI_BIN_MS / P1_EV_RR_AXIS_MS
+        for k, cnt in enumerate(counts):
+            if cnt > 0:
+                c.rect(x0 + k * bw, y0, max(0.3, bw), cnt / (top * 1.1) * (y1 - y0), stroke=0, fill=1)
+
+
+def _build_with_page1_frame(doc, story: list, on_page, top: float, bottom: float) -> None:
+    """doc.build(story, onFirstPage=on_page, onLaterPages=on_page) as
+    SimpleDocTemplate.build does it (page templates 'First' and 'Later', the
+    doc switching to 'Later' after page 1), except that page 1's frame runs
+    from `top` under the page's top edge to `bottom` over its bottom edge
+    (points) instead of the doc's margins: page 1 has no header line, so its
+    heading box can sit higher (the user, 2026-12-15, with a standard Holter
+    summary page: "uper vali headings and all ko thoda uper shift kr do naa
+    taaki spacing mile"). Pages 2 on keep the doc's margins."""
+    from reportlab.platypus import Frame, PageTemplate
+    from reportlab.platypus.doctemplate import BaseDocTemplate
+    doc._calc()
+    later = Frame(doc.leftMargin, doc.bottomMargin, doc.width, doc.height, id='normal')
+    first = Frame(doc.leftMargin, bottom, doc.width, doc.pagesize[1] - top - bottom, id='first')
+    doc.addPageTemplates([PageTemplate(id='First', frames=first, onPage=on_page, pagesize=doc.pagesize),
+                          PageTemplate(id='Later', frames=later, onPage=on_page, pagesize=doc.pagesize)])
+    BaseDocTemplate.build(doc, story)
+
+
+def _page1_body_fit(content: list, grow_last=None):
+    """Page 1's body (`content`, "1. RECORDING SUMMARY" to the sign-off) as
+    one flowable that fits what is left of page 1: at full size when it
+    fits, else shrunk, centred, by the least scale that fits. A KeepInFrame
+    (mode 'shrink') whose scale is found by bisection: reportlab's own
+    estimate shrank page 1 to 87% and left 9 mm unused (2026-12-15, 2026-12-10
+    10:54:52 copy). Laid out at width x scale, so the text wraps wider and
+    fixed-width tables stay centred.
+    grow_last: (build, tallest) -- when the body fits with room to spare,
+    the last item (a Table, the sign-off) is rebuilt by build(row height,
+    points) with its last row taller by that room, up to `tallest` points:
+    the signing row takes what page 1 has left (2026-12-15; its 18 mm
+    'MINROWHEIGHT' is no reportlab command, the row was ~6 mm). Never when
+    the body is shrunk."""
+    from reportlab.platypus.flowables import KeepInFrame, _listWrapOn
+
+    class _Page1Fit(KeepInFrame):
+        def wrap(self, avail_w, avail_h):
+            max_w = float(min(self.maxWidth or avail_w, avail_w))
+            max_h = float(min(self.maxHeight or avail_h, avail_h))
+            if grow_last is not None:
+                self._content[-1] = content[-1]      # every layout from the sign-off as built
+
+            def size(s):
+                w, h = _listWrapOn(self._content, s * max_w, self.canv, fakeWidth=self.fakeWidth)
+                return w / s, h / s
+            w, h = size(1.0)
+            scale = 1.0
+            if h <= max_h and grow_last is not None:
+                build, tallest = grow_last
+                row = float(content[-1]._rowHeights[-1])        # set by the layout above
+                extra = min(max_h - h - 0.5, tallest - row)
+                if extra > 0.5:
+                    self._content[-1] = build(row + extra)
+                    w, h = size(1.0)
+            if h > max_h:
+                # fits at s = h / max_h (text only gets shorter laid out
+                # wider), not at 1: the least s that fits, to 0.1%
+                lo, hi = 1.0, h / max_h
+                while hi - lo > 0.001:
+                    mid = (lo + hi) / 2.0
+                    if size(mid)[1] <= max_h:
+                        hi = mid
+                    else:
+                        lo = mid
+                scale = hi
+                w, h = size(scale)
+            self._scale = scale
+            self.width, self.height = w, h
+            return w, h
+
+    return _Page1Fit(0, 0, list(content), mode='shrink', hAlign='CENTER')
+
+
+def _page1_events_flowables(session_dir: str, beats, raw_beats, hr, longest_rr, longest_v,
+                            wallclock, navy, dark, border, background, title_colour, band) -> list:
+    """Page 1's SIGNIFICANT ECG EVENTS box (see the note above), its title in
+    its own band (no heading paragraph: page 1 has no room for one); []
+    when the recording cannot be read (the rest of page 1 is unchanged)."""
+    try:
+        cells = _page1_events_cells(session_dir, beats, raw_beats, hr, longest_rr, longest_v, wallclock)
+    except Exception as exc:
+        print(f"[HolterReport] Significant ECG events not drawn: {exc}")
+        return []
+    return [_Page1EventsPanel(cells, navy, dark, border, background, title_colour, band)]
 
 
 def _generate_hrv_summary_plots(session_dir: str) -> Optional[list]:

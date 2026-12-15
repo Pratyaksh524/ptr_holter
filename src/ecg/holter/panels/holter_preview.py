@@ -442,8 +442,11 @@ class HolterInsightPanel(QFrame):
         # duration line in one box, the header line from page 2 on, then that
         # box as a navy bar over a light strip, rounded, then the patient's
         # name in the middle of the page 2 on header line, then page 1's
-        # "Sex" label printed "Gender", then its Weight under ID#) builds every kept
-        # preview again once.
+        # "Sex" label printed "Gender", then its Weight under ID#, then the
+        # SIGNIFICANT ECG EVENTS box above the Clinical Impression, the HRV box
+        # on 2 lines and page 1's body shrunk to fit one page, then page 1
+        # starting 7 mm from the top, its boxes 180 mm wide and the sign-off's
+        # signing row taking the room left) builds every kept preview again once.
         # (The Conclusions' own changes need no bump: hrv_events.json
         # and st_tendency.json are among the files above; so are qt_dispersion_cache.json,
         # sleep_apnea_events.json and record_settings.json -- the Day / Night
@@ -451,7 +454,7 @@ class HolterInsightPanel(QFrame):
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'page1-weight-under-id-2026-12-15'
+    _REPORT_CONTENT_VERSION = 'page1-spacing-2026-12-15'
 
     def _finish_build(self):
         self._building = False
