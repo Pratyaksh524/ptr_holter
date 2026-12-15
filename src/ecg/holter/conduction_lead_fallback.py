@@ -34,13 +34,14 @@ not in the zone), the share where the P detector's own T-collision test fires
 Pan-Tompkins on the strongest of V5 / V6 / V4 / V1 / I of the block, never
 Lead II; a block with fewer than MIN_BEATS beats on either lead stays Lead II
 (fast rhythms leave none), and so does every block where Lead I is no better.
-R in that test is each lead's own R peak, within R_PEAK_SEARCH_MS of the beat
-(2026-12-15): the beat lead's peak is not the tested lead's -- read there, it
-sat 6-14 ms before Lead II's peak, on the upstroke, R read 173-766 ADC for a
-real 1131-1396, the normal P (260-530 ADC) came out 0.38-3.08 of "R", and a
-sinus rhythm with a P before every QRS on Lead II lost Lead II for 60 s
-(human recording 2026-12-14_11-13-55, 320-380 s: PR on Lead I's small P went
-118-200 ms, Sinus Bradycardia read plain Bradycardia).
+R in that test is each lead's own R peak near the beat
+(arrhythmia_detector.r_peak_on_lead, 2026-12-15): the beat lead's peak is
+not the tested lead's -- read there, it sat 6-14 ms before Lead II's peak,
+on the upstroke, R read 173-766 ADC for a real 1131-1396, the normal P
+(260-530 ADC) came out 0.38-3.08 of "R", and a sinus rhythm with a P before
+every QRS on Lead II lost Lead II for 60 s (human recording
+2026-12-14_11-13-55, 320-380 s: PR on Lead I's small P went 118-200 ms,
+Sinus Bradycardia read plain Bradycardia).
 """
 from typing import List, Optional, Sequence, Tuple
 
@@ -54,24 +55,18 @@ MIN_BEATS = 4
 II_SHARE_MIN = 0.5
 I_SHARE_MAX = 0.2
 _BEAT_LEADS = ('V5', 'V6', 'V4', 'V1', 'I')
-# The tested lead's own R peak is looked for this far each side of a beat of
-# the beat lead (the leads' peaks differ by a few ms -- 6-14 ms Lead I to
-# Lead II, 2026-12-14_11-13-55); a P wave peaks further before R (140-168 ms
-# there).
-R_PEAK_SEARCH_MS = 50.0
 
 
 def _collision_counts(x: np.ndarray, fs: float, r_idx: np.ndarray, lo: int, hi: int):
     """(eligible beats, beats where the T-collision test fires) of one lead,
     for the beats with lo <= R < hi (the beat before gives the RR). r_idx
-    comes from another lead: R is this lead's own peak, the largest
-    deflection from the pre-QRS baseline within R_PEAK_SEARCH_MS of it."""
+    comes from another lead: R is this lead's own peak near it
+    (arrhythmia_detector.r_peak_on_lead)."""
     import ecg.arrhythmia_detector as ad
     from ecg.ecg_filters import apply_dft_filter
     from .two_stage_median_baseline_filter import remove_baseline_wander_r
     ms = lambda v: int(round(v * fs / 1000.0))
     x = np.asarray(apply_dft_filter(remove_baseline_wander_r(x, fs, r_idx), fs, "0.5"), dtype=float)
-    w = ms(R_PEAK_SEARCH_MS)
     n = c = 0
     for k in range(1, len(r_idx)):
         r = int(r_idx[k])
@@ -79,8 +74,7 @@ def _collision_counts(x: np.ndarray, fs: float, r_idx: np.ndarray, lo: int, hi: 
             continue
         if (r - int(r_idx[k - 1])) * 1000.0 / fs < MIN_RR_MS:
             continue
-        near = x[r - w:r + w + 1]
-        r = r - w + int(np.argmax(np.abs(near - ad._qrs_bounds(x, r, fs)[2])))
+        r = ad.r_peak_on_lead(x, r, fs)
         base = ad._qrs_bounds(x, r, fs)[2]
         r_amp = abs(float(x[r]) - base)
         zone = x[r - ms(333.3):r - ms(70.0)]

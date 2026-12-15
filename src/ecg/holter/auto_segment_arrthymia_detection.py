@@ -915,7 +915,7 @@ def _detect_arrhythmias_uncached(
             - end_time_str: Formatted HH:MM:SS string
             - detected_rhythm: Full arrhythmia name
     """
-    from ecg.arrhythmia_detector import measure_beat
+    from ecg.arrhythmia_detector import measure_beat, r_peak_on_lead
     try:
         from ecg.pan_tompkins import pan_tompkins
     except ImportError:
@@ -1251,6 +1251,15 @@ def _detect_arrhythmias_uncached(
     # come from the strongest detection lead, but P/PR/QRS gating must not be
     # judged on (for example) V5 where the preceding T-wave can be mistaken
     # for P during a slow rhythm.
+    # Each beat is measured at Lead II's own R peak (r_peak_on_lead, within
+    # 50 ms of the best lead's beat), on each of the three signals below --
+    # the best lead's peak sits 2-48 ms from Lead II's (see R_PEAK_SEARCH_MS
+    # in arrhythmia_detector), and measured at the best lead's index Lead II's
+    # R read small, its P was rejected as a T wave and a sinus rhythm failed
+    # the sinus gate (2026-12-15; the same step wherever a best-lead beat is
+    # measured on the conduction lead: the AV block window context, the
+    # beat-by-beat AV step's PR, the Sinus Tachycardia / Bradycardia extra
+    # beats). The beat's time (_r_time_sec) stays the best lead's.
     conduction_lead_idx = lead_names.index('II') if 'II' in lead_names else best_lead_idx
     metric_cursor = 0
     metric_pad_sec = 1.0
@@ -1279,7 +1288,8 @@ def _detect_arrhythmias_uncached(
             prev_rr_ms = (all_r_peaks[metric_cursor] - all_r_peaks[metric_cursor - 1]) * 1000.0 if metric_cursor > 0 else None
             if 0 < local_peak < len(metric_signal):
                 rate_beat_metrics[metric_cursor] = measure_beat(
-                    metric_signal, local_peak, fs, strict_pr=True, prev_rr_ms=prev_rr_ms
+                    metric_signal, r_peak_on_lead(metric_signal, local_peak, fs), fs,
+                    strict_pr=True, prev_rr_ms=prev_rr_ms
                 )
                 metric = rate_beat_metrics[metric_cursor]
                 if metric and metric.get('p_peak') is not None:
@@ -1287,7 +1297,8 @@ def _detect_arrhythmias_uncached(
                 if metric:
                     metric['_r_time_sec'] = peak_sec
                 gate_metric = measure_beat(
-                    gate_signal, local_peak, fs, strict_pr=True, prev_rr_ms=prev_rr_ms
+                    gate_signal, r_peak_on_lead(gate_signal, local_peak, fs), fs,
+                    strict_pr=True, prev_rr_ms=prev_rr_ms
                 )
                 rate_gate_metrics[metric_cursor] = gate_metric
                 if gate_metric and gate_metric.get('p_peak') is not None:
@@ -1295,7 +1306,8 @@ def _detect_arrhythmias_uncached(
                 if gate_metric:
                     gate_metric['_r_time_sec'] = peak_sec
                 sinus_metric = measure_beat(
-                    sinus_signal, local_peak, fs, strict_pr=True, prev_rr_ms=prev_rr_ms,
+                    sinus_signal, r_peak_on_lead(sinus_signal, local_peak, fs), fs,
+                    strict_pr=True, prev_rr_ms=prev_rr_ms,
                     p_collision_skip_prev_qrs_ms=_SINUS_P_SKIP_PREV_QRS_MS,
                 )
                 sinus_gate_metrics[metric_cursor] = sinus_metric
@@ -2494,7 +2506,9 @@ def _detect_arrhythmias_uncached(
         conduction_signal: Lead II of the padded window read.
         qrs_peaks: every R-peak in the padded read (sample indices into
             conduction_signal) -- used so a P wave near the window's own edge
-            still finds the QRS that follows it.
+            still finds the QRS that follows it. They are the best leads'
+            beats; each is measured at Lead II's own R peak (r_peak_on_lead)
+            and keyed by the beat index given.
         core_r_peaks: the R-peaks inside this window's true bounds; only P
             waves from just before the first of these up to the last are judged.
         """
@@ -2513,7 +2527,7 @@ def _detect_arrhythmias_uncached(
             return int(round(v * fs / 1000.0))
 
         peaks = sorted(set(int(p) for p in qrs_peaks if 0 < int(p) < n) | set(core))
-        beats = {p: measure_beat(sig, p, fs) for p in peaks}
+        beats = {p: measure_beat(sig, r_peak_on_lead(sig, p, fs), fs) for p in peaks}
         if any(beats.get(p) is None for p in core):
             return None
         # Organized ventricular activity: >= 80% of QRS boundaries resolved,
@@ -7308,7 +7322,7 @@ def _detect_arrhythmias_uncached(
             for q in chunk:
                 ri = int(round((all_r_peaks[q] - r0) * fs))
                 if 0 < ri < len(xs):
-                    b = measure_beat(xs, ri, fs, strict_pr=False,
+                    b = measure_beat(xs, r_peak_on_lead(xs, ri, fs), fs, strict_pr=False,
                                      prev_rr_ms=(_rr(q) * 1000.0 if q > 0 else None))
                     if b and b.get('pr_ms') is not None:
                         _ns_pr[q] = float(b['pr_ms'])
@@ -9049,7 +9063,7 @@ def _sinus_rate_segments(reader, fs, best_lead_idx, conduction_lead_idx, total_d
     >= 3 whole-recording beats; returns [] otherwise. Pulled out of
     _detect_arrhythmias_uncached() as a pure extraction -- same
     computation, same order, same inputs, only where it lives changed."""
-    from ecg.arrhythmia_detector import measure_beat
+    from ecg.arrhythmia_detector import measure_beat, r_peak_on_lead
     try:
         from ecg.pan_tompkins import pan_tompkins
     except ImportError:
@@ -9185,7 +9199,8 @@ def _sinus_rate_segments(reader, fs, best_lead_idx, conduction_lead_idx, total_d
                 local_peak = int(round((peak_sec - m_start) * fs))
                 prev_rr_ms = (peak_sec - tachy_r_peaks[k - 1]) * 1000.0 if k > 0 else None
                 if 0 < local_peak < len(m_sig):
-                    metric = measure_beat(m_sig, local_peak, fs, strict_pr=True, prev_rr_ms=prev_rr_ms,
+                    metric = measure_beat(m_sig, r_peak_on_lead(m_sig, local_peak, fs), fs,
+                                          strict_pr=True, prev_rr_ms=prev_rr_ms,
                                           p_collision_skip_prev_qrs_ms=_SINUS_P_SKIP_PREV_QRS_MS)
                     if metric and metric.get('p_peak') is not None:
                         metric['_p_time_sec'] = m_start + float(metric['p_peak']) / float(fs)
@@ -9293,7 +9308,8 @@ def _sinus_rate_segments(reader, fs, best_lead_idx, conduction_lead_idx, total_d
                 local_peak = int(round((peak_sec - m_start) * fs))
                 prev_rr_ms = (peak_sec - brady_r_peaks[k - 1]) * 1000.0 if k > 0 else None
                 if 0 < local_peak < len(m_sig):
-                    metric = measure_beat(m_sig, local_peak, fs, strict_pr=True, prev_rr_ms=prev_rr_ms,
+                    metric = measure_beat(m_sig, r_peak_on_lead(m_sig, local_peak, fs), fs,
+                                          strict_pr=True, prev_rr_ms=prev_rr_ms,
                                           p_collision_skip_prev_qrs_ms=_SINUS_P_SKIP_PREV_QRS_MS)
                     if metric and metric.get('p_peak') is not None:
                         metric['_p_time_sec'] = m_start + float(metric['p_peak']) / float(fs)
