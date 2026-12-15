@@ -71,9 +71,9 @@ V V V V as a run instead of N N V N N V (trigeminy).
     Fibrillation, Asystole, Artifact -- not a mains 50 / 60 Hz Artifact,
     see _blocks_qrs), with fewer than
     MIN_SHAPE_LEADS usable leads, or (when not V) with no QRS bounds get
-    'Q' (not classified), and so does a spike: narrower than MIN_QRS_MS,
-    unlike the dominant beat, splitting one normal cycle in two (an
-    artifact, not a beat). Everything else not V is 'N'.
+    'Q' (not classified), and so does an artifact taken for a beat: too
+    narrow for a PVC (< MIN_PVC_QRS_MS), unlike the dominant beat, splitting
+    one normal cycle in two. Everything else not V is 'N'.
   - Beats inside an auto Unidentified segment (NORMAL_ONLY_SEGMENTS) are
     judged one by one but can only be 'N' -- QRS bounds measured and the
     shape like the dominant beat (>= SHAPE_SAME_CORR) -- else 'Q'; never
@@ -131,7 +131,6 @@ WIDE_QRS_MS = 110.0
 SHAPE_SAME_CORR = 0.80
 VERY_DIFFERENT_CORR = 0.50
 MIN_PVC_QRS_MS = 90.0
-MIN_QRS_MS = 60.0                # narrower than any QRS
 SPLIT_RR_FRACTION = 0.10         # this beat's RR + the next one's within this of the normal RR: it split one cycle
 RETRY_SHIFTS_SEC = (-0.05, 0.05, -0.10, 0.10)
 TEMPLATE_UPDATE_CORR = 0.90
@@ -1923,7 +1922,7 @@ def _detect_uncached(reader, segments) -> List[Dict[str, Any]]:
         run = []
         prev_label = 'N'
         last_judged = 'N'
-        if qrs < MIN_QRS_MS and v_corr < VERY_DIFFERENT_CORR:
+        if qrs < MIN_PVC_QRS_MS and v_corr < VERY_DIFFERENT_CORR:
             spikes.append((len(out) - 1, normal_rr))
         # normal beat: running RR and template
         if rr is not None and (normal_rr is None or NORMAL_RR_MIN_FRACTION * normal_rr <= rr <= NORMAL_RR_MAX_FRACTION * normal_rr):
@@ -2096,16 +2095,21 @@ def _detect_uncached(reader, segments) -> List[Dict[str, Any]]:
                 and corrs[i + 1] is not None and corrs[i + 1] >= SHAPE_SAME_CORR):
             continue
         out[i]['label'] = 'N'
-    # Not a beat: an N "beat" narrower than any QRS (< MIN_QRS_MS), unlike
+    # Not a beat: an N "beat" too narrow for a PVC (< MIN_PVC_QRS_MS), unlike
     # the dominant beat (< VERY_DIFFERENT_CORR), that splits one normal cycle
     # in two (its RR + the next beat's = the normal RR, within
-    # SPLIT_RR_FRACTION) is a step / spike artifact Pan-Tompkins took. As N
-    # it made the next real beat "early": an electrode artifact 704 ms into
-    # a 1000 ms cycle (QRS 26 ms, similarity 0.06) and the sinus beat 294 ms
-    # after it read PAC (2026-10-30_12-01-08 at 160.35 s; 2026-11-16_14-56-18
-    # at 383.0 s). It is 'Q' (and _classify_pacs restarts after a Q). Over
-    # all recordings 10 such beats, every one a baseline step; MIT-BIH 1,
-    # INCART 0; no PVC or PAC count changed except those two false PACs.
+    # SPLIT_RR_FRACTION) is an artifact Pan-Tompkins took: a beat from above
+    # the ventricles has the dominant QRS shape, a narrow beat unlike it is
+    # none, and the sinus rhythm going on as if it were not there says no
+    # beat reset it. As N it made the next real beat "early": an electrode
+    # artifact 704 ms into a 1000 ms cycle (QRS 26 ms, similarity 0.06) and
+    # the sinus beat 294 ms after it read PAC (2026-10-30_12-01-08 at
+    # 160.35 s; 2026-11-16_14-56-18 at 383.0 s). It is 'Q' (and
+    # _classify_pacs restarts after a Q). The limit was "narrower than any
+    # QRS" (60 ms) until 2026-12-15: a motion-noise burst on I / II / aVL
+    # (human recording 2026-12-14_11-13-55, 4196.95 s) measured QRS 62 ms,
+    # similarity 0.26, 704 + 268 ms of a 926 ms cycle, stayed N, and the
+    # sinus beat after it read PAC ("224 bpm" in the report).
     for i, nrr in spikes:
         if out[i]['label'] != 'N' or nrr is None or i + 1 >= len(out):
             continue

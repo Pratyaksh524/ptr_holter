@@ -466,6 +466,25 @@ _asystole_async_jobs: Dict[str, Dict[str, Any]] = {}
 # Minimum sustained flatline duration to call it Asystole rather than a
 # brief dropout/artifact blip.
 _ASYSTOLE_MIN_SEC = 3.0
+# The Asystole call is made on these leads (the ones the device sends; III,
+# aVR, aVL and aVF are computed from I and II -- ecg/serial/packet_parser.py
+# -- and add no view of their own).
+_ASYSTOLE_LEADS = ('I', 'II', 'V1', 'V2', 'V3', 'V4', 'V5', 'V6')
+# At every moment of the flat stretch at least this many of them must be
+# readable (not off -- lead_off_detection.off_samples): a flatline is
+# confirmed on a second lead (AHA / ACLS), as one lead can be flat from a
+# loose electrode or a gain fault.
+_ASYSTOLE_MIN_READABLE_LEADS = 2
+# A QRS on a lead: its 5-30 Hz band amplitude at this share of the lead's own
+# QRS height (99.5th percentile of that amplitude in the 60 s on each side).
+# Measured on the 163 flat runs >= 3 s with 2 or more readable leads, of 315
+# recordings (device, MIT-BIH, INCART), the highest readable lead of each
+# run: 0.33 or less on 132, 0.8 or more on 31, none between (1.06: V4-V6's
+# QRS every 0.70 s at 1514-1516 s on 2026-12-14_11-13-55).
+_ASYSTOLE_QRS_SHARE = 0.5
+# A QRS shows on several leads at once: two readable leads within this of
+# each other count as one; one lead alone (a blip on that lead) does not.
+_ASYSTOLE_QRS_COINCIDE_SEC = 0.05
 _PVC_SAME_BEAT_SEC = 0.15   # a PVC-detector beat this close to an R peak is that beat (_is_pvc)
 # A 10 s window with this many pacing spikes that made a beat (ventricular
 # capture or atrial pacing, ectopic_beats_detector.find_pacing_spikes) or more
@@ -531,7 +550,9 @@ def _asystole_time_strs(reader, s_sec: float, e_sec: float):
 def _detect_asystole_uncached(reader) -> List[Dict[str, Any]]:
     """Standalone flatline scan -- see the banner comment above this
     section for why this is deliberately independent of
-    _detect_arrhythmias_uncached()."""
+    _detect_arrhythmias_uncached(). A flat run of the best lead is only a
+    candidate; it is Asystole when no readable lead shows a QRS in it
+    (_no_qrs_on_readable_leads below)."""
     fs = getattr(reader, 'fs', 500)
     if fs is None or fs <= 0:
         fs = 500
@@ -657,57 +678,79 @@ def _detect_asystole_uncached(reader) -> List[Dict[str, Any]]:
     # on the core, not the refined edges. The refinement only looks at
     # best_lead_idx, so it can pull in the first 0.2 s where the signal is
     # back -- seen: lead II 129 counts (under its 165 limit) at 787.0-787.2 s
-    # while the other 11 leads were already at 750-2100 counts. That partial
-    # last block then failed on every lead and dropped a 130 s flatline
-    # (658-787 s, ptp 0 on all 12 leads) as 0/12 flat.
+    # while the other 11 leads were already at 750-2100 counts. Judged with
+    # that partial last block, a 130 s flatline (658-787 s) was dropped by
+    # the all-leads check of that time.
     runs = [
         ((_refine_run_start(s, e - fine_step), _refine_run_end(e, s + fine_step)), (s, e))
         for s, e in runs
     ]
 
-    # The flatline must be on most leads, not only on best_lead_idx: a
-    # loose / detached electrode flattens just the leads it feeds while the
-    # heart keeps beating on the rest. Seen on a human recording: V4 flat
-    # for 4.2 s (270.8-275.0 s) after its electrode lost contact, normal
-    # P-QRS-T on the other 11 leads -- called Asystole. Each lead is judged
-    # with the same 1 s block test, against its own 90th-percentile block
-    # amplitude in the 60 s around the run (75th over 30 s was too low
-    # where the run sits among other pauses -- seen: 15 bpm with 3 s pauses,
-    # most 1 s blocks around the run flat themselves). Measured: every
-    # Asystole run on the test recordings was flat on 9-12 of 12 leads; the
-    # electrode one on 1 of 12.
+    # Clinical Asystole is no QRS on any lead, not a flat best_lead_idx: a
+    # loose / detached electrode, or a lead stuck at the ADC limit, flattens
+    # just the leads it feeds while the heart keeps beating on the rest.
+    # Seen: V4 flat for 4.2 s (270.8-275.0 s) after its electrode lost
+    # contact, normal P-QRS-T on the other 11 leads; and on
+    # 2026-12-14_11-13-55, I, II and V1 at the ADC bottom (0-6 counts)
+    # 1513.4-1516.4 s after a motion artifact, while V2-V6 showed a QRS every
+    # 0.70 s (1513.61 s on). The rule before (2026-12-15) was "flat on 6 of
+    # the 12 leads" and called that one Asystole: I, II, V1 and the four
+    # leads computed from I and II made 7. So the call is made on
+    # _ASYSTOLE_LEADS only, a lead that is off (held identical samples, or at
+    # the ADC limit -- lead_off_detection.off_samples) does not count, at
+    # least _ASYSTOLE_MIN_READABLE_LEADS must be readable at every moment of
+    # the core, and no QRS (_ASYSTOLE_QRS_SHARE of the lead's own QRS height)
+    # on two readable leads within _ASYSTOLE_QRS_COINCIDE_SEC. All leads off
+    # is not Asystole: nothing is known about the heart then, and the Full
+    # Disclosure shows "Lead off" (lead_off_detection.py). The QRS height
+    # comes from the 60 s on each side of the run (75th percentile over 30 s
+    # was too low where the run sits among other pauses -- seen: 15 bpm with
+    # 3 s pauses).
     asystole_context_sec = 60.0
+    asystole_lead_idx = [lead_names.index(n) for n in _ASYSTOLE_LEADS if n in lead_names]
 
-    def _flat_on_most_leads(start_sec, end_sec):
+    def _no_qrs_on_readable_leads(start_sec, end_sec):
+        from scipy.signal import butter, sosfiltfilt
+        from .lead_off_detection import off_samples
         c0 = max(0.0, start_sec - asystole_context_sec)
         c1 = min(total_duration, end_sec + asystole_context_sec)
         data = reader.read_range(c0, c1)
-        if data is None or data.shape[0] == 0:
-            return True
-        i0, i1 = int(round((start_sec - c0) * fs)), int(round((end_sec - c0) * fs))
-        flat_leads = 0
-        for li in range(data.shape[0]):
+        if data is None or data.shape[0] == 0 or data.shape[1] == 0:
+            return False
+        i0 = max(0, int(round((start_sec - c0) * fs)))
+        i1 = min(data.shape[1], int(round((end_sec - c0) * fs)))
+        if i1 <= i0:
+            return False
+        idx = [li for li in asystole_lead_idx if li < data.shape[0]] or list(range(data.shape[0]))
+        sos = butter(2, [5.0, 30.0], btype='bandpass', fs=fs, output='sos')
+        readable_count = np.zeros(i1 - i0, dtype=int)
+        hits = []
+        for li in idx:
             x = np.asarray(data[li], dtype=float)
-            ref = [float(np.ptp(x[b:b + block_samples]))
-                   for b in range(0, x.size - block_samples + 1, block_samples)]
-            if not ref:
+            readable = ~off_samples(data[li], fs)
+            band = np.abs(sosfiltfilt(sos, x))
+            outside = np.concatenate((band[:i0][readable[:i0]], band[i1:][readable[i1:]]))
+            if outside.size < 2 * fs:
+                continue  # too little of this lead around the run to know its QRS
+            height = float(np.percentile(outside, 99.5))
+            if height <= 0:
                 continue
-            lead_ref = float(np.percentile(ref, 90))
-            ptp_limit = max(1.0, 0.08 * lead_ref)
-            std_limit = max(1.0, 0.04 * lead_ref)
-            run = x[i0:i1]
-            blocks = [run[b:b + block_samples] for b in range(0, run.size, block_samples)]
-            blocks = [blk for blk in blocks if blk.size >= block_samples * 0.5]
-            if blocks and all(float(np.ptp(blk)) < ptp_limit and float(np.std(blk)) < std_limit
-                              for blk in blocks):
-                flat_leads += 1
-        return flat_leads * 2 >= data.shape[0]
+            readable_count += readable[i0:i1]
+            hits.append((band[i0:i1] >= _ASYSTOLE_QRS_SHARE * height) & readable[i0:i1])
+        if int(readable_count.min()) < _ASYSTOLE_MIN_READABLE_LEADS:
+            return False
+        w = max(1, int(round(_ASYSTOLE_QRS_COINCIDE_SEC * fs)))
+        kernel = np.ones(2 * w + 1)
+        votes = np.zeros(i1 - i0, dtype=int)
+        for h in hits:
+            votes += np.convolve(h.astype(float), kernel, mode='same') > 0
+        return int(votes.max()) < 2
 
     segments = []
     for (start_sec, end_sec), (core_start, core_end) in runs:
         if end_sec - start_sec < _ASYSTOLE_MIN_SEC:
             continue
-        if not _flat_on_most_leads(core_start, core_end):
+        if not _no_qrs_on_readable_leads(core_start, core_end):
             continue
         s_str, e_str = _asystole_time_strs(reader, start_sec, end_sec)
         segments.append({
