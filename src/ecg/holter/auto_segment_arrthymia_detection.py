@@ -2780,9 +2780,15 @@ def _detect_arrhythmias_uncached(
         # PR is measured between the two sharpest landmarks, P peak and R
         # peak, then shifted by this window's typical P-onset-to-P-peak and
         # Q-onset-to-R-peak distances. Each beat's own measured Q onset moves
-        # by ~20 ms from beat to beat, which alone would read as a changing
+        # by a few ms from beat to beat, which alone would read as a changing
         # PR and break the fixed-PR (Mobitz II) / lengthening-PR (Mobitz I)
-        # comparisons below.
+        # comparisons below. (Until 2026-12-16 it moved by ~20 ms: a small q
+        # wave's trough was read as the onset on some beats -- see
+        # QRS_NOTCH_MS in arrhythmia_detector -- so this median flipped
+        # between 16 and 32 ms from window to window and the same beats read
+        # PR ~178 ms in one window and ~200 ms in the next: two false
+        # First-degree AV Blocks on 2026-12-14_11-13-55, 11:27:35 and
+        # 11:45:30, PR 200-206 ms measured against ~186 ms real.)
         q_to_r = int(np.median([
             p - int(beats[p]['q_onset']) for p in core
             if beats[p].get('qrs_bounds_resolved') and beats[p].get('q_onset') is not None
@@ -6284,7 +6290,22 @@ def _detect_arrhythmias_uncached(
     # uncovered time before it, against its first 10 s -- seen: Flutter 3:1
     # (100 bpm) then 2:1 (150 bpm) then 5:1, only the 5:1 part found by the
     # window rule, the 10 s of 3:1 / 2:1 before it left as plain Tachycardia.
+    # The sinus gate's own rate labels (_FLUTTER_CONT_RATE_LABELS) do not
+    # stop it: the beat-by-beat test above is run through them, and where
+    # the Flutter then runs they are trimmed (_suppress_sinus_rate_overlap,
+    # the same "a morphological rhythm outranks a rate segment" rule as at
+    # the window stage). The sinus gate judges one P in front of one QRS
+    # and cannot tell an F wave from a P: in 2:1 / 3:1 Flutter the F wave
+    # before each QRS is a "P" with a constant PR (~128 ms), so those beats
+    # pass the gate, and their abnormal P axis makes them Atrial
+    # Tachycardia. Seen 2026-12-16 (2026-11-02 18:24:52, Flutter 3:1 -> 2:1
+    # -> 5:1): the window rule found the 5:1 part, 18:25:02 on; the 3:1 /
+    # 2:1 beats before it (0.58-12.17 s) were Atrial Tachycardia, which the
+    # backward continuation could not pass, so the Flutter began at 12.17 s
+    # instead of 0.58 s (7 simulator recordings; the same beats had failed
+    # the gate before P_END_BEFORE_QRS_MS and were simply uncovered).
     _FLUTTER_CONT_MIN_BEATS = 3
+    _FLUTTER_CONT_RATE_LABELS = ('Sinus Tachycardia', 'Sinus Bradycardia', _AT_LABEL)
 
     def _extend_atrial_flutter_end(region, limit_sec, backward=False):
         if backward:
@@ -6380,13 +6401,17 @@ def _detect_arrhythmias_uncached(
             return None
         return passed[-1]
 
+    _flutter_grown = []
     for region in final_segments:
         if region['label'] != 'Atrial Flutter':
             continue
+        # the segments that bound the continuation: every label except the
+        # sinus gate's rate labels (comment above)
+        _others = [o for o in final_segments
+                   if o is not region and o['label'] not in _FLUTTER_CONT_RATE_LABELS]
         try:
-            # up to the next segment of any label (or the recording end)
-            limit_sec = min([o['start_sec'] for o in final_segments
-                             if o is not region and o['end_sec'] > region['end_sec']]
+            # up to the next such segment (or the recording end)
+            limit_sec = min([o['start_sec'] for o in _others if o['end_sec'] > region['end_sec']]
                             + [total_duration])
             new_end = None
             if limit_sec > region['end_sec'] + 0.5:
@@ -6394,12 +6419,12 @@ def _detect_arrhythmias_uncached(
             if new_end is not None and new_end > region['end_sec']:
                 region['end_sec'] = float(new_end)
                 _, region['end_time_str'] = make_time_strs(region['start_sec'], region['end_sec'])
+                _flutter_grown.append(region)
         except Exception as e:
             print(f"[Auto Arrhythmia Detect] Atrial Flutter continuation error: {e}")
         try:
-            # back to the previous segment of any label (or the recording start)
-            start_limit = max([o['end_sec'] for o in final_segments
-                               if o is not region and o['start_sec'] < region['start_sec']]
+            # back to the previous such segment (or the recording start)
+            start_limit = max([o['end_sec'] for o in _others if o['start_sec'] < region['start_sec']]
                               + [0.0])
             if start_limit >= region['start_sec'] - 0.5:
                 continue
@@ -6407,8 +6432,23 @@ def _detect_arrhythmias_uncached(
             if new_start is not None and new_start < region['start_sec']:
                 region['start_sec'] = float(new_start)
                 region['start_time_str'], _ = make_time_strs(region['start_sec'], region['end_sec'])
+                if region not in _flutter_grown:
+                    _flutter_grown.append(region)
         except Exception as e:
             print(f"[Auto Arrhythmia Detect] Atrial Flutter backward continuation error: {e}")
+    # A rate segment the grown Flutter now overlaps is trimmed to the time
+    # outside it (dropped when < 1 s is left); every other segment, and
+    # every rate segment the Flutter does not touch, is as it was.
+    if _flutter_grown:
+        _overlapped = [
+            s for s in final_segments
+            if s['label'] in _FLUTTER_CONT_RATE_LABELS
+            and any(s['start_sec'] < g['end_sec'] and s['end_sec'] > g['start_sec'] for g in _flutter_grown)
+        ]
+        if _overlapped:
+            _kept = [s for s in final_segments if not any(s is o for o in _overlapped)]
+            _kept.extend(_suppress_sinus_rate_overlap(_overlapped, _flutter_grown, make_time_strs))
+            final_segments = sorted(_kept, key=lambda x: x['start_sec'])
 
     # Ventricular Fibrillation in time no segment covers. The VFib rule
     # (_is_vfib_window) votes on the beats Pan-Tompkins finds in a 10 s

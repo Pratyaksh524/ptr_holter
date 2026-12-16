@@ -279,7 +279,17 @@ def _savgol_cubic_span(signal: np.ndarray, window: int, lo: int, hi: int) -> np.
     return convolve1d(x, _savgol_cubic_coeffs(window), mode="constant")[half:half + hi - lo]
 
 
+# _qrs_bounds onset search: a quiet point with steep slopes of opposite sign
+# within this reach on both sides is the bottom of a notch (a small Q wave's
+# trough), not the QRS onset -- see the comment in the function.
+QRS_NOTCH_MS = 8.0
+
+
 def _qrs_bounds(signal: np.ndarray, r_idx: int, fs: float) -> Tuple[int, int, float, bool]:
+    """QRS onset, J point, pre-QRS baseline and whether both boundaries were
+    found as real quiet points (not the +-80 ms search edge). The onset is
+    the first quiet point before R that is not a notch bottom
+    (QRS_NOTCH_MS); the J point the first quiet point after R."""
     if signal.size == 0:
         return 0, 0, 0.0, False
     qrs_left = max(0, r_idx - _ms_to_samples(80, fs))
@@ -321,10 +331,45 @@ def _qrs_bounds(signal: np.ndarray, r_idx: int, fs: float) -> Tuple[int, int, fl
     # point anywhere nearby, so both loops fall through and q_onset/j_point
     # silently default to qrs_left/qrs_right -- producing a fake, perfectly
     # uniform ~160ms "QRS" on every beat instead of signalling "undetermined".
+    #
+    # The onset search skips a quiet point that is the bottom of a notch --
+    # a small Q wave's trough (or the notch of an RSR'): the slope there is
+    # ~0 and a Q under 15% of the QRS height is inside the baseline band,
+    # so the search stopped at the trough and the q wave was left out of
+    # the QRS, on some beats and not others (the trough's one or two samples
+    # pass the slope threshold or just miss it). Seen 2026-12-16 on a human
+    # recording (2026-12-14_11-13-55, Lead II, q wave 7-16% of the QRS,
+    # trough at R - 26 ms, real onset at R - 44 ms): the onset read -26 on
+    # 19 of 56 beats and -42..-48 on the rest, so the AV-block window rule's
+    # typical Q-onset-to-R distance flipped between 16 and 32 ms from one
+    # window to the next and the same beats read PR ~178 ms in one window
+    # and ~200 ms in the next -- two false First-degree AV Blocks. A notch
+    # bottom has steep slopes of opposite sign on its two sides, within
+    # QRS_NOTCH_MS; a real onset has the flat PR segment on its outer side.
+    # Measured (first 300 s, onset vs neurokit2 dwt): 11-13-55 -30 -> -46
+    # ms (ref -44), mit_228 -52 -> -70 (ref -68), 10-58-27 -32 -> -48 (ref
+    # -40), incart_I41 -54 -> -70 (ref -62), mit_100 -52 -> -56 (ref -48);
+    # incart_I17 / mit_118 / mit_214 / incart_I05 within 0-6 ms of before.
+    # The J-point search is unchanged: the same rule there walked past the
+    # J point into the ST segment and read the QRS 14-28 ms wider than the
+    # reference on 5 of 11 recordings.
+    notch_reach = max(2, _ms_to_samples(QRS_NOTCH_MS, fs))
+
+    def _notch_bottom(idx):
+        for a in range(1, notch_reach + 1):
+            lo, hi = idx - a - off, idx + a - off
+            if lo < 0 or hi >= slopes.size:
+                return False
+            if (abs(slopes[lo]) > slope_threshold and abs(slopes[hi]) > slope_threshold
+                    and slopes[lo] * slopes[hi] < 0):
+                return True
+        return False
+
     q_onset = qrs_left
     q_resolved = False
     for idx in range(r_idx, qrs_left - 1, -1):
-        if abs(slopes[idx - off]) <= slope_threshold and abs(smoothed[idx - off] - baseline) <= baseline_threshold:
+        if abs(slopes[idx - off]) <= slope_threshold and abs(smoothed[idx - off] - baseline) <= baseline_threshold \
+                and not _notch_bottom(idx):
             q_onset = idx
             q_resolved = True
             break
