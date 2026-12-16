@@ -23,7 +23,7 @@ Screens:
  16. HolterReportTablePanel   - Hour-by-hour report table
  17. HolterUtilitiesPanel     - UTILITIES tab, right of HRV: QT Dispersion (to come) / Sleep Apnea screening
  18. HolterMainWindow         - Orchestrates all panels in tabbed layout
- 19. HolterEditPreviewPanel   - EDIT PREVIEW tab, left of PREVIEW (what it holds: to come)
+ 19. HolterEditPreviewPanel   - EDIT PREVIEW tab, left of PREVIEW: the report pages to print, export / print
 """
 
 import os
@@ -2201,8 +2201,10 @@ class HolterMainWindow(QDialog):
         # it's just not offered as something the user clicks into from here.
         self._tabs.tabBar().setTabVisible(_recordings_tab_idx, False)
 
-        # Edit Preview: the tab left of PREVIEW (2026-12-15, the user); what it
-        # holds is to come (panels/holter_edit_preview.py)
+        # Edit Preview: the tab left of PREVIEW (2026-12-15, the user): which
+        # report pages to print, with export / print buttons and the
+        # PREVIEW tab's pages (panels/holter_edit_preview.py; wired to the
+        # PREVIEW panel below)
         self._edit_preview_panel = HolterEditPreviewPanel()
         self._edit_preview_panel.set_session_dir(self.session_dir)
         self._tabs.addTab(self._edit_preview_panel, _make_icon("EDIT PREVIEW"), "EDIT PREVIEW")
@@ -2215,6 +2217,11 @@ class HolterMainWindow(QDialog):
         self._insight_panel = HolterInsightPanel()
         self._insight_panel.update_text(self.patient_info, self._summary)
         self._insight_panel.preview_requested.connect(self._build_report_preview)
+        # EDIT PREVIEW shows this panel's PDF and asks it for a new one
+        self._insight_panel.pdf_shown.connect(self._edit_preview_panel.set_pdf)
+        self._insight_panel.preview_requested.connect(self._edit_preview_panel.preview_building)
+        self._insight_panel.preview_error.connect(self._edit_preview_panel.preview_failed)
+        self._edit_preview_panel.preview_needed.connect(self._edit_preview_wants_pdf)
         self._insight_panel.set_session_dir(self.session_dir)
         scroll_insight.setWidget(self._insight_panel)
         self._tabs.addTab(scroll_insight, _make_icon("PREVIEW"), "PREVIEW")
@@ -2732,6 +2739,8 @@ class HolterMainWindow(QDialog):
         if hasattr(self, '_insight_panel'):
             self._insight_panel.update_text(self.patient_info, self._summary)
             self._insight_panel.set_session_dir(self.session_dir)
+        if hasattr(self, '_edit_preview_panel'):
+            self._edit_preview_panel.set_session_dir(self.session_dir)
         if hasattr(self, '_overview_panel'):
             self._overview_panel.update_summary(self._summary)
         if hasattr(self, '_expert_panel'):
@@ -2993,6 +3002,20 @@ class HolterMainWindow(QDialog):
         worker.finished.connect(worker.deleteLater)
         self._preview_worker = worker
         worker.start()
+
+    def _edit_preview_wants_pdf(self, force: bool = False):
+        """EDIT PREVIEW shows the PREVIEW tab's PDF: PREVIEW builds it again
+        when it is out of date (force: the ticks just changed), else the one
+        it shows is handed over."""
+        panel = getattr(self, '_insight_panel', None)
+        edit = getattr(self, '_edit_preview_panel', None)
+        if panel is None or edit is None or not self.session_dir:
+            return
+        panel.refresh(force=force)
+        if panel.is_building():
+            edit.preview_building()
+        elif panel.current_pdf():
+            edit.set_pdf(panel.current_pdf())
 
     def _generate_report(self):
         from PyQt5.QtCore import QThread, pyqtSignal

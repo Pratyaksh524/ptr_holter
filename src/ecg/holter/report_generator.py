@@ -287,8 +287,9 @@ def generate_holter_report(session_dir: str,
                             summary: dict,
                             settings_manager=None) -> str:
     """
-    Main entry point. Generates holter_report.pdf in session_dir.
-    Returns path to generated PDF.
+    Main entry point. Generates holter_report.pdf in session_dir, with the
+    sections ticked in EDIT PREVIEW (load_report_sections; ValueError when
+    none is). Returns path to generated PDF.
     """
     try:
         from reportlab.lib.pagesizes import A4, landscape
@@ -310,6 +311,11 @@ def generate_holter_report(session_dir: str,
         # Fallback: text report
         _generate_text_report(session_dir, patient_info, summary, output_path.replace('.pdf', '.txt'))
         return output_path.replace('.pdf', '.txt')
+
+    # Nothing ticked in EDIT PREVIEW: say so (the text report below is
+    # for a PDF that failed)
+    if not load_report_sections(session_dir):
+        raise ValueError(NO_REPORT_SECTIONS_MSG)
 
     try:
         with _PDF_BUILD_LOCK:
@@ -352,6 +358,99 @@ def generate_holter_report_preview(session_dir: str,
     with _PDF_BUILD_LOCK:
         return _generate_pdf_report(session_dir, patient_info, summary,
                                     output_path, settings_manager)
+
+
+# -- The report pages the user picks (EDIT PREVIEW tab, 2026-12-15) -----------
+# The user, with a standard Holter's "Print Options" list: "ab edit preview me
+# ese hi similar options chaiye mujhe, mere report options k according ...
+# taaki user konsa page generate krna h vo choose kr sake, ya direct export an
+# all". The report's sections in report order -- (key, name, what it holds);
+# the name is EDIT PREVIEW's tick box and the section's bookmark in the PDF.
+# Every section starts on a new page. The ticks are kept per recording
+# (REPORT_SECTIONS_FILE) and both the PREVIEW and Generate Report / PRINT
+# build only the ticked sections (_generate_pdf_report).
+REPORT_SECTIONS = (
+    ('summary', 'Summary Page',
+     'Page 1: recording summary, significant ECG events, clinical impression, sign-off'),
+    ('statistics', 'Holter Statistics Overview',
+     'Hourly heart rate chart, VE / SVE overview and the hourly table'),
+    ('st', 'ST Analysis', 'ST / T trends, ST event list, T wave and the ST / T conclusion'),
+    ('hrv_summary', 'HRV Summary Report',
+     'HRV time / frequency domain charts, Lorenz plot, RR histogram and the HRV conclusion'),
+    ('hrv_time', 'HRV Time Domain Report', 'HRV time domain table'),
+    ('hrv_freq', 'HRV Frequency Domain Report', 'HRV frequency domain table'),
+    ('numerical', 'Numerical Summary Table', 'Arrhythmia summary and the event timeline'),
+    ('hrv_qt', 'HRV and QT / QTc Analysis',
+     'HRV table, ECG interval statistics, QRS axis and R-on-T PVC'),
+    ('qt_report', 'QT Report',
+     'QT / QTc / QTd / QTcd histograms and the hourly table (when QT dispersion was measured)'),
+    ('sleep_apnea', 'Sleep Apnea Report', 'Sleep apnea screening (when the recording is analysed)'),
+    ('strips', 'ECG Strips', 'Strips added in Full Disclosure and the auto strips'),
+    ('full_disclosure', 'Full Disclosure', 'Every minute of the recording, 30 minutes per page'),
+)
+# In the recording folder: {"off": [keys]} -- the sections NOT ticked, so a
+# section added later is printed until it is unticked. No file: everything.
+REPORT_SECTIONS_FILE = 'report_sections.json'
+NO_REPORT_SECTIONS_MSG = "No report pages are selected. Tick them in EDIT PREVIEW."
+
+
+def load_report_sections(session_dir: str) -> set:
+    """Keys (REPORT_SECTIONS) of the sections this recording's report
+    prints: all but those unticked in EDIT PREVIEW. Every section when the
+    file is missing or can't be read."""
+    every = {k for k, _, _ in REPORT_SECTIONS}
+    try:
+        with open(os.path.join(session_dir, REPORT_SECTIONS_FILE), 'r', encoding='utf-8') as f:
+            off = json.load(f).get('off')
+    except (OSError, ValueError, TypeError, AttributeError):
+        return every
+    if not isinstance(off, list):
+        return every
+    return every - {str(k) for k in off}
+
+
+def save_report_sections(session_dir: str, keys) -> None:
+    """Keep EDIT PREVIEW's ticks (`keys`, the sections to print) with the
+    recording. Raises OSError when the folder can't be written."""
+    keys = set(keys)
+    off = [k for k, _, _ in REPORT_SECTIONS if k not in keys]
+    path = os.path.join(session_dir, REPORT_SECTIONS_FILE)
+    with open(path + '.tmp', 'w', encoding='utf-8') as f:
+        json.dump({'off': off}, f)
+    os.replace(path + '.tmp', path)
+
+
+def _report_sections_story(doc, story: list, starts: list, keep: set) -> list:
+    """The story of the ticked sections only. `starts`: (key, index in
+    `story`) where each section begins, in story order, the first at 0; a
+    section runs to the next one's start. Leading page breaks are dropped
+    (without the Summary Page the next section's page break would leave
+    page 1 blank). The first flowable each kept section draws gets a PDF
+    bookmark with the section's REPORT_SECTIONS name, on its page
+    (doc.afterFlowable) -- EDIT PREVIEW reads them back for the pages of each
+    section and the section of a page."""
+    from reportlab.platypus import PageBreak
+    names = {k: n for k, n, _ in REPORT_SECTIONS}
+    ends = [i for _, i in starts[1:]] + [len(story)]
+    out, firsts = [], {}
+    for (key, start), end in zip(starts, ends):
+        if key not in keep:
+            continue
+        part = story[start:end]
+        first = next((f for f in part if not isinstance(f, PageBreak)), None)
+        if first is not None:
+            firsts[id(first)] = key
+        out.extend(part)
+    while out and isinstance(out[0], PageBreak):
+        out.pop(0)
+
+    def _bookmark(flowable):
+        key = firsts.pop(id(flowable), None)
+        if key is not None:
+            doc.canv.bookmarkPage(key)
+            doc.canv.addOutlineEntry(names[key], key, level=0)
+    doc.afterFlowable = _bookmark
+    return out
 
 
 _NSR_CONFIRM_READERS: Dict[str, object] = {}
@@ -1907,6 +2006,14 @@ def _page_chrome_patient_name(canvas, name: str, x_center: float, x_left: float,
 
 
 def _generate_pdf_report(session_dir, patient_info, summary, output_path, settings_manager):
+    # The sections ticked in EDIT PREVIEW (REPORT_SECTIONS): the story is
+    # cut where each one starts (_section) and only those are built
+    # (_report_sections_story); the QT, Sleep Apnea, ECG Strips and Full
+    # Disclosure pages are not even worked out when unticked
+    _sections_on = load_report_sections(session_dir)
+    if not _sections_on:
+        raise ValueError(NO_REPORT_SECTIONS_MSG)
+    _summary_on = 'summary' in _sections_on
     # HRV from the NN intervals (panels.holter_hrv), as the HRV tab / OVERVIEW / REPLAY
     summary = _with_nn_hrv(session_dir, summary)
     from reportlab.lib.pagesizes import A4
@@ -1953,12 +2060,14 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         COMPREHENSIVE ANALYSIS" and "CONFIDENTIAL CLINICAL REPORT" until
         2026-12-15) and the patient's name between them
         (_page_chrome_patient_name). Page 1 has none: its heading box and
-        details carry them (_page1_heading_band, _page1_details_block). The
-        footer on every page."""
+        details carry them (_page1_heading_band, _page1_details_block) --
+        unless the Summary Page is unticked in EDIT PREVIEW, then page 1 is
+        another section's and has the header line too. The footer on every
+        page."""
         canvas.saveState()
         canvas.setStrokeColor(BORDER)
         canvas.setLineWidth(0.5)
-        if canvas.getPageNumber() > 1:
+        if canvas.getPageNumber() > 1 or not _summary_on:
             canvas.line(15*mm, PAGE_H - 11*mm, PAGE_W - 15*mm, PAGE_H - 11*mm)
             left_w, right_w = _page_chrome_recording_start(canvas, _rec_start_dt, 15*mm, PAGE_W - 15*mm,
                                                            PAGE_H - 8*mm, NAVY)
@@ -1998,6 +2107,11 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                                   fontSize=7.5, leading=10, textColor=colors.HexColor('#607080'))
 
     story = []
+    # (REPORT_SECTIONS key, index in story) where each section starts
+    _section_starts = [('summary', 0)]
+
+    def _section(key):
+        _section_starts.append((key, len(story)))
 
     #    PAGE 1: FINAL SUMMARY
     # Duration, name and start time: also the conclusion's and the HRV
@@ -2784,6 +2898,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
 
     # Start the detailed statistics and numerical summary on page 2 while
     # keeping the confirmation/signature block attached to page 1.
+    _section('statistics')
     story.append(PageBreak())
 
     # Compact Holter statistics overview, based on the supplied reference
@@ -3072,6 +3187,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     # -------------------------------------------------------------------------
     # PAGE 3: ST ANALYSIS
     # -------------------------------------------------------------------------
+    _section('st')
     story.append(PageBreak())
     story.append(Paragraph("ST ANALYSIS", title_style))
     story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=4*mm))
@@ -3253,6 +3369,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     # and the RR histogram (_generate_hrv_summary_plots), and under them the
     # Conclusion the doctor wrote in the HRV tab (holter_hrv.hrv_events.json)
     # -------------------------------------------------------------------------
+    _section('hrv_summary')
     story.append(PageBreak())
     story.append(Paragraph("HRV SUMMARY REPORT", title_style))
     story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=4*mm))
@@ -3291,6 +3408,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     # -------------------------------------------------------------------------
     # PAGE 5: HRV TIME DOMAIN REPORT
     # -------------------------------------------------------------------------
+    _section('hrv_time')
     story.append(PageBreak())
     story.append(Paragraph("HRV TIME DOMAIN REPORT", title_style))
     story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=4*mm))
@@ -3369,6 +3487,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     # -------------------------------------------------------------------------
     # PAGE 6: HRV FREQUENCY DOMAIN REPORT
     # -------------------------------------------------------------------------
+    _section('hrv_freq')
     story.append(PageBreak())
     story.append(Paragraph("HRV FREQUENCY DOMAIN REPORT", title_style))
     story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=4*mm))
@@ -3421,6 +3540,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     story.append(_hrv_freq_table)
 
     # Numerical summary is intentionally a separate page (page 7).
+    _section('numerical')
     story.append(PageBreak())
     
     # =========================================================================
@@ -3566,6 +3686,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     # Keep the complete HRV section together on its own page. This prevents
     # the heading/header row from being stranded at the bottom of the prior
     # numerical-summary page.
+    _section('hrv_qt')
     story.append(PageBreak())
 
     #    HRV ANALYSIS                                                    
@@ -3742,11 +3863,13 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     #    and the formula; no method note under the title -- the user took it
     #    out, the same day). A frame in Atrial Flutter has no QT (2026-12-08),
     #    nor one whose signal can't be read (qt_dispersion.WHY_UNREADABLE), as
-    #    on the page; the hourly HR counts every readable frame.
+    #    on the page; the hourly HR counts every readable frame. Not worked
+    #    out when unticked in EDIT PREVIEW.
     try:
-        _qt_result = _load_qt_dispersion(session_dir)
+        _qt_result = _load_qt_dispersion(session_dir) if 'qt_report' in _sections_on else None
         if _qt_result is not None:
             from .qt_dispersion import QT_HIST, QTD_HIST, frame_values, hist_counts, share_rows
+            _section('qt_report')
             story.append(PageBreak())
             story.append(Paragraph("QT REPORT", title_style))
             story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=2*mm))
@@ -3859,10 +3982,10 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     #    tab's SDNN / SDNNIDX / rMSSD), the event figures and the Day / Night
     #    HRV (_sa_day_night) in the recording's Day / Night hours (RECORD
     #    SETTINGS > HRV Setting, load_day_night_hours). No page while the
-    #    recording is not analysed.
+    #    recording is not analysed, nor when unticked in EDIT PREVIEW.
     try:
         from .panels.holter_utilities import sleep_apnea_summary
-        _sa = sleep_apnea_summary(session_dir)
+        _sa = sleep_apnea_summary(session_dir) if 'sleep_apnea' in _sections_on else None
         if _sa is not None:
             from .holter_helpers import _recording_start_time
             from .panels.holter_hrv import recording_nn, hrv_tendency
@@ -3873,6 +3996,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             _sa_trends = hrv_tendency(_sa_nn, _sa_dur) if _sa_nn is not None else {}
             _sa_hours = load_day_night_hours(session_dir)
             _sa_dn = _sa_day_night(_sa_nn, _sa_start, _sa_dur, _sa_hours['day'], _sa_hours['night'])
+            _section('sleep_apnea')
             story.append(PageBreak())
             story.append(Paragraph("SLEEP APNEA REPORT", title_style))
             story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=2*mm))
@@ -3968,18 +4092,24 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     #    ECG STRIPS (2026-12-11, the user): the strips added in Full Disclosure
     #    (Add Event) and the auto strips (Max / Min HR, pause, V / SV runs, AF,
     #    ST) on the pages just above Full Disclosure -- report_strips.py
-    #    (strip_flowables); no strips, no pages.
+    #    (strip_flowables); no strips, no pages. Not drawn when unticked in
+    #    EDIT PREVIEW.
     try:
-        from .report_strips import strip_flowables
-        story.extend(strip_flowables(session_dir, title_style, body_style, small_style,
-                                     ORANGE, BORDER, GRAY, DARK))
+        if 'strips' in _sections_on:
+            from .report_strips import strip_flowables
+            _section('strips')
+            story.extend(strip_flowables(session_dir, title_style, body_style, small_style,
+                                         ORANGE, BORDER, GRAY, DARK))
     except Exception as _strips_e:
         print(f"[HolterReport] ECG STRIPS pages skipped: {_strips_e}")
 
     #    FULL DISCLOSURE ECG STRIPS                                              
     # User requested: "all waves should be attached to the report for how many time it has run all 12 lead data should go with time stamp"
+    # Not drawn when unticked in EDIT PREVIEW (its pages are most of the
+    # build's time).
     ecgh_path = os.path.join(session_dir, 'recording.ecgh')
-    if os.path.exists(ecgh_path):
+    if os.path.exists(ecgh_path) and 'full_disclosure' in _sections_on:
+        _section('full_disclosure')
         story.append(PageBreak())
         # The waveform image already contains its own "Full Disclosure"
         # title. Keeping a second title flowable here can push the image to
@@ -4184,7 +4314,14 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             story.append(Paragraph(f"Could not generate waveforms: {e}", body_style))
 
 
-    _build_with_page1_frame(doc, story, _draw_page_chrome, P1_FRAME_TOP_MM * mm, P1_FRAME_BOTTOM_MM * mm)
+    # Only the sections ticked in EDIT PREVIEW, each with its PDF bookmark.
+    # Page 1's own frame (7 mm from the top) only for the Summary Page: any
+    # other section has the header line on page 1 too.
+    story = _report_sections_story(doc, story, _section_starts, _sections_on)
+    if _summary_on:
+        _build_with_page1_frame(doc, story, _draw_page_chrome, P1_FRAME_TOP_MM * mm, P1_FRAME_BOTTOM_MM * mm)
+    else:
+        doc.build(story, onFirstPage=_draw_page_chrome, onLaterPages=_draw_page_chrome)
     print(f"[HolterReport] PDF saved: {output_path}")
     return output_path
 

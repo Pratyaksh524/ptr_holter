@@ -126,10 +126,14 @@ class HolterInsightPanel(QFrame):
     report_preview_key.json) and shown at once -- after opening another
     recording or restarting the app -- while that data is unchanged
     (_show_saved_preview). Saving a report stays with Generate Report /
-    PRINT."""
+    PRINT. The report holds the sections ticked in the EDIT PREVIEW tab
+    (HolterEditPreviewPanel), which shows the same PDF: pdf_shown /
+    preview_error / current_pdf / is_building."""
 
     preview_requested = pyqtSignal()   # owner builds a preview PDF, then calls show_preview()
     generate_requested = pyqtSignal()  # kept for older wiring; not emitted
+    pdf_shown = pyqtSignal(str)        # a PDF is shown (load_pdf): its path
+    preview_error = pyqtSignal(str)    # a preview build failed: why
 
     _DESK_BG = "#1B2433"
     _FIT_MAX = 1.75
@@ -146,6 +150,7 @@ class HolterInsightPanel(QFrame):
         self._built_key = None         # data state the shown PDF was built from
         self._building = False
         self._rebuild_after = False
+        self._rebuild_force = False    # a refresh(force=True) came during a build
         self._page_sizes = []          # (w, h) in PDF points
         self._page_labels = []
         self._zoom = 1.0
@@ -239,7 +244,10 @@ class HolterInsightPanel(QFrame):
         """Build a new preview if the recording's data changed since the
         shown PDF was built (or always, with force). The last preview saved
         with the recording (_save_to_recording) is shown instead of a build
-        when it was built from the data the recording has now."""
+        when it was built from the data the recording has now.
+        force during a build: built again after it, whatever the key says
+        -- the key is taken when a build ends, so a change made during it
+        (EDIT PREVIEW's ticks, 2026-12-15) would count as built."""
         if not self._session_dir:
             return
         if not force and self._pdf_path and self._built_key == self._state_key():
@@ -248,9 +256,11 @@ class HolterInsightPanel(QFrame):
             return
         if self._building:
             self._rebuild_after = True
+            self._rebuild_force = self._rebuild_force or force
             return
         self._building = True
         self._rebuild_after = False
+        self._rebuild_force = False
         self._refresh_btn.setEnabled(False)
         if not self._pdf_path:
             self._show_message("Preparing the report preview…", busy=True)
@@ -266,13 +276,29 @@ class HolterInsightPanel(QFrame):
         self._built_key = self._state_key()
         self.load_pdf(path, kind='preview')
         self._save_to_recording(path)
-        if self._rebuild_after:
-            self._rebuild_after = False
-            QTimer.singleShot(0, self.refresh)
+        self._refresh_after_build()
 
     def preview_failed(self, message: str):
         self._finish_build()
         self._show_message(f"Could not build the report preview:\n{message}", busy=False)
+        self.preview_error.emit(message)
+        self._refresh_after_build()
+
+    def _refresh_after_build(self):
+        """A refresh asked for during the build: now (forced when one of
+        them was)."""
+        if self._rebuild_after:
+            force = self._rebuild_force
+            self._rebuild_after = False
+            self._rebuild_force = False
+            QTimer.singleShot(0, lambda: self.refresh(force=force))
+
+    def current_pdf(self) -> str:
+        """The PDF shown now ('' for none)."""
+        return self._pdf_path or ''
+
+    def is_building(self) -> bool:
+        return self._building
 
     def load_pdf(self, path: str, kind: str = 'saved'):
         """Show a PDF: a preview build, or a report Generate Report / PRINT
@@ -312,6 +338,7 @@ class HolterInsightPanel(QFrame):
             self._render()
         if kind == 'saved':
             self._save_to_recording(path)
+        self.pdf_shown.emit(path)
 
     # -- the last preview, kept with the recording -----------------------------
     # The preview PDF used to live only in the temp folder and in this panel's
@@ -393,13 +420,13 @@ class HolterInsightPanel(QFrame):
         """What a preview depends on: the patient details and every data file
         of the recording (name, size, mtime) -- edits, deletions and
         re-analysis all rewrite one of them. Report images / PDFs that a
-        build itself writes there, and the kept preview's own key file, are
-        left out."""
+        build itself writes there, JPG pages EDIT PREVIEW may export there,
+        and the kept preview's own key file, are left out."""
         files = []
         sd = self._session_dir
         try:
             for f in sorted(os.listdir(sd)):
-                if f.lower().endswith(('.png', '.pdf', '.txt', '.tmp')) or f == self._SAVED_KEY:
+                if f.lower().endswith(('.png', '.pdf', '.txt', '.tmp', '.jpg', '.jpeg')) or f == self._SAVED_KEY:
                     continue
                 st = os.stat(os.path.join(sd, f))
                 files.append((f, st.st_size, int(st.st_mtime)))
@@ -446,7 +473,10 @@ class HolterInsightPanel(QFrame):
         # SIGNIFICANT ECG EVENTS box above the Clinical Impression, the HRV box
         # on 2 lines and page 1's body shrunk to fit one page, then page 1
         # starting 7 mm from the top, its boxes 180 mm wide and the sign-off's
-        # signing row taking the room left) builds every kept preview again once.
+        # signing row taking the room left, then a PDF bookmark on each
+        # section's first page -- EDIT PREVIEW reads them -- and only the
+        # sections ticked there, report_sections.json, one of the files
+        # above) builds every kept preview again once.
         # (The Conclusions' own changes need no bump: hrv_events.json
         # and st_tendency.json are among the files above; so are qt_dispersion_cache.json,
         # sleep_apnea_events.json and record_settings.json -- the Day / Night
@@ -454,7 +484,7 @@ class HolterInsightPanel(QFrame):
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'page1-spacing-2026-12-15'
+    _REPORT_CONTENT_VERSION = 'report-sections-2026-12-15'
 
     def _finish_build(self):
         self._building = False
