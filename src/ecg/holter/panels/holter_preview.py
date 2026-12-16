@@ -478,15 +478,18 @@ class HolterInsightPanel(QFrame):
         # sections ticked there, report_sections.json, one of the files
         # above; 2026-12-16: page 1's "Arrhythmias detected" list without
         # Artifact / Unidentified, then the ARRHYTHMIA SUMMARY table without
-        # their rows) builds every kept preview again once.
-        # (The Conclusions' own changes need no bump: hrv_events.json
-        # and st_tendency.json are among the files above; so are qt_dispersion_cache.json,
+        # their rows, then the COMPREHENSIVE ECG SUMMARY page before it --
+        # the findings in words and the doctor's Conclusion box) builds
+        # every kept preview again once.
+        # (The Conclusions' own changes need no bump: hrv_events.json,
+        # st_tendency.json and report_conclusion.json -- EDIT PREVIEW's
+        # Conclusion -- are among the files above; so are qt_dispersion_cache.json,
         # sleep_apnea_events.json and record_settings.json -- the Day / Night
         # hours RECORD SETTINGS saves.)
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'arrhythmia-summary-table-2026-12-16'
+    _REPORT_CONTENT_VERSION = 'findings-page-2026-12-16'
 
     def _finish_build(self):
         self._building = False

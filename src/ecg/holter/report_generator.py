@@ -370,8 +370,12 @@ def generate_holter_report_preview(session_dir: str,
 # (REPORT_SECTIONS_FILE) and both the PREVIEW and Generate Report / PRINT
 # build only the ticked sections (_generate_pdf_report).
 REPORT_SECTIONS = (
+    # before the Summary Page (the user, 2026-12-16): _findings_page_flowables
+    ('findings', 'Comprehensive ECG Summary',
+     "First page: the findings in words, from the Summary Page's numbers, and the doctor's "
+     "conclusion (typed below in EDIT PREVIEW)"),
     ('summary', 'Summary Page',
-     'Page 1: recording summary, significant ECG events, clinical impression, sign-off'),
+     'Recording summary, significant ECG events, clinical impression, sign-off'),
     ('statistics', 'Holter Statistics Overview',
      'Hourly heart rate chart, VE / SVE overview and the hourly table'),
     ('st', 'ST Analysis', 'ST / T trends, ST event list, T wave and the ST / T conclusion'),
@@ -420,12 +424,42 @@ def save_report_sections(session_dir: str, keys) -> None:
     os.replace(path + '.tmp', path)
 
 
+# The doctor's conclusion, printed in the Conclusion box of the
+# COMPREHENSIVE ECG SUMMARY page (the user, 2026-12-16: "niche conclusion
+# aaye jo doctor likh sake ... auto maticaaly vo khaali hoga, lekin doctor
+# edit preview me jaakar vaha conclusion type kr skta hai"). Typed in EDIT
+# PREVIEW; in the recording folder: {"text": "..."}. No file: the box is
+# left blank.
+REPORT_CONCLUSION_FILE = 'report_conclusion.json'
+
+
+def load_report_conclusion(session_dir: str) -> str:
+    """The doctor's conclusion of this recording's report: '' when none was
+    saved or the file can't be read."""
+    try:
+        with open(os.path.join(session_dir, REPORT_CONCLUSION_FILE), 'r', encoding='utf-8') as f:
+            text = json.load(f).get('text', '')
+    except (OSError, ValueError, TypeError, AttributeError):
+        return ''
+    return text if isinstance(text, str) else ''
+
+
+def save_report_conclusion(session_dir: str, text: str) -> None:
+    """Keep the doctor's conclusion (EDIT PREVIEW) with the recording.
+    Raises OSError when the folder can't be written."""
+    path = os.path.join(session_dir, REPORT_CONCLUSION_FILE)
+    with open(path + '.tmp', 'w', encoding='utf-8') as f:
+        json.dump({'text': str(text or '')}, f, ensure_ascii=False)
+    os.replace(path + '.tmp', path)
+
+
 def _report_sections_story(doc, story: list, starts: list, keep: set) -> list:
     """The story of the ticked sections only. `starts`: (key, index in
     `story`) where each section begins, in story order, the first at 0; a
     section runs to the next one's start. Leading page breaks are dropped
-    (without the Summary Page the next section's page break would leave
-    page 1 blank). The first flowable each kept section draws gets a PDF
+    (the first kept section's own page break -- the Summary Page's after
+    the COMPREHENSIVE ECG SUMMARY page, any other's after the Summary Page
+    -- would leave page 1 blank). The first flowable each kept section draws gets a PDF
     bookmark with the section's REPORT_SECTIONS name, on its page
     (doc.afterFlowable) -- EDIT PREVIEW reads them back for the pages of each
     section and the section of a page."""
@@ -2014,6 +2048,11 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     if not _sections_on:
         raise ValueError(NO_REPORT_SECTIONS_MSG)
     _summary_on = 'summary' in _sections_on
+    _findings_on = 'findings' in _sections_on
+    # A page with its own heading box (the COMPREHENSIVE ECG SUMMARY page,
+    # the Summary Page): page template 'First' -- its frame from
+    # P1_FRAME_TOP_MM, no header line (_draw_page_chrome)
+    _heading_pages_on = _summary_on or _findings_on
     # HRV from the NN intervals (panels.holter_hrv), as the HRV tab / OVERVIEW / REPLAY
     summary = _with_nn_hrv(session_dir, summary)
     from reportlab.lib.pagesizes import A4
@@ -2055,19 +2094,21 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
 
     def _draw_page_chrome(canvas, _doc):
         """Draw a quiet clinical header/footer without changing report data.
-        The header line, page 2 on: the recording's start date / time in its
+        The header line: the recording's start date / time in its
         corners (_page_chrome_recording_start; were "HOLTER ECG |
         COMPREHENSIVE ANALYSIS" and "CONFIDENTIAL CLINICAL REPORT" until
         2026-12-15) and the patient's name between them
-        (_page_chrome_patient_name). Page 1 has none: its heading box and
-        details carry them (_page1_heading_band, _page1_details_block) --
-        unless the Summary Page is unticked in EDIT PREVIEW, then page 1 is
-        another section's and has the header line too. The footer on every
-        page."""
+        (_page_chrome_patient_name). A page with its own heading box has
+        none: the box and the patient details carry them
+        (_page1_heading_band, _page1_details_block) -- the COMPREHENSIVE ECG
+        SUMMARY page and the Summary Page, laid out on page template 'First'
+        (_build_with_page1_frame). Without both (unticked in EDIT PREVIEW)
+        page 1 is another section's and has the header line too. The footer
+        on every page."""
         canvas.saveState()
         canvas.setStrokeColor(BORDER)
         canvas.setLineWidth(0.5)
-        if canvas.getPageNumber() > 1 or not _summary_on:
+        if not (_heading_pages_on and getattr(_doc.pageTemplate, 'id', '') == 'First'):
             canvas.line(15*mm, PAGE_H - 11*mm, PAGE_W - 15*mm, PAGE_H - 11*mm)
             left_w, right_w = _page_chrome_recording_start(canvas, _rec_start_dt, 15*mm, PAGE_W - 15*mm,
                                                            PAGE_H - 8*mm, NAVY)
@@ -2895,6 +2936,33 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     # The heading band and the patient details are never shrunk. Room
     # left over goes to the sign-off's signing row (up to 18 mm).
     story[_page1_body_start:] = [_page1_body_fit(story[_page1_body_start:], grow_last=(_sign_off, 18*mm))]
+
+    # The COMPREHENSIVE ECG SUMMARY page, before page 1 (the user,
+    # 2026-12-16, with a standard Holter's first page: "mujhe ek
+    # Comprehensive ecg summary page chaiye, comphrehensive holter ecg
+    # summary page se phele jisme ye findings ki summary aaye ... or niche
+    # conclusion aaye jo doctor likh sake"): page 1's heading box and
+    # patient details, the FINDINGS in words (_findings_sentences) from the
+    # numbers worked out above for page 1 -- so the two pages never differ
+    # -- and the doctor's Conclusion box (typed in EDIT PREVIEW,
+    # load_report_conclusion; blank without one). Put in front now that
+    # those numbers are known; page 1 then starts with a page break onto
+    # page template 'First' (its own frame, no header line), dropped when
+    # this page is unticked (_report_sections_story).
+    if _findings_on:
+        try:
+            _findings = _findings_sentences(_findings_facts(
+                locals(), session_dir, summary, f"{dur_h}h {dur_m}m {dur_s}s",
+                _report_auto_segment_events, manual_segments, filtered_arrhy_counts))
+        except Exception as _f_err:
+            print(f"[HolterReport] Findings not worked out: {_f_err}")
+            traceback.print_exc()
+            _findings = []
+        _findings_page = _findings_page_flowables(
+            session_dir, patient_info, summary, _findings, load_report_conclusion(session_dir),
+            h1_style, body_style, navy=NAVY, orange=ORANGE, dark=DARK, gray=GRAY, border=BORDER)
+        story[0:0] = _findings_page + [PageBreak(nextTemplate='First')]
+        _section_starts[:] = [('findings', 0), ('summary', len(_findings_page))]
 
     # Start the detailed statistics and numerical summary on page 2 while
     # keeping the confirmation/signature block attached to page 1.
@@ -4322,10 +4390,11 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
 
 
     # Only the sections ticked in EDIT PREVIEW, each with its PDF bookmark.
-    # Page 1's own frame (7 mm from the top) only for the Summary Page: any
-    # other section has the header line on page 1 too.
+    # Page 1's own frame (7 mm from the top) only for a page with its own
+    # heading box (the COMPREHENSIVE ECG SUMMARY page, the Summary Page):
+    # any other section has the header line on page 1 too.
     story = _report_sections_story(doc, story, _section_starts, _sections_on)
-    if _summary_on:
+    if _heading_pages_on:
         _build_with_page1_frame(doc, story, _draw_page_chrome, P1_FRAME_TOP_MM * mm, P1_FRAME_BOTTOM_MM * mm)
     else:
         doc.build(story, onFirstPage=_draw_page_chrome, onLaterPages=_draw_page_chrome)
@@ -5230,12 +5299,15 @@ class _Page1EventsPanel(_Flowable):
 def _build_with_page1_frame(doc, story: list, on_page, top: float, bottom: float) -> None:
     """doc.build(story, onFirstPage=on_page, onLaterPages=on_page) as
     SimpleDocTemplate.build does it (page templates 'First' and 'Later', the
-    doc switching to 'Later' after page 1), except that page 1's frame runs
-    from `top` under the page's top edge to `bottom` over its bottom edge
-    (points) instead of the doc's margins: page 1 has no header line, so its
-    heading box can sit higher (the user, 2026-12-15, with a standard Holter
-    summary page: "uper vali headings and all ko thoda uper shift kr do naa
-    taaki spacing mile"). Pages 2 on keep the doc's margins."""
+    doc switching to 'Later' after each page), except that the 'First'
+    frame runs from `top` under the page's top edge to `bottom` over its
+    bottom edge (points) instead of the doc's margins: a page with its own
+    heading box has no header line, so the box can sit higher (the user,
+    2026-12-15, with a standard Holter summary page: "uper vali headings and
+    all ko thoda uper shift kr do naa taaki spacing mile"). 'First' is page
+    1's, and the page a PageBreak(nextTemplate='First') starts -- the
+    Summary Page after the COMPREHENSIVE ECG SUMMARY page (2026-12-16).
+    Every other page keeps the doc's margins."""
     from reportlab.platypus import Frame, PageTemplate
     from reportlab.platypus.doctemplate import BaseDocTemplate
     doc._calc()
@@ -5259,7 +5331,9 @@ def _page1_body_fit(content: list, grow_last=None):
     points) with its last row taller by that room, up to `tallest` points:
     the signing row takes what page 1 has left (2026-12-15; its 18 mm
     'MINROWHEIGHT' is no reportlab command, the row was ~6 mm). Never when
-    the body is shrunk."""
+    the body is shrunk. The COMPREHENSIVE ECG SUMMARY page's body is one
+    too (2026-12-16, _findings_page_flowables): FINDINGS, then its
+    Conclusion box, whose text row takes what that page has left."""
     from reportlab.platypus.flowables import KeepInFrame, _listWrapOn
 
     class _Page1Fit(KeepInFrame):
@@ -5298,6 +5372,534 @@ def _page1_body_fit(content: list, grow_last=None):
             return w, h
 
     return _Page1Fit(0, 0, list(content), mode='shrink', hAlign='CENTER')
+
+
+# -- The COMPREHENSIVE ECG SUMMARY page (2026-12-16) ---------------------------
+# The report's first page, before the Summary Page (the user, with a
+# standard Holter's first page -- its findings in words and a final
+# interpretation: "mujhe ek Comprehensive ecg summary page chaiye,
+# comphrehensive holter ecg summary page se phele jisme ye findings ki
+# summary aaye ... or niche conclusion aaye jo doctor likh sake"): page 1's
+# heading box and patient details, FINDINGS -- a paragraph in the standard
+# Holter's order and wording, from page 1's own numbers (_findings_facts,
+# _findings_sentences) -- and a Conclusion box with the doctor's text
+# (EDIT PREVIEW, load_report_conclusion), blank without one, taking the
+# rest of the page.
+FINDINGS_PAGE_TITLE = "COMPREHENSIVE ECG SUMMARY"
+# The Conclusion box's text row grows to fill the page, up to this (the
+# whole page; _page1_body_fit's grow_last)
+FINDINGS_CONCLUSION_MAX_MM = 250.0
+# Rhythm labels of sinus origin for "Predominant underlying rhythm was Sinus
+# Rhythm" (_predominant_rhythm). The AV blocks count there too: a sinus
+# rhythm conducted slowly or not every time -- the standard Holter's
+# findings say "Predominant underlying rhythm was Sinus Rhythm" over AV
+# block episodes.
+_SINUS_RHYTHM_LABELS = ('normal sinus rhythm', 'sinus bradycardia', 'sinus tachycardia', 'sinus arrhythmia')
+
+
+def _is_af_label(label: str) -> bool:
+    """Atrial Fibrillation / Atrial Flutter (any wording), as page 1's AF /
+    Flutter box counts them -- 'fibrillation' alone would take Ventricular
+    Fibrillation in too."""
+    low = str(label or '').lower()
+    return ('fibrillation' in low or 'flutter' in low) and 'ventricular' not in low
+
+
+def _span_union_sec(spans) -> float:
+    """Seconds the (start s, end s) spans cover, overlaps counted once."""
+    total, reach = 0.0, None
+    for s, e in sorted((float(a), float(b)) for a, b in spans):
+        if e <= s:
+            continue
+        if reach is None or s >= reach:
+            total += e - s
+            reach = e
+        elif e > reach:
+            total += e - reach
+            reach = e
+    return total
+
+
+def _predominant_rhythm(events, asystole, duration: float) -> Optional[str]:
+    """The underlying rhythm of most of the recording, for the findings'
+    "Predominant underlying rhythm was ...": the time of each rhythm in the
+    report's auto segments (`events`, _load_auto_segment_events) and the
+    Asystole stretches (`asystole`, _load_asystole_events), clipped to the
+    recording. "Sinus Rhythm" is the time no segment covers (the report and
+    Full Disclosure show it as Normal Sinus Rhythm) and the time of
+    _SINUS_RHYTHM_LABELS and the AV blocks; every other rhythm label counts
+    on its own. Left out: the bundle branch blocks (the detector draws them
+    over the rhythm, a layer of their own: the rhythm under them is counted)
+    and Artifact / Unidentified (noise: no rhythm to read, and not sinus
+    time either). None without a recording length or any rhythm time."""
+    if duration <= 0:
+        return None
+    time_of, covered = {}, []
+    for e in list(events or []) + [dict(a, label='Asystole') for a in (asystole or [])]:
+        label = str(e.get('label', '') or '').strip()
+        low = label.lower()
+        try:
+            s = max(0.0, float(e.get('start_sec', 0.0) or 0.0))
+            t = min(duration, float(e.get('end_sec', 0.0) or 0.0))
+        except (TypeError, ValueError):
+            continue
+        if t <= s or 'bundle branch block' in low:
+            continue
+        covered.append((s, t))
+        if low in _NOT_ARRHYTHMIA_LABELS:
+            continue
+        name = 'Sinus Rhythm' if (low in _SINUS_RHYTHM_LABELS or 'av block' in low) else label
+        time_of[name] = time_of.get(name, 0.0) + (t - s)
+    time_of['Sinus Rhythm'] = time_of.get('Sinus Rhythm', 0.0) + max(0.0, duration - _span_union_sec(covered))
+    name, sec = max(time_of.items(), key=lambda kv: kv[1])
+    return name if sec > 0 else None
+
+
+def _findings_rank(label: str) -> tuple:
+    """Where a rhythm label comes in the findings (a sort key; equal keys
+    keep the ARRHYTHMIA SUMMARY's order): the AV blocks by degree -- first,
+    second (Mobitz I, Mobitz II, 2:1), third -- then the bundle branch
+    blocks; of the other rhythms the ventricular ones, then the rest, the
+    sinus ones last."""
+    low = str(label or '').lower()
+    if 'av block' in low:
+        for rank, key in enumerate(('first', 'mobitz i)', 'mobitz ii', '2:1', 'second', 'third')):
+            if key in low:
+                return (0, rank)
+        return (0, 9)
+    if 'bundle branch block' in low:
+        return (1, 0)
+    if 'ventricular' in low and 'supraventricular' not in low:
+        return (2, 0)
+    return (2, 2) if 'sinus' in low else (2, 1)
+
+
+def _st_type_figures(episodes, elevation: bool, wall) -> Optional[tuple]:
+    """(episodes, total s, largest mV or None, its episode's start as
+    wall(s) prints it) of one ST type (ST Elevation or ST Depression), as
+    the ST ANALYSIS page's table works them out (_st_group_summary there:
+    the leads' values, 'st_lead_max_mm' else 'st_lead_mm', / 10 -- the
+    highest for elevation, the lowest for depression); None without an
+    episode."""
+    if not episodes:
+        return None
+    total = sum(max(0.0, float(e['end_sec']) - float(e['start_sec'])) for e in episodes)
+    best_val, best_ep = None, None
+    for e in episodes:
+        for v in (e.get('st_lead_max_mm') or e.get('st_lead_mm') or {}).values():
+            mv = float(v) / 10.0
+            if best_val is None or (mv > best_val if elevation else mv < best_val):
+                best_val, best_ep = mv, e
+    at = wall(float(best_ep['start_sec'])) if best_ep is not None else None
+    return len(episodes), total, best_val, at
+
+
+def _findings_facts(L: dict, session_dir: str, summary: dict, duration_text: str,
+                    auto_events, manual_segments, arrhy_counts: dict) -> dict:
+    """What the COMPREHENSIVE ECG SUMMARY page's findings say
+    (_findings_sentences), from what _generate_pdf_report worked out for
+    page 1: `L`, its locals after page 1 (a figure page 1's grid could not
+    work out is left out), and the report's lists -- `auto_events`
+    (_load_auto_segment_events), the doctor's `manual_segments`,
+    `arrhy_counts` (the ARRHYTHMIA SUMMARY's labels and episodes, Artifact
+    / Unidentified still in). Times as page 1 prints them (_grid_wallclock,
+    MM-DD HH:MM:SS)."""
+    wall = L.get('_grid_wallclock') or (lambda s: _format_system_time(session_dir, s))
+    duration = float(summary.get('duration_sec', 0) or 0)
+    f = {
+        'duration_text': duration_text,
+        # the Brief Summary's total: the detector's beats, the live tally without them
+        'total_beats': int((L.get('_report_total_beats') if L.get('_grid_beats_from_detector')
+                            else summary.get('total_beats', 0)) or 0),
+        'quality_pct': float(summary.get('avg_quality', 0) or 0) * 100.0,     # as the Clinical Impression
+    }
+
+    # the Heart Rate box: Min / Max (5 beats in a row) at their times, Avg
+    hr = L.get('_report_hr')
+    if hr:
+        f['hr'] = {'avg': float(hr['avg']), 'min': float(hr['min']), 'min_at': wall(hr['min_t']),
+                   'max': float(hr['max']), 'max_at': wall(hr['max_t'])}
+    elif float(summary.get('max_hr', 0) or 0) > 0:
+        f['hr'] = {'avg': float(summary.get('avg_hr', 0) or 0),
+                   'min': float(summary.get('min_hr', 0) or 0), 'min_at': str(summary.get('min_hr_time', '') or '-'),
+                   'max': float(summary.get('max_hr', 0) or 0), 'max_at': str(summary.get('max_hr_time', '') or '-')}
+
+    # The rhythm findings (predominant rhythm, AV / bundle branch blocks, AF,
+    # other episodes) only once "Auto Arrhythmia Detection" was clicked: the
+    # report's auto segments exist only then (_load_auto_segment_events)
+    try:
+        from .auto_segment_arrthymia_detection import is_auto_marking_enabled
+        f['auto_run'] = bool(is_auto_marking_enabled(session_dir))
+    except Exception:
+        f['auto_run'] = bool(auto_events)
+    asystole = _load_asystole_events(session_dir)
+    f['predominant'] = _predominant_rhythm(auto_events, asystole, duration) if f['auto_run'] else None
+
+    # Each ARRHYTHMIA SUMMARY row (its episodes; Artifact / Unidentified
+    # out, as there): Normal Sinus Rhythm and AF / Flutter have their own
+    # sentences; the AV / bundle branch blocks are "conduction" -- the AV
+    # blocks first, by degree, then the bundle branch blocks -- the rest
+    # "other rhythm episodes": the ventricular ones first, the sinus ones
+    # last (_findings_rank); in a group the table's order (most episodes
+    # first). Total time: the label's auto and manual segments.
+    spans = {}
+    for e in list(auto_events or []) + list(manual_segments or []):
+        try:
+            s = float(e.get('start_sec', 0.0) or 0.0)
+            t = float(e.get('end_sec', s) or s)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        spans.setdefault(str(e.get('label', '')), []).append((s, t))
+    conduction, episodes = [], []
+    rows = sorted(((k, v) for k, v in (arrhy_counts or {}).items()
+                   if str(k).strip().lower() not in _NOT_ARRHYTHMIA_LABELS), key=lambda x: -x[1])
+    for label, count in rows:
+        low = str(label).strip().lower()
+        if low == 'normal sinus rhythm' or _is_af_label(low):
+            continue
+        total = _span_union_sec(spans.get(label, [])) or None
+        (conduction if ('av block' in low or 'bundle branch block' in low) else episodes).append(
+            (str(label), int(count), total))
+    f['conduction'] = sorted(conduction, key=lambda x: _findings_rank(x[0]))
+    f['episodes'] = sorted(episodes, key=lambda x: _findings_rank(x[0]))
+
+    # AF / Flutter as page 1's box: the auto segments, burden = their time /
+    # the recording, the longest (the first of equal ones) at its start
+    af = [e for e in (auto_events or []) if _is_af_label(e.get('label', ''))]
+    if af:
+        def length(e):
+            return float(e.get('end_sec', 0.0) or 0.0) - float(e.get('start_sec', 0.0) or 0.0)
+        counts = {}
+        for e in af:
+            counts[str(e.get('label', ''))] = counts.get(str(e.get('label', '')), 0) + 1
+        total = sum(max(0.0, length(e)) for e in af)
+        longest = max(af, key=length)
+        f['af'] = {'labels': sorted(counts.items(), key=lambda x: -x[1]),
+                   'burden_pct': (total / duration * 100.0) if duration > 0 else 0.0,
+                   'total_sec': total, 'longest_sec': max(0.0, length(longest)),
+                   'longest_at': wall(float(longest.get('start_sec', 0.0) or 0.0))}
+
+    # Pauses (>= PAUSE_SEC) and the Longest RR, as the Heart Rate box: when
+    # there is a pause, the longest one is the Longest RR (the same beats)
+    f['pauses'] = int(L.get('_report_pauses', summary.get('pauses', 0)) or 0)
+    rr_ms = float(L.get('_longest_rr_ms', 0.0) or 0.0)
+    f['longest_rr'] = (rr_ms / 1000.0, wall(float(L.get('_longest_rr_t', 0.0) or 0.0))) if rr_ms > 0 else None
+    if asystole:
+        def a_len(e):
+            return float(e.get('end_sec', 0.0) or 0.0) - float(e.get('start_sec', 0.0) or 0.0)
+        a = max(asystole, key=a_len)
+        f['asystole'] = {'count': len(asystole), 'longest_sec': max(0.0, a_len(a)),
+                         'longest_at': wall(float(a.get('start_sec', 0.0) or 0.0))}
+
+    # VE / SVE boxes: Single, Couplet, Triplet / Quadruplet, Bigeminy /
+    # Trigeminy, the 5+ runs, Total, R-on-T
+    for key, patterns, total in (('sve', '_sve_patterns', '_sve_total'), ('ve', '_ve_patterns', '_ve_total')):
+        p = L.get(patterns)
+        if p is not None:
+            f[key] = dict(p, total=int(L.get(total, 0) or 0))
+    if 've' in f:
+        f['ve']['r_on_t'] = len(L.get('_r_on_t_beats') or [])
+    # V / SV runs: LONGEST_RUN_MIN_BEATS+ beats faster than
+    # LONGEST_RUN_MIN_BPM -- the boxes' Longest V / SV run, and the fastest
+    # one as the ECG STRIPS' auto strips find it (_longest_and_fastest)
+    from .report_strips import _longest_and_fastest
+    for key, name in (('v_runs', '_ve_runs'), ('sv_runs', '_sve_runs')):
+        runs = L.get(name)
+        if runs is None:
+            continue
+        fast = [r for r in runs if r[0] >= LONGEST_RUN_MIN_BEATS and r[2] > 0 and 60.0 / r[2] > LONGEST_RUN_MIN_BPM]
+        longest, fastest = _longest_and_fastest(runs)
+        f[key] = {'count': len(fast),
+                  'longest': None if longest is None else (longest[0], longest[1], wall(longest[2])),
+                  'fastest': None if fastest is None else (fastest[0], fastest[1], wall(fastest[2])),
+                  'same': longest is not None and fastest is not None and abs(longest[2] - fastest[2]) < 1e-6}
+
+    # the Paced box
+    paced = int(L.get('_paced_total', 0) or 0)
+    if paced:
+        rates = list(L.get('_paced_rates_bpm') or [])
+        kinds = dict(L.get('_paced_by_kind') or {})
+        f['paced'] = {'total': paced, 'atrial': int(kinds.get('A', 0) or 0),
+                      'ventricular': int(kinds.get('V', 0) or 0), 'av': int(kinds.get('AV', 0) or 0),
+                      'min': min(rates) if rates else None, 'max': max(rates) if rates else None,
+                      'avg': (sum(rates) / len(rates)) if rates else None}
+
+    # the ST ANALYSIS page's episodes
+    st = _load_st_episodes(session_dir)
+    f['st'] = {key: _st_type_figures([e for e in st if e.get('label') == label], label == 'ST Elevation', wall)
+               for key, label in (('depression', 'ST Depression'), ('elevation', 'ST Elevation'))}
+
+    # the Heart Rate Variability box (LF/HF "--" there when the frequency
+    # domain is invalid: left out here)
+    hrv = L.get('_hrv') or {}
+    if hrv:
+        f['hrv'] = {'sdnn': float(hrv.get('sdnn', 0) or 0), 'rmssd': float(hrv.get('rmssd', 0) or 0),
+                    'pnn50': float(hrv.get('pnn50', 0) or 0), 'tri': float(hrv.get('triangular_index', 0) or 0),
+                    'lf_hf': None if _fd_invalid(summary) else float(hrv.get('lf_hf_ratio', 0) or 0)}
+    return f
+
+
+def _findings_sentences(f: dict) -> List[str]:
+    """The FINDINGS paragraph of the COMPREHENSIVE ECG SUMMARY page, a
+    sentence each (ReportLab markup, the figures bold), from
+    _findings_facts: the recording, heart rate, predominant rhythm, AV /
+    bundle branch blocks, V and SV runs, AF / Flutter, other rhythm
+    episodes, pauses, asystole, SVE and VE beats, paced beats, ST, HRV --
+    the standard Holter's findings' order and wording ("Patient had a min
+    HR of ...", "Predominant underlying rhythm was ...", "... occurred,
+    lasting a total of ..."). SVE / VE beats as a count and its share of
+    all beats, their couplets / triplets / runs as counts (page 1's):
+    no "rare / occasional / frequent" (no source for those words'
+    cut-offs). Without the Auto Arrhythmia Detection click, one sentence
+    says the rhythm findings were not assessed."""
+    from xml.sax.saxutils import escape
+    out = []
+    tb = int(f.get('total_beats', 0) or 0)
+
+    def b(text):
+        return f"<b>{text}</b>"
+
+    def count_of(n, one, many=None):
+        return f"{n:,} {one if n == 1 else (many or one + 's')}"
+
+    def bold_count(n, one, many=None):
+        return f"{b(f'{n:,}')} {one if n == 1 else (many or one + 's')}"
+
+    def share(beats):
+        # % of all beats; "<0.01%" rather than "0.00%" for a few beats
+        if not tb:
+            return "--"
+        pct = 100.0 * beats / tb
+        return "<0.01%" if 0 < pct < 0.005 else f"{pct:.2f}%"
+
+    def and_list(items):
+        items = list(items)
+        return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+    quality = f"{float(f.get('quality_pct', 0.0) or 0.0):.1f}%"
+    out.append(f"The recording lasted {b(escape(str(f.get('duration_text') or '--')))}; "
+               f"{b(f'{tb:,}')} beats were analysed and the overall signal quality was {b(quality)}.")
+
+    hr = f.get('hr')
+    if hr:
+        lo, hi, avg = f"{hr['min']:.0f} bpm", f"{hr['max']:.0f} bpm", f"{hr['avg']:.0f} bpm"
+        out.append(f"Patient had a min HR of {b(lo)} ({escape(str(hr['min_at']))}), max HR of {b(hi)} "
+                   f"({escape(str(hr['max_at']))}), and avg HR of {b(avg)}.")
+
+    if not f.get('auto_run'):
+        out.append("Rhythm episodes (atrial fibrillation / flutter, AV blocks and others) were not assessed: "
+                   "Auto Arrhythmia Detection has not been run for this recording.")
+    elif f.get('predominant'):
+        out.append(f"Predominant underlying rhythm was {b(escape(f['predominant']))}.")
+
+    for label, n, total in f.get('conduction') or []:
+        low = label.lower()
+        if 'first-degree' in low or 'bundle branch block' in low:
+            tail = f", total {_sec_to_hms(total)}" if total else ""
+            out.append(f"{b(escape(label))} was present ({count_of(n, 'episode')}{tail}).")
+        else:
+            tail = f", lasting a total of {b(_sec_to_hms(total))}" if total else ""
+            out.append(f"{b(f'{n:,}')} episode{'s' if n != 1 else ''} of {b(escape(label))} occurred{tail}.")
+
+    for key, kind, beat in (('v_runs', 'ventricular', 'VE'), ('sv_runs', 'supraventricular', 'SVE')):
+        r = f.get(key)
+        if not r or not r.get('count') or r.get('longest') is None:
+            continue
+
+        def run_text(x):
+            n_beats, bpm, at = x
+            return f"{b(f'{n_beats} beats')} with an avg rate of {b(f'{bpm:.0f} bpm')} ({escape(str(at))})"
+        n = r['count']
+        head = (f"{b(f'{n:,}')} {kind} run{'s' if n != 1 else ''} ({LONGEST_RUN_MIN_BEATS} or more {beat} beats "
+                f"faster than {LONGEST_RUN_MIN_BPM:.0f} bpm) occurred")
+        if n == 1:
+            tail = f", lasting {run_text(r['longest'])}"
+        elif r.get('same') or r.get('fastest') is None:
+            tail = f", the longest and fastest lasting {run_text(r['longest'])}"
+        else:
+            tail = f", the fastest lasting {run_text(r['fastest'])}, the longest lasting {run_text(r['longest'])}"
+        out.append(head + tail + ".")
+
+    if f.get('auto_run'):
+        af = f.get('af')
+        if af:
+            names = and_list(f"{b(escape(label))} ({count_of(n, 'episode')})" for label, n in af['labels'])
+            burden = f"{af['burden_pct']:.2f}%"
+            at = escape(str(af['longest_at']))
+            if sum(n for _, n in af['labels']) == 1:
+                out.append(f"{names} occurred at {at}, lasting {b(_sec_to_hms(af['longest_sec']))}: "
+                           f"a burden of {b(burden)}.")
+            else:
+                out.append(f"{names} occurred, with a burden of {b(burden)} (total {_sec_to_hms(af['total_sec'])}); "
+                           f"the longest episode lasted {b(_sec_to_hms(af['longest_sec']))} ({at}).")
+        else:
+            out.append("No atrial fibrillation or flutter was detected.")
+
+    episodes = f.get('episodes') or []
+    if episodes:
+        items = [f"{b(escape(label))} ({count_of(n, 'episode')}" + (f", total {_sec_to_hms(t)}" if t else "") + ")"
+                 for label, n, t in episodes]
+        out.append("Other rhythm episodes: " + ", ".join(items) + ".")
+
+    n_pauses = int(f.get('pauses', 0) or 0)
+    rr = f.get('longest_rr')
+    if n_pauses:
+        tail = ""
+        if rr and rr[0] >= PAUSE_SEC:
+            tail = (f", {'lasting' if n_pauses == 1 else 'the longest lasting'} {b(f'{rr[0]:.2f} s')} "
+                    f"({escape(str(rr[1]))})")
+        out.append(f"{b(f'{n_pauses:,}')} pause{'s' if n_pauses != 1 else ''} of {PAUSE_SEC:.1f} s or more "
+                   f"occurred{tail}.")
+    elif rr:
+        out.append(f"No pause of {PAUSE_SEC:.1f} s or more occurred; the longest RR interval was "
+                   f"{b(f'{rr[0]:.2f} s')} ({escape(str(rr[1]))}).")
+
+    a = f.get('asystole')
+    if a:
+        n = a['count']
+        longest = f"{a['longest_sec']:.1f} s"
+        out.append(f"{b(f'{n:,}')} asystole episode{'s' if n != 1 else ''} occurred, "
+                   f"{'lasting' if n == 1 else 'the longest lasting'} {b(longest)} ({escape(str(a['longest_at']))}).")
+
+    for key, name, short, adj in (('sve', 'supraventricular ectopic (SVE)', 'SVE', 'Supraventricular'),
+                                  ('ve', 'ventricular ectopic (VE)', 'VE', 'Ventricular')):
+        e = f.get(key)
+        if e is None:
+            continue
+        total = int(e.get('total', 0) or 0)
+        if not total:
+            out.append(f"No {name} beats were seen.")
+            continue
+        # the beats as a share of all beats; the box's patterns as counts
+        # (couplets ... are episodes, as page 1 counts them)
+        single, couplet, triplet = (int(e.get(k, 0) or 0) for k in ('single', 'couplet', 'triplet'))
+        quad, runs = int(e.get('quadruplet', 0) or 0), int(e.get('run', 0) or 0)
+        parts = [f"{b(f'{single:,}')} isolated", bold_count(couplet, 'couplet'), bold_count(triplet, 'triplet')]
+        if quad:
+            parts.append(bold_count(quad, 'quadruplet'))
+        if runs:
+            parts.append(bold_count(runs, 'run') + " of 5 or more beats")
+        out.append(f"{short} beats: {b(f'{total:,}')} ({share(total)} of all beats): " + ", ".join(parts) + ".")
+        geminy = [f"{word} ({count_of(int(e.get(word, 0) or 0), 'beat')})" for word in ('bigeminy', 'trigeminy')
+                  if int(e.get(word, 0) or 0)]
+        if geminy:
+            out.append(f"{adj} {and_list(geminy)} {'were' if len(geminy) > 1 else 'was'} present.")
+        if key == 've' and int(e.get('r_on_t', 0) or 0):
+            n = int(e['r_on_t'])
+            out.append(f"{b(f'{n:,}')} R-on-T PVC{'s' if n != 1 else ''} {'were' if n != 1 else 'was'} seen.")
+
+    p = f.get('paced')
+    if p:
+        kinds = f"atrial {p['atrial']:,}, ventricular {p['ventricular']:,}, AV sequential {p['av']:,}"
+        rate = ""
+        if p.get('min') is not None:
+            rate = f", paced rate {p['min']:.0f}-{p['max']:.0f} bpm (avg {p['avg']:.0f} bpm)"
+        paced_n = f"{p['total']:,}"
+        out.append(f"Paced beats: {b(paced_n)} ({share(p['total'])} of all beats; {kinds}){rate}.")
+
+    st = f.get('st')
+    if st is not None:
+        said = False
+        for key, name in (('depression', 'ST depression'), ('elevation', 'ST elevation')):
+            x = st.get(key)
+            if not x:
+                continue
+            n, total, val, at = x
+            tail = f", the largest {b(f'{val:+.2f} mV')} ({escape(str(at))})" if val is not None else ""
+            out.append(f"{name}: {count_of(n, 'episode')} (total {_sec_to_hms(total)}){tail}.")
+            said = True
+        if not said:
+            out.append("No ST elevation or depression episode was detected.")
+
+    h = f.get('hrv')
+    if h:
+        lf_hf = f", LF/HF {b(format(h['lf_hf'], '.3f'))}" if h.get('lf_hf') is not None else ""
+        out.append(f"Heart rate variability: SDNN {b(format(h['sdnn'], '.1f') + ' ms')}, "
+                   f"rMSSD {b(format(h['rmssd'], '.1f') + ' ms')}, pNN50 {b(format(h['pnn50'], '.2f') + '%')}, "
+                   f"triangular index {b(format(h['tri'], '.2f'))}{lf_hf}.")
+    return out
+
+
+def _findings_page_flowables(session_dir: str, patient_info: dict, summary: dict, sentences: List[str],
+                             conclusion: str, h1_style, body_style, navy, orange, dark, gray, border) -> list:
+    """The COMPREHENSIVE ECG SUMMARY page (see the note above): page 1's
+    heading box and patient details (_page1_header_flowables, the title
+    FINDINGS_PAGE_TITLE), then -- one block, shrunk only when it is too
+    long for the page (_page1_body_fit) -- "FINDINGS" as page 1's "1.
+    RECORDING SUMMARY" heading, the findings (`sentences`, one paragraph)
+    and the Conclusion box: "Conclusion:" and the doctor's text
+    (`conclusion`, its line breaks kept; nothing when empty), its text row
+    taking what is left of the page (grow_last, up to
+    FINDINGS_CONCLUSION_MAX_MM) -- room to write on a printed copy. The
+    box is as wide as the findings, also when the block is shrunk
+    (_AcrossBox)."""
+    from xml.sax.saxutils import escape
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import HRFlowable, Paragraph, Spacer, Table, TableStyle
+    from reportlab.platypus.flowables import Flowable
+    head = _page1_header_flowables(session_dir, patient_info, summary, FINDINGS_PAGE_TITLE,
+                                   navy=navy, orange=orange, dark=dark, gray=gray, border=border)
+    heading = ParagraphStyle('H1Findings', parent=h1_style, spaceBefore=2.5 * mm, spaceAfter=1 * mm)
+    text_style = ParagraphStyle('FindingsText', parent=body_style, fontSize=9.2, leading=12.8, spaceAfter=0)
+    title_style = ParagraphStyle('ConclusionTitle', parent=body_style, fontName='Helvetica-Bold',
+                                 fontSize=10.5, leading=13, textColor=dark, spaceAfter=0)
+    note_style = ParagraphStyle('ConclusionText', parent=body_style, fontSize=9.6, leading=13.4, spaceAfter=0)
+    text = (conclusion or '').strip()
+
+    class _AcrossBox(Flowable):
+        """The Conclusion box, built again at each layout: _P1_WIDTH_MM
+        wide, as the boxes above it, at full size; when _page1_body_fit
+        shrinks the block (laying it out wider) wider by as much, so it
+        stays as wide as the findings -- a fixed 180 mm table came out
+        narrower than them, centred (seen with a 159-sentence
+        conclusion). The full-size layout is the narrowest one it gets
+        (the first). `_rowHeights`: the table's, for grow_last."""
+
+        def __init__(self, text_row_h=None):
+            Flowable.__init__(self)
+            self.hAlign = 'CENTER'            # as a Table: 180 mm, centred on the 176 mm text
+            self._text_row_h = text_row_h
+            self._table = None
+            self._full_w = None
+
+        def wrap(self, avail_w, avail_h):
+            self._full_w = min(self._full_w or avail_w, avail_w)
+            width = _P1_WIDTH_MM * mm * avail_w / self._full_w
+            self._table = conclusion_box(width, self._text_row_h)
+            self.width, self.height = self._table.wrap(avail_w, avail_h)
+            self._rowHeights = self._table._rowHeights
+            return self.width, self.height
+
+        def draw(self):
+            self._table.drawOn(self.canv, 0, 0)
+
+    def conclusion_box(width, text_row_h=None):
+        note = Paragraph(escape(text).replace('\r\n', '\n').replace('\n', '<br/>'), note_style) if text else ''
+        t = Table([[Paragraph('Conclusion:', title_style)], [note]], colWidths=[width],
+                  rowHeights=[None, text_row_h])
+        t.setStyle(TableStyle([
+            ('BOX', (0, 0), (-1, -1), 0.8, border),
+            ('ROUNDEDCORNERS', [_P1_RADIUS_PT] * 4),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ('LEFTPADDING', (0, 0), (-1, -1), 3 * mm),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 3 * mm),
+            ('TOPPADDING', (0, 0), (-1, 0), 2.5 * mm),
+            ('BOTTOMPADDING', (0, 0), (-1, 0), 1.0 * mm),
+            ('TOPPADDING', (0, 1), (-1, 1), 1.0 * mm),
+            ('BOTTOMPADDING', (0, 1), (-1, 1), 3.0 * mm),
+        ]))
+        return t
+
+    findings = " ".join(sentences) if sentences else "The findings could not be worked out for this recording."
+    body = [
+        Paragraph("FINDINGS", heading),
+        HRFlowable(width="100%", thickness=1, color=orange, spaceAfter=2.0 * mm),
+        Paragraph(findings, text_style),
+        Spacer(1, 4.0 * mm),
+        _AcrossBox(),
+    ]
+    return head + [_page1_body_fit(body, grow_last=(_AcrossBox, FINDINGS_CONCLUSION_MAX_MM * mm))]
 
 
 def _page1_events_flowables(session_dir: str, beats, raw_beats, hr, longest_rr, longest_v,

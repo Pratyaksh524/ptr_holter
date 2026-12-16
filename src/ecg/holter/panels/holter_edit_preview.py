@@ -9,9 +9,14 @@ Left: "Number of pages to print", the Print Options -- a tick box for each
 section of the report (report_generator.REPORT_SECTIONS, in report order,
 with its number of pages) and one on the header for all of them -- and
 Export JPG / Export PDF / Print All for the whole report, Export Cur JPG /
-Export Cur PDF / Print Cur Page for the current page. Right: the report's
-pages; the current page is the one clicked, or the one at the middle of the
-view after scrolling.
+Export Cur PDF / Print Cur Page for the current page; under them the
+doctor's Conclusion (2026-12-16), printed at the foot of the report's first
+page, the COMPREHENSIVE ECG SUMMARY page -- blank until typed here, kept
+with the recording (report_generator.save_report_conclusion,
+report_conclusion.json) by Save Conclusion or when the box loses the focus /
+the tab is left / another recording is opened. Right: the report's pages;
+the current page is the one clicked, or the one at the middle of the view
+after scrolling.
 
 The ticks are kept with the recording (report_generator.save_report_sections,
 report_sections.json) and both the PREVIEW and Generate Report / PRINT build
@@ -26,14 +31,14 @@ from __future__ import annotations
 import os
 import shutil
 
-from PyQt5.QtCore import QRect, QStandardPaths, QTimer, Qt, pyqtSignal
-from PyQt5.QtGui import QImage, QPainter, QPixmap
+from PyQt5.QtCore import QEvent, QRect, QStandardPaths, QTimer, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QImage, QPainter, QPalette, QPixmap
 from PyQt5.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QGridLayout,
-                             QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea, QVBoxLayout,
-                             QWidget)
+                             QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
+                             QVBoxLayout, QWidget)
 
 from ..theme import COL_BLACK
-from ..holter_helpers import (UI_ACCENT, UI_BORDER, UI_MUTED, UI_PANEL_ALT, UI_SUCCESS, UI_TEXT,
+from ..holter_helpers import (UI_ACCENT, UI_BORDER, UI_MUTED, UI_PANEL, UI_PANEL_ALT, UI_SUCCESS, UI_TEXT,
                               UI_WARNING, _card_style, _card_title_style, _style_btn)
 from .holter_preview import _PdfRenderThread
 
@@ -148,7 +153,23 @@ class HolterEditPreviewPanel(QWidget):
         side.setObjectName("epSide")
         side.setStyleSheet(_card_style("QFrame#epSide"))
         side.setFixedWidth(340)
-        sv = QVBoxLayout(side)
+        # its contents scroll when the window is too low for them -- with
+        # the Conclusion box (2026-12-16) they need ~760 px, 620 before --
+        # so this column does not set how low the window can be; with room
+        # it looks as before (no scroll bar, transparent on the card)
+        side_l = QVBoxLayout(side)
+        side_l.setContentsMargins(0, 0, 0, 0)
+        side_scroll = QScrollArea()
+        side_scroll.setObjectName("epSideScroll")
+        side_scroll.setWidgetResizable(True)
+        side_scroll.setFrameShape(QFrame.NoFrame)
+        side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        side_scroll.viewport().setObjectName("epSideView")
+        side_inner = QWidget()
+        side_inner.setObjectName("epSideInner")
+        side_scroll.setStyleSheet("QScrollArea#epSideScroll, QWidget#epSideView, QWidget#epSideInner"
+                                  "{background:transparent;border:none;}")
+        sv = QVBoxLayout(side_inner)
         sv.setContentsMargins(14, 14, 14, 14)
         sv.setSpacing(10)
         title = QLabel("Report Pages")
@@ -236,7 +257,57 @@ class HolterEditPreviewPanel(QWidget):
         self._status.setWordWrap(True)
         self._status.setStyleSheet(f"color:{UI_MUTED};font-size:11px;background:transparent;border:none;")
         sv.addWidget(self._status)
-        sv.addStretch(1)
+
+        # The doctor's Conclusion (2026-12-16), printed in the Conclusion box
+        # at the foot of the report's first page, the COMPREHENSIVE ECG
+        # SUMMARY page (the user: "niche conclusion aaye jo doctor likh sake
+        # ... auto maticaaly vo khaali hoga, lekin doctor edit preview me
+        # jaakar vaha conclusion type kr skta hai"): blank until typed here.
+        # Kept with the recording (report_generator.save_report_conclusion,
+        # report_conclusion.json) by Save Conclusion, and -- not to lose it
+        # -- when the box loses the focus, the tab is left or another
+        # recording is opened; the report is built again with it then.
+        concl = QFrame()
+        concl.setObjectName("epConclusion")
+        concl.setStyleSheet(f"QFrame#epConclusion{{background:{UI_PANEL_ALT};border:1px solid {UI_BORDER};"
+                            f"border-radius:6px;}}")
+        cv = QVBoxLayout(concl)
+        cv.setContentsMargins(8, 6, 8, 8)
+        cv.setSpacing(4)
+        ch = QHBoxLayout()
+        cap = QLabel("Conclusion")
+        cap.setToolTip("Printed at the foot of the Comprehensive ECG Summary page; blank there when empty")
+        cap.setStyleSheet(f"color:{UI_MUTED};font-size:11px;font-weight:bold;background:transparent;border:none;")
+        ch.addWidget(cap)
+        ch.addStretch(1)
+        self._conclusion_state = QLabel("")
+        ch.addWidget(self._conclusion_state)
+        cv.addLayout(ch)
+        self._conclusion = QPlainTextEdit()
+        self._conclusion.setPlaceholderText("Type the conclusion for the Comprehensive ECG Summary page")
+        self._conclusion.setStyleSheet(f"QPlainTextEdit{{background:{UI_PANEL};color:{UI_TEXT};"
+                                       f"border:1px solid {UI_BORDER};border-radius:6px;font-size:12px;"
+                                       f"padding:4px;}}"
+                                       f"QPlainTextEdit:focus{{border:1px solid {UI_ACCENT};}}")
+        pal = self._conclusion.palette()
+        pal.setColor(QPalette.PlaceholderText, QColor(UI_MUTED))
+        self._conclusion.setPalette(pal)
+        self._conclusion.setMinimumHeight(60)
+        self._conclusion.textChanged.connect(self._show_conclusion_state)
+        self._conclusion.installEventFilter(self)      # the focus leaving it keeps it
+        cv.addWidget(self._conclusion, 1)
+        self._conclusion_btn = QPushButton("Save Conclusion")
+        self._conclusion_btn.setToolTip("Keep the conclusion with the recording and show it on the report's "
+                                        "Comprehensive ECG Summary page")
+        self._conclusion_btn.setCursor(Qt.PointingHandCursor)
+        self._conclusion_btn.setStyleSheet(_style_btn())
+        self._conclusion_btn.setMinimumHeight(30)
+        self._conclusion_btn.clicked.connect(lambda: self._keep_conclusion())
+        cv.addWidget(self._conclusion_btn)
+        self._conclusion_saved = ''      # the text kept with the recording (or loaded from it)
+        sv.addWidget(concl, 1)
+        side_scroll.setWidget(side_inner)
+        side_l.addWidget(side_scroll)
         root.addWidget(side)
 
         # -- right: the pages ----------------------------------------------
@@ -277,13 +348,15 @@ class HolterEditPreviewPanel(QWidget):
         self._resize_timer.timeout.connect(self._on_resized)
 
         self._sync_all_box()
+        self._load_conclusion()
         self._show_message("Open a recording to choose its report pages.")
         self._update_state()
 
     # -- public API (holter_ui) ----------------------------------------------
     def set_session_dir(self, session_dir: str) -> None:
-        """The open recording's folder: its ticks are read; its pages come
-        from the PREVIEW tab (preview_needed). Cheap when unchanged."""
+        """The open recording's folder: its ticks and Conclusion are read;
+        its pages come from the PREVIEW tab (preview_needed). Cheap when
+        unchanged."""
         session_dir = session_dir or ''
         if session_dir == self._session_dir:
             return
@@ -295,6 +368,8 @@ class HolterEditPreviewPanel(QWidget):
                 save_report_sections(self._session_dir, self._ticked())
             except OSError as e:
                 print(f"[EditPreview] Could not keep the page choice: {e}")
+        # a Conclusion typed and not kept yet: the recording it was for
+        self._keep_conclusion(rebuild=False)
         self._session_dir = session_dir
         self._pdf_path = ''
         self._pdf_stamp = None
@@ -306,6 +381,7 @@ class HolterEditPreviewPanel(QWidget):
         self._failed = ''
         self._building = bool(session_dir)
         self._load_ticks()
+        self._load_conclusion()
         self._show_message("Preparing the report…" if session_dir
                            else "Open a recording to choose its report pages.")
         self._update_state()
@@ -425,6 +501,71 @@ class HolterEditPreviewPanel(QWidget):
             self._set_status(f"Could not keep the choice with the recording: {e}", UI_WARNING)
             return
         self.preview_needed.emit(True)
+
+    # -- the Conclusion --------------------------------------------------------
+    def _load_conclusion(self):
+        """The open recording's Conclusion into the box (empty without one);
+        no typing without a recording."""
+        from ..report_generator import load_report_conclusion
+        text = load_report_conclusion(self._session_dir) if self._session_dir else ''
+        self._conclusion.blockSignals(True)
+        self._conclusion.setPlainText(text)
+        self._conclusion.blockSignals(False)
+        self._conclusion_saved = text.rstrip()
+        self._conclusion.setEnabled(bool(self._session_dir))
+        self._show_conclusion_state()
+
+    def _show_conclusion_state(self, *_):
+        """Beside "Conclusion": "Not saved" while the box's text is not the
+        one kept with the recording (Save Conclusion only then), else
+        "Saved", or "Empty: blank in the report"."""
+        dirty = bool(self._session_dir) and self._conclusion.toPlainText().rstrip() != self._conclusion_saved
+        if not self._session_dir:
+            text, colour = "", UI_MUTED
+        elif dirty:
+            text, colour = "Not saved", UI_WARNING
+        elif self._conclusion_saved:
+            text, colour = "Saved", UI_SUCCESS
+        else:
+            text, colour = "Empty: blank in the report", UI_MUTED
+        self._conclusion_state.setText(text)
+        self._conclusion_state.setStyleSheet(f"color:{colour};font-size:11px;background:transparent;border:none;")
+        self._conclusion_btn.setEnabled(dirty)
+
+    def _keep_conclusion(self, rebuild: bool = True) -> bool:
+        """Keep the box's text with the recording when it is not the kept
+        one (save_report_conclusion; trailing spaces / blank lines dropped)
+        and, with `rebuild`, build the report again with it. False when
+        nothing was kept."""
+        if not self._session_dir:
+            return False
+        text = self._conclusion.toPlainText().rstrip()
+        if text == self._conclusion_saved:
+            return False
+        from ..report_generator import save_report_conclusion
+        try:
+            save_report_conclusion(self._session_dir, text)
+        except OSError as e:
+            print(f"[EditPreview] Could not keep the conclusion: {e}")
+            self._set_status(f"Could not keep the conclusion with the recording: {e}", UI_WARNING)
+            return False
+        self._conclusion_saved = text
+        self._show_conclusion_state()
+        if rebuild:
+            self._building = True        # the PDF shown has the Conclusion before this one
+            self._failed = ''
+            self._update_state()
+            self.preview_needed.emit(True)
+        return True
+
+    def eventFilter(self, obj, event):
+        # the Conclusion box losing the focus to another control: its text
+        # kept and the report built again with it -- not for its own right
+        # click menu or another window taking the focus
+        if (obj is self._conclusion and event.type() == QEvent.FocusOut
+                and event.reason() not in (Qt.PopupFocusReason, Qt.ActiveWindowFocusReason)):
+            self._keep_conclusion()
+        return super().eventFilter(obj, event)
 
     # -- what the panel says ---------------------------------------------------
     def _update_state(self):
@@ -591,6 +732,14 @@ class HolterEditPreviewPanel(QWidget):
             QTimer.singleShot(0, lambda: self.preview_needed.emit(False))
         if self._needs_render:
             QTimer.singleShot(0, self._render)
+
+    def hideEvent(self, event):
+        # the tab left, the window minimised or closed: a Conclusion typed and
+        # not kept yet is kept -- no build here (the app may be closing); the
+        # PREVIEW tab and this one build the report with it when shown (the
+        # recording's files changed)
+        self._keep_conclusion(rebuild=False)
+        super().hideEvent(event)
 
     # -- export / print --------------------------------------------------------
     def _stem(self) -> str:
