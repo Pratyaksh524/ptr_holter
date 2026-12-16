@@ -41,7 +41,8 @@ try:
     from .theme import (COL_BLACK, COL_DARK, COL_GREEN, COL_GREEN_DRK, COL_WHITE, COL_GRID_MAJOR, COL_GRID_MINOR,
                         TOOL_RULER, TOOL_CALIPER, TOOL_MAGNIFY, TOOL_SELECT)
     from .holter_ui import ECGStripCanvas, MagnifierOverlay
-    from .panels.holter_widgets import apply_artifact_wiggle_from_recording, StableBeatTimes, display_filter_block
+    from .panels.holter_widgets import (apply_artifact_wiggle_from_recording, apply_lead_artifact_marks,
+                                        LeadArtifactMarks, StableBeatTimes, display_filter_block)
     from .auto_segment_edits import (LABEL_GROUPS, LABEL_COLORS, apply_auto_segments_with_edits,
                                      apply_edits_to_segments, edited_segments_for, load_edits,
                                      save_edits, set_label)
@@ -49,7 +50,8 @@ except ImportError:
     from ecg.holter.theme import (COL_BLACK, COL_DARK, COL_GREEN, COL_GREEN_DRK, COL_WHITE, COL_GRID_MAJOR, COL_GRID_MINOR,
                                    TOOL_RULER, TOOL_CALIPER, TOOL_MAGNIFY, TOOL_SELECT)
     from ecg.holter.holter_ui import ECGStripCanvas, MagnifierOverlay
-    from ecg.holter.panels.holter_widgets import apply_artifact_wiggle_from_recording, StableBeatTimes, display_filter_block
+    from ecg.holter.panels.holter_widgets import (apply_artifact_wiggle_from_recording, apply_lead_artifact_marks,
+                                                  LeadArtifactMarks, StableBeatTimes, display_filter_block)
     from ecg.holter.auto_segment_edits import (LABEL_GROUPS, LABEL_COLORS, apply_auto_segments_with_edits,
                                                apply_edits_to_segments, edited_segments_for, load_edits,
                                                save_edits, set_label)
@@ -1797,6 +1799,7 @@ class HolterFullDisclosureDialog(QDialog):
         for c in getattr(self, '_canvases', []) or []:
             c._vfib_label_spans = spans
             c.update()
+        self._apply_lead_artifact_marks()     # no electrode artifact "A" inside VFib
 
     def _persist_auto_marking_enabled(self):
         """Record on disk that auto arrhythmia marking was enabled for this
@@ -5735,6 +5738,7 @@ class HolterFullDisclosureDialog(QDialog):
             if window and getattr(getattr(self._engine, '_reader', None), 'path', None) == p:
                 self._update_time_and_arrhythmia_labels(*window)
                 self._apply_ectopic_marks()
+                self._apply_lead_artifact_marks()
 
         detect_ectopic_beats_async(path, _done)
 
@@ -5799,6 +5803,44 @@ class HolterFullDisclosureDialog(QDialog):
             if marks != getattr(c, '_ectopic_marks', None):
                 c._ectopic_marks = marks
                 c.update()
+
+    def _lead_artifact_source(self):
+        """holter_widgets.LeadArtifactMarks of this recording (each lead's
+        electrode artifact, judged against the ectopic beats detector's
+        beats, the doctor's beat labels applied), or None while the detector
+        has not run (_ectopic_mark_spans starts it; its _done applies the
+        marks). Built once per recording; works its tiles out on a thread
+        (while the strips are not being scrolled) and redraws through
+        _apply_lead_artifact_marks."""
+        path = getattr(getattr(self._engine, '_reader', None), 'path', None)
+        if not path:
+            return None
+        if getattr(self, '_ectopic_pending_path', None) == path:
+            return None      # detector running (_start_ectopic_detection); its cache is not there yet
+        if getattr(self, '_lead_artifact_path', None) != path:
+            from .beat_label_edits import edited_cached_beats
+            beats = edited_cached_beats(path)      # the doctor's beat labels too
+            if beats is None:
+                return None
+            marks = LeadArtifactMarks(path, beats, parent=self)
+            marks.tile_ready.connect(lambda: self._apply_lead_artifact_marks(frame=False))
+            self._lead_artifact_marks = marks
+            self._lead_artifact_path = path
+        return self._lead_artifact_marks
+
+    def _apply_lead_artifact_marks(self, frame=True):
+        """Colour each lead's electrode artifact on that lead and put one "A"
+        per episode on lead I (holter_widgets.apply_lead_artifact_marks);
+        none inside Ventricular Fibrillation (_vfib_label_spans). Independent
+        of the "Auto Arrhythmia Detection" button, like the PVC / PAC marks.
+        `frame` False: a redraw for a tile just worked out, not a new frame.
+        While the scrollbar is held (_is_scrubbing) no tile is worked out."""
+        try:
+            apply_lead_artifact_marks(getattr(self, '_canvases', []) or [], self._lead_artifact_source(),
+                                      getattr(self, '_vfib_label_spans', []), frame=frame,
+                                      held=bool(getattr(self, '_is_scrubbing', False)))
+        except Exception as e:
+            print(f"[Full Disclosure] lead artifact marks: {e}")
 
     def _ectopic_window_badges(self, start_sec: float, end_sec: float):
         """Beat badges (PVC / PAC patterns) inside [start_sec, end_sec], built
@@ -6521,12 +6563,16 @@ class HolterFullDisclosureDialog(QDialog):
                            context_before=before_i, context_after=after_i, prefiltered=pre_i)
             else:
                 c.set_data(x, np.zeros(expected_len, dtype=np.float32), beat_annotations=beat_annotations, start_sec=start_sec, structured_events=visible_structured_events, fast_preview=scrub_preview)
-        # Artifact wiggle is coloured only where every lead shows it, judged
-        # on a fixed stretch of the recording around each Artifact edge so
-        # the mark does not come and go while scrolling.
+        # The auto Artifact's mains wiggle is coloured only where every lead
+        # shows it, judged on a fixed stretch of the recording around each
+        # Artifact edge so the mark does not come and go while scrolling.
         apply_artifact_wiggle_from_recording(
             self._canvases, getattr(self._engine, '_reader', None),
             getattr(self._engine, '_structured_events', []))
+        # An electrode artifact is coloured on each lead that shows it (one
+        # electrode moving spoils only the leads built from it), with one "A"
+        # per episode on lead I (holter_widgets.LeadArtifactMarks).
+        self._apply_lead_artifact_marks()
         # PVC / PAC beats coloured, "V" / "S" on lead I (ectopic_beats_detector).
         try:
             self._apply_ectopic_marks()

@@ -6,6 +6,7 @@ import math
 import os
 import shutil
 import sys
+import threading
 import time
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
@@ -224,7 +225,8 @@ def display_filter_block(padded, fs, pad_start_sec, baseline_on=False, mask_span
 
 
 # Waveform colour (and lead I "A" mark) for the visible mains wiggle of an
-# auto-detected Artifact.
+# auto-detected Artifact, and for a lead's electrode artifact
+# (LeadArtifactMarks: coloured on the leads that show it, "A" on lead I).
 AUTO_ARTIFACT_COLOR = "#F4A460"
 
 # PVC / PAC beats of ectopic_beats_detector (Full Disclosure sets them, see
@@ -682,6 +684,686 @@ def apply_artifact_wiggle_from_recording(canvases, reader, events):
             out.append((max(0, a), min(n - 1, b)))
         c._artifact_wiggle = out
         c.update()
+
+
+def _true_runs(mask):
+    """[(start, end)) index pairs of the True runs of a 1-D bool array."""
+    d = np.diff(np.concatenate(([0], np.asarray(mask, dtype=np.int8), [0])))
+    return list(zip(np.flatnonzero(d == 1).tolist(), np.flatnonzero(d == -1).tolist()))
+
+
+class LeadArtifactMarks(QObject):
+    """Electrode artifact per lead, for Full Disclosure (2026-12-16): where
+    each lead's trace is spoiled by an artifact, in recording seconds.
+
+    Why per lead: in a 12-lead Holter an artifact comes from one electrode
+    moving or losing contact, so it shows on the leads built from that
+    electrode only (Einthoven / Wilson): LA -> I, III, aVL in full, aVR / aVF
+    half, V1-V6 a third; RA -> I, II, aVR; LL -> II, III, aVF; a chest
+    electrode -> its own V lead. Seen on the human recordings:
+    2026-10-29_16-36-56 16:39:42 is exactly the LA pattern (I +1.00, II 0.00,
+    III -1.00, aVR / aVF -0.50, aVL +1.00, V -0.30..-0.35), 16:49:56 the RA
+    one; V2 / V3 / V6 alone on 2026-10-30_13-51-44, 2026-12-14_11-13-55 and
+    16-36-56; all 8 recorded leads together in only 0-4 % of the artifact
+    2 s blocks. So, as a standard 12-lead Holter shows it, the trace is
+    coloured on every lead where the artifact is (all 12 when all 12 have
+    it), and one "A" per episode goes above lead I whichever leads it is on,
+    like the "V" / "S" letters (apply_lead_artifact_marks, paintEvent). The
+    mains wiggle colouring (_visible_mains_wiggle, every-lead rule) is
+    separate and unchanged.
+
+    Found per fixed tile of the recording (TILE_SEC, judged with CTX_SEC of
+    signal around it, so it stays put while scrolling) on the strip's own
+    display filtering (display_filter_block, baseline wander removal on),
+    with the ectopic beats detector's beats (the doctor's labels applied):
+     1. Each N / Q beat is compared with its template: the median of the K
+        nearest N beats within NEIGH_SEC whose RR is within RR_MATCH x its
+        own (a rate change changes the T wave too: 2026-11-28_15-04-51
+        1669-1672 s, slow Q beats after SVT beats, read as artifact against
+        the SVT's template).
+     2. The beat is lined up with its template first (within LAG_SEC: in an
+        artifact the detector's beat time was 36-88 ms off, 16:39:43-
+        16:39:49) and used only when the SHAPE_Q quantile of its leads' QRS
+        correlation is >= SHAPE_CORR -- about a third of the leads with the
+        template's QRS. An artifact spoils the QRS of the leads it is on,
+        another kind of beat spoils all of them (INCART I05: "N" beats of
+        another shape, 0.69 / 0.73). V / S / P beats, beats of another
+        shape and the baseline after them are not judged (but see 2b).
+     2b. An N / Q beat that 1-2 leave out -- a Q beat whose template fails
+        the shape test, or a beat with < MIN_TEMPLATE N beats within
+        NEIGH_SEC (its template then from the K nearest RR-matched N beats
+        within NEIGH_WIDE_SEC) -- is judged when an electrode is what
+        spoils it (_q_beat_flags). 2026-10-29_16-36-56 16:39:24-16:39:38:
+        Q beats with 0-3 N beats within 10 s, II the same beat as the N
+        beats up to 30 s away (QRS 0.96-1.00, size 0.9-1.3 x) and the other
+        leads spoilt by the LA electrode (I / III / aVL QRS up to 6.6 x):
+         a. one of ANCHOR_LEADS is the beat unspoilt (_anchor_lag): one bad
+            limb electrode always leaves one of I / II / III clean (LA -> II,
+            RA -> III, LL -> I), a chest electrode all three;
+         b. another such beat within ANCHOR_NEAR_BEATS beats: an electrode
+            stays bad over beats, a chance match is one beat (the simulator
+            2026-10-29_12-43-51 165.6 / 168.2 / 173.8 s, wide Q beats of
+            another shape with one limb lead matching, each alone);
+         c. a lead is marked there only where its difference from the
+            template is not repeated (corr >= REPEAT_CORR, size within
+            REPEAT_AMP x) by at least half of the N / Q beats within
+            ANCHOR_NEAR_BEATS: noise changes from beat to beat, a beat's own
+            shape repeats. A lead that lost its beat (QRS < LOST_QRS x the
+            template's) repeats "- template" but is the electrode even so.
+        The baseline after such a beat is judged as after a matched beat.
+        Its marks are only added to step 3's; nothing else changes.
+     3. Per lead, the RMS_SEC RMS of (strip - templates) outside the QRS,
+        over the median QRS height of the template's leads: >= RES_RATIO
+        is artifact.
+     4. ADC clipping (raw at the rail outside the QRS; III / aVR / aVL / aVF
+        from their I / II) is artifact where >= CLIP_FRAC of RMS_SEC sits
+        at the rail and either the lead looks flat on screen (a stuck lead)
+        or the rail is held for >= STUCK_SEC somewhere in it and the lead
+        does not match its beats (ratio >= CLIP_RATIO, or not judged). Mains
+        hum alone touches the rail for <= 12 ms at a time with a clean trace
+        on screen (2026-12-14_11-13-55 11:14:09, raw I / II at the rail on
+        each hum peak); motion and stuck leads held it 16-450 ms.
+     5. Per lead: gaps < CLOSE_SEC closed, an unjudged beat window <=
+        BRIDGE_SEC between two marked parts bridged, pieces < MIN_SEC
+        dropped; a lone episode < LONE_SEC with nothing else within
+        LONE_GAP_SEC dropped (one odd beat: 2026-10-28_17-39-47 17:40:30, a
+        T wave 90 ms early on every lead); the same waveform on I / V1 / V5
+        (simulator / test signal, pqrst_measure.IDENTICAL_LEADS) is not an
+        electrode artifact.
+    Checked on 15 recordings (2026-12-16): 0 s on the clean
+    2026-10-28_17-39-47 and inside the simulators' AF / AFL / VF / VT;
+    16:39:42 LA I / III / aVL 86 %, II 8 %; 16:49:56 RA I 100 %, II / aVR
+    82 %, III 0 %; the stuck V2 of 11-13-55 (11:18:37) 72 %, other leads
+    0 %; INCART I01's LL artifact on II / III / aVF, I clean. Step 2b
+    added marks over 56.0 s of 16-36-56 (16:39:24-16:39:38 on all leads
+    but II), 1.6 s of 11-13-55 (11:13:57 I / III / aVL / V5), 0.8 s of
+    2026-11-13_12-30-24 (V4), 1.2 s of I01 (II / III / aVF) and 0.5 s of
+    I41; none on the other 10, none taken away.
+
+    Tiles are worked out on a thread with its own reader (ECGHFileReader;
+    read only), ~0.12-0.17 s a tile (median; up to ~0.36 s where step 2b
+    reads the N beats 30 s away, 2026-12-16) -- the shown ones first, then
+    one on each side; tile_ready is emitted when a shown one is done. The
+    thread works only while the strips are left alone (scrollbar not held,
+    no frame for QUIET_SEC; it waits between leads and every few beats):
+    run beside a drag it held Python's lock often enough to take a 10 s
+    drag step from 26 to 90 ms median (2026-10-29_16-36-56, 2026-12-16).
+    Display only."""
+
+    tile_ready = pyqtSignal()
+
+    TILE_SEC = 20.0
+    CTX_SEC = 4.0          # signal judged around the tile (templates, closing)
+    PAD_SEC = 2.0          # real samples read around that for the filters
+    PRE_SEC, POST_SEC = 0.25, 0.45     # beat window around the detector's time
+    CORE_PAD_SEC = 0.025   # QRS core: QRS / 2 + this each side (not judged)
+    K, MIN_TEMPLATE = 9, 3
+    NEIGH_SEC = 10.0
+    RR_MATCH = 1.3
+    LAG_SEC = 0.1
+    SHAPE_Q, SHAPE_CORR = 0.7, 0.9
+    NEIGH_WIDE_SEC = 30.0  # step 2b: template from N beats this far when too few within NEIGH_SEC
+    ANCHOR_LEADS = ('I', 'II', 'III')
+    ANCHOR_CORR, ANCHOR_AMP, ANCHOR_MIN_QRS = 0.93, 1.33, 0.3
+    ANCHOR_NEAR_BEATS = 2
+    REPEAT_CORR, REPEAT_AMP = 0.8, 1.5
+    LOST_QRS = 0.25
+    RMS_SEC = 0.3
+    RES_RATIO = 0.2
+    CLIP_FRAC, CLIP_RATIO = 0.3, 0.1
+    FLAT_RATIO = 0.1       # 1 s peak-to-peak < this x QRS height: flat on screen
+    STUCK_SEC = 0.016
+    CLIP_DILATE_SEC = 0.05
+    CLOSE_SEC, BRIDGE_SEC, MIN_SEC = 0.3, 1.0, 0.2
+    LONE_SEC, LONE_GAP_SEC = 0.6, 3.0
+    QUIET_SEC = 0.3        # the thread waits this long after the last frame
+    PAUSE_BEATS = 8        # ... checked again every this many beats
+
+    def __init__(self, path, beats, parent=None):
+        super().__init__(parent)
+        self._path = path
+        rows = sorted((float(b['timestamp']), str(b.get('label') or ''), float(b.get('qrs_ms') or 0.0))
+                      for b in (beats or []) if isinstance(b, dict) and b.get('timestamp') is not None)
+        self._t = np.array([r[0] for r in rows], dtype=float)
+        self._lab = np.array([r[1] for r in rows], dtype='<U4')
+        self._qrs = np.array([r[2] for r in rows], dtype=float)
+        self._rr = np.diff(self._t, prepend=np.nan)
+        self._lock = threading.Lock()
+        self._tiles = {}           # tile index -> {lead name: [(t0, t1), ...]}
+        self._wanted = []
+        self._worker = None
+        self._view = (0, -1)       # tiles of the last window asked for
+        self._quiet_until = 0.0
+        self._held = False
+
+    def spans_between(self, start_sec, end_sec, frame=True, held=False):
+        """{lead name: [(t0, t1), ...]} from the tiles touching
+        [start_sec, end_sec] that are worked out; the missing ones (and one
+        tile on each side) are queued for the thread. `frame`: a new frame
+        of the strips (the thread then waits QUIET_SEC; with `held`, the
+        scrollbar is held: it waits until a frame without); False for the
+        redraw after tile_ready."""
+        k0 = int(max(0.0, start_sec) // self.TILE_SEC)
+        k1 = int(max(start_sec, end_sec) // self.TILE_SEC)
+        out = {}
+        with self._lock:
+            if frame:
+                self._quiet_until = time.monotonic() + self.QUIET_SEC
+                self._held = bool(held)
+            self._view = (k0, k1)
+            for k in range(k0, k1 + 1):
+                for name, spans in self._tiles.get(k, {}).items():
+                    out.setdefault(name, []).extend(spans)
+            self._wanted = [k for k in list(range(k0, k1 + 1)) + [k1 + 1, k0 - 1]
+                            if k >= 0 and k not in self._tiles]
+            if self._wanted and self._worker is None and self._path:
+                self._worker = threading.Thread(target=self._run, name="fd-lead-artifact", daemon=True)
+                self._worker.start()
+        return out
+
+    def _run(self):
+        try:
+            from ..file_format import ECGHFileReader
+        except ImportError:
+            from ecg.holter.file_format import ECGHFileReader
+        reader = None
+        try:
+            reader = ECGHFileReader(self._path)
+            while True:
+                self._wait_quiet()         # the tile wanted after the scroll, not before it
+                with self._lock:
+                    while self._wanted and self._wanted[0] in self._tiles:
+                        self._wanted.pop(0)
+                    if not self._wanted:
+                        self._worker = None
+                        return
+                    k = self._wanted.pop(0)
+                try:
+                    spans = self._tile_spans(reader, k * self.TILE_SEC, pause=self._wait_quiet)
+                except Exception as e:
+                    print(f"[Full Disclosure] lead artifact, tile {k}: {e}")
+                    spans = {}
+                with self._lock:
+                    self._tiles[k] = spans
+                    shown = self._view[0] <= k <= self._view[1]
+                if shown:
+                    try:
+                        self.tile_ready.emit()
+                    except RuntimeError:
+                        pass       # the dialog is gone
+        except Exception as e:
+            print(f"[Full Disclosure] lead artifact marks: {e}")
+            with self._lock:
+                self._worker = None
+        finally:
+            try:
+                if reader is not None:
+                    reader.close()
+            except Exception:
+                pass
+
+    def _wait_quiet(self):
+        """Sleep while the strips are being scrolled (scrollbar held, or a
+        frame within the last QUIET_SEC)."""
+        while True:
+            with self._lock:
+                left = 0.05 if self._held else self._quiet_until - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(left, 0.05) + 0.005)
+
+    @classmethod
+    def _shape_q(cls, sw, ys):
+        """Per shift: the SHAPE_Q quantile over the leads of the QRS
+        correlation (sw: leads x shifts x samples, ys: leads x samples), or
+        None when no lead has any swing."""
+        xm = sw - sw.mean(axis=-1, keepdims=True)
+        ym = ys - ys.mean(axis=-1, keepdims=True)
+        num = np.einsum('lkt,lt->lk', xm, ym)
+        den = np.sqrt((xm ** 2).sum(-1) * (ym ** 2).sum(-1)[:, None])
+        with np.errstate(invalid='ignore', divide='ignore'):
+            c = np.where(den > 0, num / np.where(den > 0, den, 1.0), np.nan)
+        ok = ~np.all(np.isnan(c), axis=0)
+        if not ok.any():
+            return None
+        q = np.full(c.shape[1], -2.0)
+        q[ok] = np.nanquantile(c[:, ok], cls.SHAPE_Q, axis=0)
+        return q
+
+    @classmethod
+    def _match_lag(cls, X, p, h, ys, max_lag, pre, post):
+        """Shift (samples, within +/- max_lag) that lines the beat at p up
+        with its template QRS ys (leads x 2h); None when even the best shift
+        leaves the beat another shape (step 2)."""
+        n = X.shape[1]
+        lo = max(-max_lag, pre - p, h - p)
+        hi = min(max_lag, n - post - p, n - h - p)
+        if lo > hi:
+            return None
+        if lo <= 0 <= hi:          # most beats: in place, no search
+            q0 = cls._shape_q(X[:, p - h:p + h][:, None, :], ys)
+            if q0 is not None and q0[0] >= cls.SHAPE_CORR:
+                return 0
+        seg = X[:, p - h + lo:p + h + hi]
+        q = cls._shape_q(np.lib.stride_tricks.sliding_window_view(seg, 2 * h, axis=1), ys)
+        if q is None:
+            return None
+        j = int(np.argmax(q))
+        return lo + j if q[j] >= cls.SHAPE_CORR else None
+
+    @classmethod
+    def _max_rms(cls, D, keep, fs):
+        """Per lead: the largest RMS_SEC RMS of D (leads x beat window) over
+        the samples in `keep` (the window outside the QRS core), as step 3
+        measures it; nan when the window has too few of them."""
+        win = max(3, int(cls.RMS_SEC * fs))
+        k = keep.astype(float)
+        m2 = np.stack([np.convolve(d ** 2 * k, np.ones(win), 'valid') for d in D])
+        cnt = np.convolve(k, np.ones(win), 'valid')
+        good = cnt >= 0.4 * win
+        if not good.any():
+            return np.full(D.shape[0], np.nan)
+        return np.sqrt(np.max(m2[:, good] / cnt[good], axis=1))
+
+    @classmethod
+    def _anchor_lag(cls, X, rows, p, h, tpl, max_lag, pre, post, fs):
+        """Step 2b a: the shift (samples, within +/- max_lag) at which one
+        of the leads `rows` (I / II / III) is the beat at p unspoilt -- QRS
+        correlation with the template >= ANCHOR_CORR, QRS size within
+        ANCHOR_AMP x the template's and that QRS >= ANCHOR_MIN_QRS x the
+        template's median QRS height, and its step 3 RMS over the whole
+        window < RES_RATIO x that height; None when no lead is."""
+        n = X.shape[1]
+        lo = max(-max_lag, pre - p, h - p)
+        hi = min(max_lag, n - post - p, n - h - p)
+        if lo > hi or not rows:
+            return None
+        tpl_common = float(np.median(np.ptp(tpl, axis=1)))
+        if tpl_common <= 0:
+            return None
+        Xr, tr = X[rows], tpl[rows]
+        ys = tr[:, pre - h:pre + h]
+        y_ptp = np.ptp(ys, axis=1)
+        sw = np.lib.stride_tricks.sliding_window_view(Xr[:, p - h + lo:p + h + hi], 2 * h, axis=1)
+        xm = sw - sw.mean(axis=-1, keepdims=True)
+        ym = ys - ys.mean(axis=-1, keepdims=True)
+        num = np.einsum('lkt,lt->lk', xm, ym)
+        den = np.sqrt((xm ** 2).sum(-1) * (ym ** 2).sum(-1)[:, None])
+        with np.errstate(invalid='ignore', divide='ignore'):
+            c = np.where(den > 0, num / np.where(den > 0, den, 1.0), -1.0)
+            amp = np.ptp(sw, axis=-1) / np.where(y_ptp > 0, y_ptp, np.inf)[:, None]
+        ok = ((c >= cls.ANCHOR_CORR) & (amp >= 1.0 / cls.ANCHOR_AMP) & (amp <= cls.ANCHOR_AMP)
+              & (y_ptp >= cls.ANCHOR_MIN_QRS * tpl_common)[:, None])
+        if not ok.any():
+            return None
+        keep = np.ones(pre + post, dtype=bool)
+        keep[pre - h:pre + h] = False
+        ls, ss = np.nonzero(ok)
+        for j in np.argsort(-c[ls, ss]):       # best correlation first
+            r, lag = int(ls[j]), lo + int(ss[j])
+            q = p + lag
+            res = cls._max_rms(Xr[r:r + 1, q - pre:q + post] - tr[r:r + 1], keep, fs)[0]
+            if np.isfinite(res) and res < cls.RES_RATIO * tpl_common:
+                return lag
+        return None
+
+    def _q_beat_flags(self, reader, X, names, t_sel, rr, pos, halves, own, fallback,
+                      owner, recon, judged, core, common, pre, post, max_lag, pause):
+        """Step 2b: the step 3 marks (leads x samples) of the N / Q beats in
+        `fallback` -- (beat index, its template) for a Q beat whose template
+        failed the shape test, (beat index, None) for a beat with too few N
+        beats within NEIGH_SEC. `owner` is the beat whose template `recon`
+        holds at each sample (-1: none); `judged` / `core` as in
+        _tile_spans. Only adds: the caller ORs these into step 3."""
+        L, n = X.shape
+        extra = np.zeros((L, n), dtype=bool)
+        rows = [names.index(nm) for nm in self.ANCHOR_LEADS if nm in names]
+        if not fallback or not rows or common <= 0:
+            return extra
+        from scipy.ndimage import uniform_filter1d
+        fs = float(reader.fs)
+        dur = float(reader.duration_sec)
+        # Templates from the K nearest RR-matched N beats within
+        # NEIGH_WIDE_SEC, read once for the whole tile.
+        need = {}
+        for k, tpl in fallback:
+            if tpl is None and rr[k] > 0:
+                far = np.flatnonzero((self._lab == 'N') & (np.abs(self._t - t_sel[k]) <= self.NEIGH_WIDE_SEC)
+                                     & (self._rr >= rr[k] / self.RR_MATCH) & (self._rr <= rr[k] * self.RR_MATCH))
+                if far.size >= self.MIN_TEMPLATE:
+                    need[k] = far[np.argsort(np.abs(self._t[far] - t_sel[k]))[:self.K]]
+        wide_tpl = {}
+        if need:
+            idx = np.unique(np.concatenate(list(need.values())))
+            a = max(0.0, float(self._t[idx].min()) - self.PRE_SEC - 0.5)
+            b = min(dur, float(self._t[idx].max()) + self.POST_SEC + 0.5)
+            wr0, wr1 = max(0.0, a - self.PAD_SEC), min(dur, b + self.PAD_SEC)
+            wblk = reader.read_range(wr0, wr1)
+            if wblk is not None and wblk.shape[0] >= L:
+                Xw = np.empty((L, wblk.shape[1]))
+                for i in range(L):
+                    pause()
+                    Xw[i] = display_filter_block(np.asarray(wblk[i], dtype=float), fs, wr0, baseline_on=True)[0]
+                wins = {}
+                for j in idx.tolist():
+                    q = int(round((self._t[j] - wr0) * fs))
+                    if q - pre >= 0 and q + post <= Xw.shape[1]:
+                        wins[j] = Xw[:, q - pre:q + post]
+                for k, nn in need.items():
+                    ws = [wins[j] for j in nn.tolist() if j in wins]
+                    if len(ws) >= self.MIN_TEMPLATE:
+                        wide_tpl[k] = np.median(np.stack(ws), axis=0)
+        # a. a clean I / II / III; b. another such beat close by.
+        cand = {}
+        for k, tpl in fallback:
+            if tpl is None:
+                tpl = wide_tpl.get(k)
+            if tpl is None:
+                continue
+            lag = self._anchor_lag(X, rows, int(pos[k]), int(halves[k]), tpl, max_lag, pre, post, fs)
+            if lag is not None:
+                cand[k] = (int(pos[k]) + lag, tpl)
+        nb = self.ANCHOR_NEAR_BEATS
+        acc = sorted(k for k in cand if any(j in cand for j in range(k - nb, k + nb + 1) if j != k))
+        if not acc:
+            return extra
+        # c. per lead, a difference from the template that the beats around
+        # do not repeat (noise), or a lost beat.
+        thr = self.RES_RATIO * common
+        judged_x = np.zeros(n, dtype=bool)
+        core_x = core.copy()
+        allowed = np.zeros((L, n), dtype=bool)
+        recon_x = recon.copy()
+        owner = owner.copy()
+        lead_ok_of = {}
+        for k in acc:
+            q, tpl = cand[k]
+            a, b = q - pre, q + post
+            h = int(halves[k])
+            keep = np.ones(pre + post, dtype=bool)
+            keep[pre - h:pre + h] = False
+            Dk = X[:, a:b] - tpl
+            rk = self._max_rms(Dk, keep, fs)
+            reps = np.zeros(L, dtype=int)
+            cnt = 0
+            for j in range(max(0, k - nb), min(len(t_sel), k + nb + 1)):
+                if j == k or not own[j]:
+                    continue
+                qj = cand[j][0] if j in cand else int(pos[j])
+                if qj - pre < 0 or qj + post > n:
+                    continue
+                Dj = X[:, qj - pre:qj + post] - tpl
+                rj = self._max_rms(Dj, keep, fs)
+                xk, xj = Dk[:, keep], Dj[:, keep]
+                xk = xk - xk.mean(axis=1, keepdims=True)
+                xj = xj - xj.mean(axis=1, keepdims=True)
+                den = np.sqrt((xk ** 2).sum(1) * (xj ** 2).sum(1))
+                with np.errstate(invalid='ignore', divide='ignore'):
+                    cc = np.where(den > 0, (xk * xj).sum(1) / np.where(den > 0, den, 1.0), 0.0)
+                    same_size = np.maximum(rk, rj) <= self.REPEAT_AMP * np.minimum(rk, rj)
+                reps += (rk >= thr) & (rj >= thr) & (cc >= self.REPEAT_CORR) & same_size
+                cnt += 1
+            lead_ok = reps < max(1, (cnt + 1) // 2)
+            y_ptp = np.ptp(tpl[:, pre - h:pre + h], axis=1)
+            x_ptp = np.ptp(X[:, q - h:q + h], axis=1)
+            lead_ok |= (y_ptp > 0) & (x_ptp < self.LOST_QRS * y_ptp)
+            lead_ok_of[k] = lead_ok
+            # As in the beat loop, a later beat's template overwrites an
+            # earlier one's where their windows overlap.
+            mine = owner[a:b] < k
+            recon_x[:, a:b][:, mine] = tpl[:, mine]
+            owner[a:b][mine] = k
+            judged_x[a:b] = True
+            core_x[max(0, q - h):min(n, q + h)] = True
+            allowed[lead_ok, a:b] = True
+        # The baseline after such a beat, up to the next beat window, is
+        # judged against 0 as after a matched beat.
+        qq = np.array([cand[k][0] if k in lead_ok_of else int(pos[k]) for k in range(len(t_sel))], dtype=int)
+        covered = np.zeros(n, dtype=bool)
+        for p in qq:
+            covered[max(0, p - pre):min(n, p + post)] = True
+        for a, b in _true_runs(~covered):
+            prev = np.flatnonzero(qq < a)
+            if prev.size and int(prev[-1]) in lead_ok_of:
+                judged_x[a:b] = True
+                allowed[lead_ok_of[int(prev[-1])], a:b] = True
+        judged_x &= ~core_x
+        m = ((judged & ~core_x) | judged_x).astype(float)
+        win = max(3, int(self.RMS_SEC * fs))
+        num = uniform_filter1d((X - recon_x) ** 2 * m[None, :], win, axis=1, mode='constant')
+        den = uniform_filter1d(m, win, mode='constant')
+        rms = np.sqrt(np.maximum(num, 0.0) / np.maximum(den, 1e-9)[None, :])
+        return ((den >= 0.4) & judged_x)[None, :] & allowed & (rms >= thr)
+
+    def _tile_spans(self, reader, tile0, pause=None):
+        """{lead name: [(t0, t1), ...]} of the artifact in the tile
+        [tile0, tile0 + TILE_SEC) (steps 1-5 of the class note). `pause`
+        is called between leads and every PAUSE_BEATS beats."""
+        pause = pause or (lambda: None)
+        from scipy.ndimage import binary_closing, maximum_filter1d, minimum_filter1d, uniform_filter1d
+        try:
+            from ..analysis_pipeline import ADC_CLIP_HIGH, ADC_CLIP_LOW, DERIVED_LEAD_SOURCES
+            from ..pqrst_measure import IDENTICAL_LEADS, IDENTICAL_LEADS_CORR
+        except ImportError:
+            from ecg.holter.analysis_pipeline import ADC_CLIP_HIGH, ADC_CLIP_LOW, DERIVED_LEAD_SOURCES
+            from ecg.holter.pqrst_measure import IDENTICAL_LEADS, IDENTICAL_LEADS_CORR
+        fs = float(reader.fs)
+        names = [str(nm) for nm in (getattr(reader, 'lead_names', None) or [])]
+        dur = float(reader.duration_sec)
+        w0, w1 = float(tile0), min(dur, float(tile0) + self.TILE_SEC)
+        if w1 - w0 < 1.0:
+            return {}
+        c0, c1 = max(0.0, w0 - self.CTX_SEC), min(dur, w1 + self.CTX_SEC)
+        r0, r1 = max(0.0, c0 - self.PAD_SEC), min(dur, c1 + self.PAD_SEC)
+        blk = reader.read_range(r0, r1)
+        if blk is None:
+            return {}
+        off = int(round((c0 - r0) * fs))
+        L = min(len(names), blk.shape[0])
+        n = min(int(round((c1 - c0) * fs)), blk.shape[1] - off)
+        if L == 0 or n < int(fs):
+            return {}
+        names = names[:L]
+        raw = np.asarray(blk[:L, off:off + n], dtype=float)
+        X = np.empty((L, n))
+        for i in range(L):
+            pause()
+            X[i] = display_filter_block(np.asarray(blk[i], dtype=float), fs, r0, baseline_on=True)[0][off:off + n]
+
+        # Steps 1-3: each lead against its beats' templates.
+        pre, post = int(self.PRE_SEC * fs), int(self.POST_SEC * fs)
+        i0, i1 = np.searchsorted(self._t, [c0, c1])
+        t_sel, lab, rr = self._t[i0:i1], self._lab[i0:i1], self._rr[i0:i1]
+        qrs = self._qrs[i0:i1]
+        pos = np.round((t_sel - c0) * fs).astype(int)
+        halves = np.minimum(np.round((np.where(qrs > 0, qrs, 100.0) / 2000.0 + self.CORE_PAD_SEC) * fs).astype(int), pre)
+        inside = (pos - pre >= 0) & (pos + post <= n)
+        own = np.isin(lab, ('N', 'Q')) & inside
+        src = np.flatnonzero(own)
+        judged = np.zeros(n, dtype=bool)
+        res_flag = np.zeros((L, n), dtype=bool)
+        ratio = np.full((L, n), np.nan)
+        common = 0.0
+        fallback = []                      # step 2b: (beat, its template or None)
+        if src.size >= self.MIN_TEMPLATE:
+            judged[:] = True
+            Wn = np.stack([X[:, pos[k] - pre:pos[k] + post] for k in src])
+            t_src, rr_src, is_n = t_sel[src], rr[src], lab[src] == 'N'
+            recon = np.zeros((L, n))
+            owner = np.full(n, -1)         # the beat whose template recon holds
+            matched = np.zeros(len(t_sel), dtype=bool)
+            max_lag = int(self.LAG_SEC * fs)
+            with np.errstate(invalid='ignore'):
+                for k in range(len(t_sel)):
+                    if k % self.PAUSE_BEATS == 0:
+                        pause()
+                    if own[k]:
+                        near = np.flatnonzero(is_n & (np.abs(t_src - t_sel[k]) <= self.NEIGH_SEC)
+                                              & (rr_src >= rr[k] / self.RR_MATCH) & (rr_src <= rr[k] * self.RR_MATCH))
+                        if near.size >= self.MIN_TEMPLATE:
+                            nn = near[np.argsort(np.abs(t_src[near] - t_sel[k]))[:self.K]]
+                            tpl = np.median(Wn[nn], axis=0)
+                            h = int(halves[k])
+                            lag = self._match_lag(X, int(pos[k]), h, tpl[:, pre - h:pre + h], max_lag, pre, post)
+                            if lag is not None:
+                                pos[k] += lag
+                                recon[:, pos[k] - pre:pos[k] + post] = tpl
+                                owner[pos[k] - pre:pos[k] + post] = k
+                                matched[k] = True
+                                continue
+                            if lab[k] == 'Q':
+                                fallback.append((k, tpl))
+                        else:
+                            fallback.append((k, None))
+                    # V / S / P beat, or another shape: its window is not judged
+                    # (a step 2b beat's marks come on top, below)
+                    judged[max(0, pos[k] - pre):min(n, pos[k] + post)] = False
+            # The baseline between beat windows is judged against 0 only
+            # after a beat that matched its template (a PVC's T wave can run
+            # past its window); before the first beat it is not judged.
+            covered = np.zeros(n, dtype=bool)
+            for p in pos:
+                covered[max(0, p - pre):min(n, p + post)] = True
+            for a, b in _true_runs(~covered):
+                prev = np.flatnonzero(pos < a)
+                if prev.size == 0 or not matched[prev[-1]]:
+                    judged[a:b] = False
+        core = np.zeros(n, dtype=bool)     # QRS cores: not judged; clipping there is a tall QRS
+        for p, h in zip(pos, halves):
+            core[max(0, p - h):min(n, p + h)] = True
+        judged &= ~core
+        win = max(3, int(self.RMS_SEC * fs))
+        if src.size >= self.MIN_TEMPLATE:
+            own_ptp = np.ptp(np.median(Wn[is_n] if is_n.sum() >= self.MIN_TEMPLATE else Wn, axis=0), axis=1)
+            common = float(np.median(own_ptp[own_ptp > 0])) if np.any(own_ptp > 0) else 0.0
+            if common > 0:
+                m = judged.astype(float)
+                num = uniform_filter1d((X - recon) ** 2 * m[None, :], win, axis=1, mode='constant')
+                den = uniform_filter1d(m, win, mode='constant')
+                rms = np.sqrt(np.maximum(num, 0.0) / np.maximum(den, 1e-9)[None, :])
+                ok = (den >= 0.4) & judged
+                ratio[:, ok] = rms[:, ok] / common
+                res_flag = ok[None, :] & (rms >= self.RES_RATIO * common)
+                # Step 2b: marks of the N / Q beats left out above, added
+                # (judged, ratio and the rest stay as steps 1-3 left them).
+                res_flag |= self._q_beat_flags(reader, X, names, t_sel, rr, pos, halves, own, fallback,
+                                               owner, recon, judged, core, common, pre, post, max_lag, pause)
+
+        # Step 4: ADC clipping.
+        rail = (raw <= ADC_CLIP_LOW) | (raw >= ADC_CLIP_HIGH)
+        stuck = np.zeros_like(rail)
+        long_n = max(2, int(round(self.STUCK_SEC * fs)))
+        for i in range(L):
+            for a, b in _true_runs(rail[i]):
+                if b - a >= long_n:
+                    stuck[i, a:b] = True
+        clip = rail & ~core[None, :]
+        stuck &= ~core[None, :]
+        for i, nm in enumerate(names):
+            srcs = DERIVED_LEAD_SOURCES.get(nm)
+            if srcs and all(s in names for s in srcs):
+                clip[i] = np.logical_or.reduce([clip[names.index(s)] for s in srcs])
+                stuck[i] = np.logical_or.reduce([stuck[names.index(s)] for s in srcs])
+        frac = uniform_filter1d(clip.astype(float), win, axis=1, mode='constant')
+        has_stuck = uniform_filter1d(stuck.astype(float), win, axis=1, mode='constant') > 0.5 / win
+        s1 = max(1, int(fs))
+        ptp1 = maximum_filter1d(X, s1, axis=1) - minimum_filter1d(X, s1, axis=1)
+        flat_ref = common if common > 0 else float(np.median(ptp1))
+        shown_flat = ptp1 < self.FLAT_RATIO * flat_ref
+        with np.errstate(invalid='ignore'):
+            clip = (frac >= self.CLIP_FRAC) & (shown_flat | (has_stuck & ~(ratio < self.CLIP_RATIO)))
+        clip = maximum_filter1d(clip.astype(np.uint8), max(1, int(self.CLIP_DILATE_SEC * fs)) | 1, axis=1).astype(bool)
+        flag = res_flag | clip
+
+        # Step 5: tidy each lead, then the whole episode.
+        close = np.ones(max(1, int(self.CLOSE_SEC * fs)), dtype=bool)
+        bridge = int(self.BRIDGE_SEC * fs)
+        unjudged = _true_runs(~judged)
+        for i in range(L):
+            f = binary_closing(flag[i], structure=close) | flag[i]
+            for a, b in unjudged:
+                if b - a <= bridge and a > 0 and b < n and f[a - 1] and f[b]:
+                    f[a:b] = True
+            flag[i] = f
+        idl = [names.index(nm) for nm in IDENTICAL_LEADS if nm in names]
+        if len(idl) == len(IDENTICAL_LEADS):
+            for a, b in _true_runs(flag.any(axis=0)):
+                seg = X[idl, a:b]
+                if b - a > 5 and np.all(np.std(seg, axis=1) > 0):
+                    cc = np.corrcoef(seg)
+                    if np.all(cc[np.triu_indices(len(idl), 1)] >= IDENTICAL_LEADS_CORR):
+                        flag[:, a:b] = False
+        min_n = int(self.MIN_SEC * fs)
+        for i in range(L):
+            for a, b in _true_runs(flag[i]):
+                if b - a < min_n:
+                    flag[i, a:b] = False
+        episodes = _true_runs(flag.any(axis=0))
+        lone, gap = int(self.LONE_SEC * fs), int(self.LONE_GAP_SEC * fs)
+        for j, (a, b) in enumerate(episodes):
+            if b - a < lone and not any(eb > a - gap and ea < b + gap
+                                        for jj, (ea, eb) in enumerate(episodes) if jj != j):
+                flag[:, a:b] = False
+
+        ta, tb = int(round((w0 - c0) * fs)), int(round((w1 - c0) * fs))
+        out = {}
+        for i in range(L):
+            for a, b in _true_runs(flag[i, ta:tb]):
+                out.setdefault(names[i], []).append((w0 + a / fs, w0 + b / fs))
+        return out
+
+
+# Pieces of the lead artifact closer than this share one "A" on lead I (the
+# mains wiggle's letters use the same gap).
+LEAD_ARTIFACT_LETTER_GAP_SEC = 0.5
+
+
+def apply_lead_artifact_marks(canvases, marks, skip_spans=(), frame=True, held=False):
+    """Give every Full Disclosure strip its lead's electrode artifact
+    (LeadArtifactMarks; c._lead_artifact_sec, coloured on that lead) and
+    every strip the episodes over all leads (c._lead_artifact_episodes_sec,
+    drawn as one "A" each on lead I), in recording seconds; repaint the
+    strips whose marks changed. Nothing inside `skip_spans` (Ventricular
+    Fibrillation: no beats to judge against). `marks` None: no marks (the
+    ectopic beats detector has not run yet). Call after set_data() on all
+    canvases (frame True; held True while the scrollbar is held), and on
+    marks.tile_ready (frame False: not a new frame, see
+    LeadArtifactMarks.spans_between)."""
+    shown = [(float(getattr(c, '_start_sec', 0.0) or 0.0),
+              float(getattr(c, '_start_sec', 0.0) or 0.0)
+              + np.asarray(c._data).size / float(getattr(c, '_fs', 500) or 500))
+             for c in canvases if getattr(c, '_data', None) is not None and np.asarray(c._data).size]
+    by_lead = {}
+    if marks is not None and shown:
+        by_lead = marks.spans_between(min(a for a, _ in shown), max(b for _, b in shown), frame=frame, held=held)
+    cuts = sorted((float(a), float(b)) for a, b in (skip_spans or []) if float(b) > float(a))
+    if cuts:
+        for name, spans in by_lead.items():
+            kept = []
+            for t0, t1 in spans:
+                pieces = [(t0, t1)]
+                for a, b in cuts:
+                    pieces = [q for p0, p1 in pieces
+                              for q in ((p0, min(p1, a)), (max(p0, b), p1)) if q[1] > q[0]]
+                kept.extend(pieces)
+            by_lead[name] = kept
+    episodes = []
+    for t0, t1 in sorted(s for spans in by_lead.values() for s in spans):
+        if episodes and t0 - episodes[-1][1] < LEAD_ARTIFACT_LETTER_GAP_SEC:
+            episodes[-1][1] = max(episodes[-1][1], t1)
+        else:
+            episodes.append([t0, t1])
+    for c in canvases:
+        data = getattr(c, '_data', None)
+        n = np.asarray(data).size if data is not None else 0
+        s0 = float(getattr(c, '_start_sec', 0.0) or 0.0)
+        s1 = s0 + n / float(getattr(c, '_fs', 500) or 500)
+        mine = sorted((t0, t1) for t0, t1 in by_lead.get(getattr(c, 'lead_name', ''), []) if t1 > s0 and t0 < s1)
+        eps = [tuple(e) for e in episodes if e[1] > s0 and e[0] < s1]
+        if mine != getattr(c, '_lead_artifact_sec', None) or eps != getattr(c, '_lead_artifact_episodes_sec', None):
+            c._lead_artifact_sec = mine
+            c._lead_artifact_episodes_sec = eps
+            c.update()
 
 
 # 6. HOLTER RR / HR TREND CANVAS
@@ -1454,12 +2136,22 @@ def _trace_points(xs, ys, width):
     highest sample (in time order) -- what the other samples of that column
     would have drawn lies between those two on the same column. Flat
     stretches (asystole, lead off) give one point per column."""
+    keep = _trace_keep(xs, ys, width)
+    if keep is None:
+        return xs, ys
+    return xs[keep], ys[keep]
+
+
+def _trace_keep(xs, ys, width):
+    """Indices of the samples _trace_points draws through, or None for all
+    of them. Also used by paintEvent to split the strip's whole trace into
+    pieces (a lead's electrode artifact) without thinning each piece again."""
     n = xs.size
     if width <= 0 or n < 3:
-        return xs, ys
+        return None
     col = np.minimum(xs.astype(np.int64), int(width) - 1)        # monotonic: xs = index * x_scale
     if n <= 2 * (int(col[-1]) - int(col[0]) + 1):
-        return xs, ys
+        return None
     starts = np.flatnonzero(np.diff(col)) + 1
     bounds = np.concatenate(([0], starts))
     counts = np.diff(np.concatenate((bounds, [n])))
@@ -1469,8 +2161,7 @@ def _trace_points(xs, ys, width):
     cand_max = np.flatnonzero(ys == maxs)
     _, first_min = np.unique(col[cand_min], return_index=True)   # first sample at the column's minimum
     _, first_max = np.unique(col[cand_max], return_index=True)
-    keep = np.union1d(cand_min[first_min], cand_max[first_max])
-    return xs[keep], ys[keep]
+    return np.union1d(cand_min[first_min], cand_max[first_max])
 
 
 def _polyline(xs, ys):
@@ -2610,17 +3301,79 @@ class ECGStripCanvas(QWidget):
         # column, a 2 Min strip 37, and the 60,000 lineTo calls of one 2 Min
         # frame were ~30 ms of it. xs / ys stay full length: the coloured
         # sub-segments and the marks below index them by sample.
+        # This lead's electrode artifact (LeadArtifactMarks, set by Full
+        # Disclosure via apply_lead_artifact_marks) is drawn as part of the
+        # trace, in the Artifact colour at the trace's own width, and the
+        # trace is drawn around it -- one stretch can be the whole strip on
+        # several leads: over the trace at the marks' wider pen it took a
+        # 10 s drag step from 29 to 75 ms median, and at the trace's width
+        # on top of it the colour blended into the trace's (2026-12-16).
+        # The trace's points are thinned once (_trace_keep) and cut into
+        # pieces that share their end points. The marks below still go on
+        # top (a PVC inside it keeps its colour).
+        art_spans = []
+        if not self._disable_all_coloring:
+            for t0, t1 in sorted(getattr(self, '_lead_artifact_sec', None) or []):
+                start_idx = max(0, int((t0 - self._start_sec) * self._fs))
+                end_idx = min(n - 1, int((t1 - self._start_sec) * self._fs))
+                if end_idx <= start_idx:
+                    continue
+                if art_spans and start_idx <= art_spans[-1][1]:
+                    art_spans[-1][1] = max(art_spans[-1][1], end_idx)
+                else:
+                    art_spans.append([start_idx, end_idx])
+
+        def _draw_points(pxs, pys):
+            piece = _polyline(pxs, pys)
+            if piece is not None:
+                painter.drawPolyline(piece)
+            else:
+                piece_path = QPainterPath()
+                piece_path.moveTo(pxs[0], pys[0])
+                for xv, yv in zip(pxs[1:].tolist(), pys[1:].tolist()):
+                    piece_path.lineTo(xv, yv)
+                painter.drawPath(piece_path)
+
         painter.setPen(default_pen)
-        txs, tys = _trace_points(xs, ys, w)
-        poly = _polyline(txs, tys)
-        if poly is not None:
-            painter.drawPolyline(poly)
+        if art_spans:
+            keep = _trace_keep(xs, ys, w)
+            if keep is None:
+                keep = np.arange(n)
+            txs, tys = xs[keep], ys[keep]
+            pieces, done = [], 0          # (first, last point, artifact?) in the thinned trace
+            for start_idx, end_idx in art_spans:
+                ka = int(np.searchsorted(keep, start_idx, 'left'))
+                kb = int(np.searchsorted(keep, end_idx, 'right')) - 1
+                if kb <= ka:
+                    continue              # narrower than one pixel column here
+                if ka > done:
+                    pieces.append((done, ka, False))
+                pieces.append((ka, kb, True))
+                done = kb
+            if done < len(keep) - 1:
+                pieces.append((done, len(keep) - 1, False))
+            for i, j, is_art in pieces:
+                if not is_art:
+                    _draw_points(txs[i:j + 1], tys[i:j + 1])
+            art_pen = QPen(QColor(AUTO_ARTIFACT_COLOR))
+            art_pen.setWidthF(self._pen_width)
+            art_pen.setCapStyle(Qt.RoundCap)
+            art_pen.setJoinStyle(Qt.RoundJoin)
+            painter.setPen(art_pen)
+            for i, j, is_art in pieces:
+                if is_art:
+                    _draw_points(txs[i:j + 1], tys[i:j + 1])
         else:
-            trace_path = QPainterPath()
-            trace_path.moveTo(txs[0], tys[0])
-            for xv, yv in zip(txs[1:].tolist(), tys[1:].tolist()):
-                trace_path.lineTo(xv, yv)
-            painter.drawPath(trace_path)
+            txs, tys = _trace_points(xs, ys, w)
+            poly = _polyline(txs, tys)
+            if poly is not None:
+                painter.drawPolyline(poly)
+            else:
+                trace_path = QPainterPath()
+                trace_path.moveTo(txs[0], tys[0])
+                for xv, yv in zip(txs[1:].tolist(), tys[1:].tolist()):
+                    trace_path.lineTo(xv, yv)
+                painter.drawPath(trace_path)
 
         # Overlay colored sub-segments (arrhythmia regions / annotated beats) on top
         # of the base trace. Each goes through the same per-pixel-column points
@@ -2649,7 +3402,14 @@ class ECGStripCanvas(QWidget):
                     seg_path.lineTo(xv, yv)
                 painter.drawPath(seg_path)
 
-        artifact_wiggle = getattr(self, '_artifact_wiggle', [])
+        # The "A" letters on lead I: the mains wiggle's and the electrode
+        # artifact episodes' (on any lead, apply_lead_artifact_marks).
+        artifact_wiggle = list(getattr(self, '_artifact_wiggle', []))
+        for t0, t1 in getattr(self, '_lead_artifact_episodes_sec', None) or []:
+            s_idx = max(0, int((t0 - self._start_sec) * self._fs))
+            e_idx = min(n - 1, int((t1 - self._start_sec) * self._fs))
+            if s_idx <= e_idx:
+                artifact_wiggle.append((s_idx, e_idx))
         if artifact_wiggle and not self._disable_all_coloring and getattr(self, 'lead_name', '') == 'I':
             painter.save()
             mark_font = painter.font()
@@ -2658,11 +3418,12 @@ class ECGStripCanvas(QWidget):
             painter.setFont(mark_font)
             painter.setPen(QColor(AUTO_ARTIFACT_COLOR))
             fm = painter.fontMetrics()
-            # One "A" per wiggle: pieces split by a QRS (< 0.5 s apart) share it.
+            # One "A" per wiggle / episode: pieces split by a QRS (< 0.5 s
+            # apart) share it, and so do a wiggle and an episode that meet.
             groups = []
-            for start_idx, end_idx in artifact_wiggle:
+            for start_idx, end_idx in sorted(artifact_wiggle):
                 if groups and start_idx - groups[-1][1] < int(0.5 * self._fs):
-                    groups[-1][1] = end_idx
+                    groups[-1][1] = max(groups[-1][1], end_idx)
                 else:
                     groups.append([start_idx, end_idx])
             for start_idx, end_idx in groups:
@@ -4160,6 +4921,3 @@ class STTMarkerCanvas(QWidget):
                 painter.drawText(x + 5, 15, marker_labels[name])
 
         painter.end()
-
-
-

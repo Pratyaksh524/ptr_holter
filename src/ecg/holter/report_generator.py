@@ -3562,7 +3562,14 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     arrhy_cell_center = ParagraphStyle('ArrhyCellCenter', parent=styles['Normal'],
                                        fontSize=8.5, leading=11, textColor=DARK, alignment=TA_CENTER)
 
-    if filtered_arrhy_counts:
+    # No Artifact / Unidentified row (_NOT_ARRHYTHMIA_LABELS, as page 1's
+    # "Arrhythmias detected" list); when they are all there is, the "No
+    # significant arrhythmias" line below. The EVENT TIMELINE (2B) still
+    # lists them.
+    arrhy_table_counts = {k: v for k, v in filtered_arrhy_counts.items()
+                          if str(k).strip().lower() not in _NOT_ARRHYTHMIA_LABELS}
+
+    if arrhy_table_counts:
         arrhy_data = [[
             Paragraph("Arrhythmia Type", arrhy_hdr_style),
             Paragraph("Episodes", arrhy_hdr_center),
@@ -3570,7 +3577,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             Paragraph("Source", arrhy_hdr_center)
         ]]
 
-        for label, count in sorted(filtered_arrhy_counts.items(), key=lambda x: -x[1]):
+        for label, count in sorted(arrhy_table_counts.items(), key=lambda x: -x[1]):
             # Determine source
             source = []
             if label in arrhy_counts or label in auto_segment_counts:
@@ -5454,10 +5461,22 @@ def _compute_interval_stats(session_dir: str, auto_segment_events=None) -> dict:
         return stats
 
 
+# Labels left out of page 1's "Arrhythmias detected" list (the user,
+# 2026-12-16: "Artifact, unidetified vale episodes ko Arrhythmias detected
+# list se hata do") and of the NUMERICAL SUMMARY TABLE's ARRHYTHMIA SUMMARY
+# rows ("Numerical Summary Table vale me Arrthymia summary k arrthymia type
+# se bhi hta do ye dono"): noise and an unreadable stretch, not a rhythm
+# finding. Those two only -- page 1's "summary shows" sentence before the
+# list and the EVENT TIMELINE still show them.
+_NOT_ARRHYTHMIA_LABELS = ('artifact', 'unidentified')
+
+
 def _auto_conclusion(summary: dict, filtered_arrhy_counts: Optional[dict] = None) -> str:
     """
     Generate an auto-summary conclusion text.
     User request: Only show rhythm/arrhythmia findings, nothing extra.
+    Artifact and Unidentified episodes are not listed (_NOT_ARRHYTHMIA_LABELS);
+    when they are all there is, there is no "Arrhythmias detected" sentence.
     """
     lines = []
     arrhy = filtered_arrhy_counts if filtered_arrhy_counts is not None else summary.get('arrhythmia_counts', {})
@@ -5465,9 +5484,11 @@ def _auto_conclusion(summary: dict, filtered_arrhy_counts: Optional[dict] = None
     if not arrhy:
         lines.append("Normal sinus rhythm throughout the recording with no significant arrhythmias.")
     else:
-        # Print detected issues/arrhythmias
-        arrhy_list = ', '.join(f"{k} ({v} episode{'s' if v > 1 else ''})" for k, v in arrhy.items())
-        lines.append(f"Arrhythmias detected: {arrhy_list}.")
+        # Print detected issues/arrhythmias (not Artifact / Unidentified)
+        listed = {k: v for k, v in arrhy.items() if str(k).strip().lower() not in _NOT_ARRHYTHMIA_LABELS}
+        if listed:
+            arrhy_list = ', '.join(f"{k} ({v} episode{'s' if v > 1 else ''})" for k, v in listed.items())
+            lines.append(f"Arrhythmias detected: {arrhy_list}.")
 
     return " ".join(lines)
 
