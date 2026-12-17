@@ -4712,9 +4712,10 @@ class HolterFullDisclosureDialog(QDialog):
             print(f"[Full Disclosure] Could not save manual beats: {e}")
     
     def _delete_beat_at_position(self, click_x: int):
-        """Delete the beat at the clicked position (Parallel single), or the
-        Parallel multiple marking under the right-click
-        (_delete_multi_marking_at)."""
+        """Delete the beat at the clicked position (Parallel single), or, in
+        Parallel multiple, the marking under the right-click: a Parallel
+        multiple marking (_delete_multi_marking_at), else a beat marked on
+        its own (_delete_lone_marked_beat_at)."""
         self._snapshot_state('delete_beat')
 
         # Parallel multiple: only the marking the right-click is on
@@ -4724,8 +4725,14 @@ class HolterFullDisclosureDialog(QDialog):
         # there, so the marking under the right-click stayed (E66) -- and
         # with fewer than two lines every Parallel multiple marking starting
         # in the strip on screen.
+        # A beat marked on its own in Parallel multiple (one left click or
+        # none, then the label: _label_beat marks the one beat as Parallel
+        # single does, no batch) is such a marking too (2026-12-17, the
+        # user: "only one beat pr mark krega ... right click se delete
+        # krega ... delete vo color vala kyu nhi ho rhaa"; E73).
         if self._selection_mode == 'parallel_multi':
-            if not self._delete_multi_marking_at(click_x):
+            if not (self._delete_multi_marking_at(click_x)
+                    or self._delete_lone_marked_beat_at(click_x)):
                 # nothing deleted -> nothing for Undo to take back
                 self._undo_stack.pop()
                 if hasattr(self, 'btn_undo'):
@@ -4813,6 +4820,18 @@ class HolterFullDisclosureDialog(QDialog):
         # Persist the deletion to disk
         self._save_manual_beats()
 
+    def _lead_i_click_sec(self, click_x: int):
+        """The recording time (s) at canvas-frame x `click_x`, read on Lead
+        I's strip; None when it has no data on screen."""
+        from PyQt5.QtCore import QPoint
+        ref = next((c for c in self._canvases if c.lead_name == 'I'), None)
+        data = getattr(ref, '_data', None)
+        if ref is None or data is None or len(data) == 0 or ref.width() <= 0:
+            return None
+        w = ref.width()
+        local_x = max(0, min(w, ref.mapFrom(self._canvas_frame, QPoint(int(click_x), 0)).x()))
+        return ref._start_sec + (local_x / float(w)) * (len(data) / ref._fs)
+
     # A right-click this close (s) to a Parallel multiple marking's span is
     # on it: half the width of the QRS a marking colours (+/- 60 ms in
     # ECGStripCanvas), so a marking with its span on one beat is hit too.
@@ -4829,15 +4848,9 @@ class HolterFullDisclosureDialog(QDialog):
         Nothing else: no other marking, not the yellow lines; nothing at
         all when no marking is under the click. True when one was
         deleted."""
-        from PyQt5.QtCore import QPoint
-        ref = next((c for c in self._canvases if c.lead_name == 'I'), None)
-        data = getattr(ref, '_data', None)
-        if ref is None or data is None or len(data) == 0 or ref.width() <= 0:
+        click_ts = self._lead_i_click_sec(click_x)
+        if click_ts is None:
             return False
-        data_len = len(data)
-        w = ref.width()
-        local_x = max(0, min(w, ref.mapFrom(self._canvas_frame, QPoint(int(click_x), 0)).x()))
-        click_ts = ref._start_sec + (local_x / float(w)) * (data_len / ref._fs)
 
         marking_sources = ('manual_parallel_multi', 'restored_parallel_multi')
         events = getattr(self._engine, '_structured_events', None) or []
@@ -4883,6 +4896,67 @@ class HolterFullDisclosureDialog(QDialog):
         self._event_index_dirty = True
         print(f"[Full Disclosure] Deleted Parallel multiple marking '{target.get('label_full', target.get('label'))}' "
               f"{float(target.get('timestamp', 0.0)):.3f}-{float(target.get('end_timestamp', 0.0)):.3f}s")
+        # saved before the redraw, which reads the beats back
+        self._save_manual_beats()
+        self._update_canvases(self._current_start)
+        return True
+
+    # A right-click this close (s) to a beat marked on its own is on it: the
+    # 150 ms _label_beat snapped the marking to its beat with (Parallel
+    # single's Delete snaps with it too).
+    _LONE_MARK_HIT_SEC = 0.15
+
+    def _delete_lone_marked_beat_at(self, click_x: int) -> bool:
+        """Delete, in Parallel multiple, the beat marked on its own nearest
+        the right-click (within _LONE_MARK_HIT_SEC; E73): a manual beat
+        that is not part of a Parallel multiple marking (no batch_id) --
+        marked in Parallel multiple with fewer than two lines (one left
+        click, or none: _label_beat then marks the one beat as Parallel
+        single does) or in Parallel single. Taken out of the strips, the
+        engine and manual_beats.json as Parallel single's Delete takes a
+        beat out. One beat only; a beat that is not marked is never taken.
+        True when one was deleted."""
+        click_ts = self._lead_i_click_sec(click_x)
+        if click_ts is None:
+            return False
+
+        def lone(b):
+            return bool(b.get('is_manual', False)) and b.get('batch_id') is None
+
+        def ts(b):
+            return float(b.get('timestamp', 0.0) or 0.0)
+
+        engine_lists = [m['all_beats'] for m in (getattr(self._engine, '_metrics', None) or [])
+                        if m.get('all_beats')]
+        strip_lists = [c._beat_annotations for c in self._canvases if getattr(c, '_beat_annotations', None)]
+        near = [ts(b) for beats in engine_lists + strip_lists for b in beats
+                if lone(b) and abs(ts(b) - click_ts) <= self._LONE_MARK_HIT_SEC]
+        if not near:
+            print(f"[Full Disclosure] Delete: no marked beat at {click_ts:.3f}s -- nothing deleted")
+            return False
+        target = min(near, key=lambda t: abs(t - click_ts))
+
+        def drop_nearest(lists):
+            # the one marked beat of this store nearest the target (a store
+            # may hold it at a slightly different time, within the snap)
+            found = [(beats, i) for beats in lists for i, b in enumerate(beats)
+                     if lone(b) and abs(ts(b) - target) <= self._LONE_MARK_HIT_SEC]
+            if found:
+                beats, i = min(found, key=lambda bi: abs(ts(bi[0][bi[1]]) - target))
+                label = beats[i].get('label')
+                del beats[i]
+                return label
+            return None
+
+        label = drop_nearest(engine_lists)
+        for c in self._canvases:
+            if getattr(c, '_beat_annotations', None):
+                label = drop_nearest([c._beat_annotations]) or label
+            c.update()
+        if getattr(self, '_pending_manual_beats', None):
+            drop_nearest([self._pending_manual_beats])
+        self._beat_index_dirty = True
+        print(f"[Full Disclosure] Deleted the beat marked '{label}' at {target:.3f}s")
         # saved before the redraw, which reads the beats back
         self._save_manual_beats()
         self._update_canvases(self._current_start)
