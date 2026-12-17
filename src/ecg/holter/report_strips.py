@@ -1063,7 +1063,9 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
 # ----------------------------------------------------------------------
 class ReportStripOverlay(QWidget):
     """Transparent layer over Full Disclosure's canvas frame that draws
-    every strip of the report as a dashed box across all leads, with its tag
+    every strip of the report as a dashed box across all leads -- its border
+    only, the trace inside left as it is (2026-12-17, the user: "strip k
+    andar fill in color nhi aan chaiye") -- with its tag
     at the bottom of the first lead's row -- clear of the segment labels (top
     of the frame) and of the HR / RR numbers the strips draw above the trace.
     The doctor's strips are tagged "STRIP", the auto ones "AUTO" (amber
@@ -1101,7 +1103,6 @@ class ReportStripOverlay(QWidget):
         painter.setRenderHint(QPainter.Antialiasing, False)
         h = self.height()
         col = QColor(STRIP_BOX_COLOR)
-        fill = QColor(col.red(), col.green(), col.blue(), 20)
         pen = QPen(col, 2, Qt.CustomDashLine)
         pen.setDashPattern([5, 4])
         font = QFont(painter.font())
@@ -1116,7 +1117,6 @@ class ReportStripOverlay(QWidget):
                 continue
             sx = x0 + (max(a, v0) - v0) * scale
             ex = x0 + (min(b, v1) - v0) * scale
-            painter.fillRect(QRectF(sx, 0, ex - sx, h), fill)
             painter.setPen(pen)
             painter.drawLine(int(sx), 1, int(ex), 1)
             painter.drawLine(int(sx), h - 2, int(ex), h - 2)

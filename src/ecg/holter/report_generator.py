@@ -4219,6 +4219,19 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                     print(f"[HolterReport] Could not load manual beats: {_mb_e}")
                     manual_beats = []
             
+            # A manual beat's colour is its letter's
+            # (holter_full_disclosure.PARALLEL_LABEL_COLORS), as Full
+            # Disclosure draws it, not the copy saved with it: a Conduction
+            # beat saved orange (#FFA500) before 2026-12-17 prints blue too
+            # (the user: "report me bhi Conduction ka rang neela kar do").
+            # Without that map, the saved colour.
+            import re as _re
+            try:
+                from . import holter_full_disclosure as _fd_module
+                _beat_colors = dict(_fd_module.PARALLEL_LABEL_COLORS)
+            except Exception:
+                _fd_module, _beat_colors = None, {}
+
             n_chunks = int(np.ceil(dur / chunk_sec))
             if n_chunks == 0: n_chunks = 1
 
@@ -4232,6 +4245,13 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                 source_mtime = max(source_mtime, os.path.getmtime(__file__))
             except OSError:
                 pass
+            # ... and, when there are manual beats, when their colours'
+            # file changes (_beat_colors)
+            if manual_beats and _fd_module is not None:
+                try:
+                    source_mtime = max(source_mtime, os.path.getmtime(_fd_module.__file__))
+                except (OSError, TypeError, AttributeError):
+                    pass
             
             # Iterate by pages
             for page_idx in range(int(np.ceil(n_chunks / rows_per_page))):
@@ -4315,8 +4335,13 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                             ts = float(mb.get('timestamp', -1.0))
                             if start_t <= ts < end_t:
                                 lbl   = str(mb.get('label', 'N'))
-                                # Convert stored hex color (#RRGGBB) to matplotlib-compatible tuple
-                                raw_col = str(mb.get('color', '#FF0000'))
+                                # The colour of the label's letter
+                                # (_beat_colors), else the stored hex color
+                                # (#RRGGBB); converted to a
+                                # matplotlib-compatible tuple
+                                _letter = _re.search(r'\(([A-Z])\)$', lbl)
+                                raw_col = ((_beat_colors.get(_letter.group(1)) if _letter else None)
+                                           or str(mb.get('color', '#FF0000')))
                                 try:
                                     import matplotlib.colors as mcolors
                                     marker_color = mcolors.to_rgba(raw_col)
@@ -6068,9 +6093,11 @@ def _compute_interval_stats(session_dir: str, auto_segment_events=None) -> dict:
 # list se hata do") and of the NUMERICAL SUMMARY TABLE's ARRHYTHMIA SUMMARY
 # rows ("Numerical Summary Table vale me Arrthymia summary k arrthymia type
 # se bhi hta do ye dono"): noise and an unreadable stretch, not a rhythm
-# finding. Those two only -- page 1's "summary shows" sentence before the
-# list and the EVENT TIMELINE still show them.
-_NOT_ARRHYTHMIA_LABELS = ('artifact', 'unidentified')
+# finding. Those two only, and the Full Disclosure's manual "Artifact (X)"
+# marking (holter_full_disclosure.MANUAL_ARTIFACT_LABEL, 2026-12-17) with
+# them -- page 1's "summary shows" sentence before the list and the EVENT
+# TIMELINE still show them.
+_NOT_ARRHYTHMIA_LABELS = ('artifact', 'unidentified', 'artifact (x)')
 
 
 def _auto_conclusion(summary: dict, filtered_arrhy_counts: Optional[dict] = None) -> str:

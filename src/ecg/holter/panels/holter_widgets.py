@@ -359,8 +359,8 @@ class StableBeatTimes:
     on the strip at one position, 2 peaks 1 s further on, and all the RR / HR
     numbers gone. Here a chunk's peaks depend only on that chunk (+/-
     KEEP_PAD_SEC, so a beat on a chunk edge is still found; peaks outside
-    the chunk are dropped, and two found within 0.2 s of each other at a
-    join count once, as in the detector). The chunk is read with
+    the chunk are dropped, and two found close together at a join count
+    once -- see peaks_between). The chunk is read with
     FILTER_PAD_SEC of real samples around it only to run the display filters
     (they bend the first / last second of a short slice).
 
@@ -375,6 +375,11 @@ class StableBeatTimes:
     FILTER_PAD_SEC = 2.0
     ALT_LEADS = ('II', 'V5', 'V6', 'V4', 'V3', 'V2', 'aVF')
     MIN_GAP_SEC = 0.2
+    # peaks_between: closer than FAST_GAP_SEC is the same beat; FAST_GAP_SEC
+    # to MIN_GAP_SEC is a fast-rate beat (pan_tompkins' FAST_GAP_SEC and
+    # FAST_MIDDLE_FRAC, FIX-PT5).
+    FAST_GAP_SEC = 0.16
+    FAST_MIDDLE_FRAC = 0.80
     HOLE_SEC = 2.0
 
     def __init__(self, reader):
@@ -449,18 +454,49 @@ class StableBeatTimes:
             best = own + fill
         return sorted(t for t in (t_a + int(p) / fs for p in best) if c0 <= t < c1)
 
+    def _peaks_of(self, k):
+        if k not in self._cache:
+            self._cache[k] = self._chunk_peaks(k)
+        return self._cache[k]
+
     def peaks_between(self, start_sec, end_sec):
-        """Sorted peak times (s) inside [start_sec, end_sec]."""
+        """Sorted peak times (s) inside [start_sec, end_sec].
+
+        The chunks' peaks are joined in time order. A peak less than
+        FAST_GAP_SEC after the one kept before it is that same beat and is
+        dropped. One FAST_GAP_SEC to MIN_GAP_SEC after it:
+          - from the same chunk: kept. Pan-Tompkins keeps a peak that close
+            only as a fast-rate beat (FIX-PT5: QRS-sized, midway, in a run).
+          - at a chunk join (the two from different chunks): kept only when
+            it sits midway between the peak before it and the one after it
+            (shorter gap >= FAST_MIDDLE_FRAC x longer, FIX-PT5's own test),
+            i.e. inside a fast run; otherwise dropped, as before.
+        Until 2026-12-17 (E2) every peak under MIN_GAP_SEC was dropped, and
+        an RR of exactly 0.2 s comes out as 0.19999... in floats: 2026-11-12
+        16:19:27 NoWander 203-263 s (300 bpm) had 299 beats in the chunks,
+        194 on the strip (~192 bpm). The join test keeps out the two 300+
+        bpm readings a plain 0.16 s join gave, each where one chunk's chosen
+        lead saw noise next to the other chunk's real beat: 2026-10-30
+        14:55:20 at 450.15 s (V3 noise 194 ms after a QRS; 309 bpm where the
+        rhythm is 87) and 2026-11-27 14:38:41 at 130.0 s (a real beat 198 ms
+        after Lead I noise at 129.80 s)."""
         dur = float(self._reader.duration_sec)
         k0 = int(max(0.0, start_sec) // self.CHUNK_SEC)
         k1 = int(min(dur, end_sec) // self.CHUNK_SEC)
-        merged = []
+        merged, merged_k = [], None
         for k in range(k0, k1 + 1):
-            if k not in self._cache:
-                self._cache[k] = self._chunk_peaks(k)
-            for t in self._cache[k]:
-                if not merged or t - merged[-1] >= self.MIN_GAP_SEC:
-                    merged.append(t)
+            peaks = self._peaks_of(k)
+            for i, t in enumerate(peaks):
+                if merged:
+                    gap = t - merged[-1]
+                    if gap < self.FAST_GAP_SEC:
+                        continue
+                    if gap < self.MIN_GAP_SEC and merged_k != k:
+                        nxt = peaks[i + 1] if i + 1 < len(peaks) else next(iter(self._peaks_of(k + 1)), None)
+                        if nxt is None or min(gap, nxt - t) < self.FAST_MIDDLE_FRAC * max(gap, nxt - t):
+                            continue
+                merged.append(t)
+                merged_k = k
         return [t for t in merged if start_sec <= t <= end_sec]
 
 
