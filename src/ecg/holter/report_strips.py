@@ -1,0 +1,1429 @@
+"""
+ecg/holter/report_strips.py
+===========================
+Report strips -- the whole feature in this one file (2026-12-11, the user:
+one new file, its logic in separate functions; the other files only call
+into it). Four parts:
+
+  PART 1  The strips file, one strip, the Add Event popup's defaults
+  PART 2  Auto strips: where each one goes, from the report's own numbers
+  PART 3  The report's ECG STRIPS pages (just before Full Disclosure)
+  PART 4  Full Disclosure: the dashed boxes and the controller (add / edit /
+          delete, Undo, right-click menu, the auto strips on a worker thread)
+
+What a strip is (the user's decisions, 2026-12-11):
+  * A fixed stretch of the recording that goes into the report as an ECG
+    strip: start and end in the recording's own (system) time, HH:MM:SS.
+    A strip the doctor adds starts at the Add Event popup's "Strip start
+    time" and lasts its "Print Len." (default 7 s, as an event in Full
+    Disclosure); it is not moved to centre on an event.
+  * Default leads II + V1 + V5 (DEFAULT_STRIP_LEADS): II shows the P wave,
+    V1 the P / flutter waves and the bundle branch pattern, V5 the ST
+    segment. The popup's "3-CH" choice uses them.
+  * In the report each strip has a 1 minute context line under it
+    (CONTEXT_SEC); the ECG STRIPS pages come right before Full Disclosure.
+  * In Full Disclosure every strip of the report is a dashed box over the
+    strips (ReportStripOverlay) tagged "STRIP  label  start - end" (the
+    doctor's) or "AUTO  ..." (auto), so the doctor sees it is already in the
+    report. Right-click inside the box: "Edit strip" (the Add Event popup,
+    filled in) and "Delete strip" / "Delete auto strip". Each one is a Full
+    Disclosure Undo step.
+
+Saved in the recording folder as STRIPS_FILENAME (report_strips.json):
+    {"version": 1, "strips": [ {strip}, ... ],
+     "deleted_auto": [ {"kind", "event_sec", "label", "deleted"}, ... ]}
+one {strip} per strip the doctor added or edited, see make_strip(); one
+"deleted_auto" entry per kind of an auto strip the doctor deleted
+(is_deleted). Auto strips themselves are not saved. Not an analysis cache:
+re-analysis never deletes it (recording_analysis._RESULT_FILES does not
+list it).
+
+PART 2 -- the auto strips, one per finding, where the report prints it:
+  kind            label                       from (the report's own numbers)
+  max_hr          Max HR <bpm>                page 1 Heart Rate box: the fastest mean of
+                                              5 beats in a row (recording_stats 'hr')
+  min_hr          Min HR <bpm>                the slowest one
+  longest_rr      Longest RR <ms> /           page 1 "Longest RR Interval" (longest_rr);
+                  Longest pause <s>           "pause" when >= PAUSE_SEC (2.0 s)
+  longest_v_run   Longest V run <n>, <bpm>    page 1 VE box: 3+ V beats in a row faster
+                                              than 100 bpm (fast_run_parts), most beats
+  fastest_v_run   Fastest V run <n>, <bpm>    the same runs, the highest rate
+  longest_sv_run  Longest SV run ...          page 1 SVE box, the same rules for S beats
+  fastest_sv_run  Fastest SV run ...
+  af              <AF / Flutter label> onset  the longest AF / Flutter episode (only when
+                                              "Auto Arrhythmia Detection" was clicked: the
+                                              report counts AF only then)
+  st_elevation    ST Elevation <mV>           ST ANALYSIS page: the episode with the highest
+                                              ST (the doctor's ST TENDENCY changes applied)
+  st_depression   ST Depression <mV>          the lowest
+  When the longest and the fastest run are the same run, one strip carries
+  both names. A finding the recording does not have gives no strip.
+  * Every rule follows the report (the user: "usi niyam par"): Max / Min HR,
+    Longest RR, the V / SV runs and ST are printed whether or not "Auto
+    Arrhythmia Detection" was clicked (the report prints those numbers
+    either way); AF / Flutter only after the click.
+  * The event sits EVENT_AT_SEC (2 s) after the strip's start. The strip is
+    7 s (DEFAULT_STRIP_SEC), longer when the finding itself is longer (the 5
+    beats of a slow Min HR, a long pause, a run) so it ends AFTER_SEC after
+    it -- at most MAX_AUTO_SEC (14 s: two printed lines); a longer run shows
+    its first 14 s. At the recording's end the strip is moved back so it
+    keeps its length.
+  * Leads II + V1 + V5; an ST strip adds the lead with the episode's largest
+    ST change when it is not one of them.
+  * Worked out again from the saved results every time (the report, Full
+    Disclosure), so re-running a detection or relabelling beats moves the
+    auto strips with it; the doctor's own strips are never touched. A
+    deleted auto strip stays out unless the finding moves (another beat
+    becomes the Max HR ...), which is a new strip; "Edit strip" on an auto
+    strip saves it as the doctor's own strip and leaves the auto one out the
+    same way.
+  * Reads saved results only (the PVC / PAC beats, the auto segments,
+    Asystole, the ST episodes): compute_auto_strips() gives None while one
+    of them is not saved, never runs a detection.
+
+PART 3 -- what the ECG STRIPS pages print (strip_flowables):
+  * "ECG STRIPS" title and an index: No., start - end (system time),
+    length, label, leads, Manual / Auto, note. The doctor's strips and the
+    auto strips not deleted (strips_for_report), in start-time order.
+  * Each strip: a header (label, start - end, length, leads, average HR,
+    Manual / Auto, note) and the strip on ECG paper at true size -- 25 mm/s,
+    each lead at its own gain from the Add Event popup (10 mm/mV unless
+    changed), 1 mm / 5 mm grid -- with:
+      - above each beat its HR (bpm) and RR (ms) and, for a beat that is
+        not normal, its letter (V, S, P) -- the PVC / PAC detector's beats
+        with the doctor's beat labels (ectopic_beats_detector +
+        beat_label_edits), as the rest of the report; the numbers and the
+        "HR" / "ms" row names bold black 6 pt (BEAT_TEXT_PT), the image at
+        STRIP_DPI; a beat at the
+        piece's edge has its numbers moved inside the paper, or left out
+        when they would then sit on the next beat's;
+      - the system time of every second under the leads;
+      - under the strip, a 1 minute context line of its first lead with the
+        strip's own stretch boxed (CONTEXT_SEC), and the context's start /
+        end time.
+    A strip longer than 7 s is printed in equal pieces of at most 7 s one
+    under the other (25 mm/s does not fit more in the page width: 7 s =
+    175 mm); the context line is under the last piece. Lead names sit
+    inside the paper, top-left of each lead's row.
+  * Signal: Full Disclosure's own display filtering
+    (holter_widgets.display_filter_block: 50 Hz cleanup and notches,
+    baseline wander removal bridged across the PVC beats, 0.5 Hz high-pass,
+    smoothing) -- the strip looks as the doctor saw it when adding it; mV at
+    the recorder's scale (ischemia_detection._SCREEN_ADC_PER_MV). 0.5-40 Hz
+    (as the report's R-on-T strip) only if that filter cannot be loaded.
+    The popup's "limb lead reversal" (RA / LA swapped: I inverted, II <->
+    III, aVR <-> aVL) and "Chest lead exchange" (the two chosen leads
+    swapped) are applied.
+  * Not used yet: the popup's Print orientation, Preview channel and Strip
+    Display Type -- every strip is printed in this one layout.
+  * Images are written next to the recording as report_strip_<n>_<k>.png
+    (the report's other charts are written there too; the PREVIEW tab's data
+    key leaves .png files out). Old ones are removed first.
+
+Who calls what:
+  holter_full_disclosure.HolterFullDisclosureDialog
+      _build_ui                      -> ReportStripController(self, canvas_frame)
+      _update_canvases, _refresh_segment_overlay, the canvas frame's resize
+                                     -> controller.sync_overlay()
+      eventFilter (right-click)      -> controller.strip_at_sec(), add_menu_actions(),
+                                        show_strip_menu()
+      _snapshot_state / _undo_last_action
+                                     -> controller.snapshot() / controller.restore()
+  holter_full_disclosure.HolterToolHandlers._on_event_added (Add Event popup)
+                                     -> controller.add_from_dialog()
+  add_event_dialog.AddEventDialog    -> DEFAULT_STRIP_LEADS, load_dialog_defaults(),
+                                        save_dialog_defaults()
+  report_generator._generate_pdf_report (just before FULL DISCLOSURE)
+                                     -> strip_flowables()
+"""
+
+import copy
+import glob
+import json
+import math
+import os
+import threading
+import time
+import uuid
+from datetime import datetime
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+from PyQt5.QtCore import Qt, QPoint, QRectF, QTimer
+from PyQt5.QtGui import QColor, QFont, QPainter, QPen
+from PyQt5.QtWidgets import QWidget
+
+
+# ======================================================================
+# PART 1  The strips file, one strip, the Add Event popup's defaults
+# ======================================================================
+
+STRIPS_FILENAME = 'report_strips.json'
+STRIPS_VERSION = 1
+DEFAULT_STRIP_LEADS = ('II', 'V1', 'V5')
+DEFAULT_STRIP_SEC = 7
+CONTEXT_SEC = 60                    # the report's context line under each strip (PART 3)
+_DEFAULTS_SETTING = 'holter_strip_defaults'   # SettingsManager key: the popup's "Set as default"
+
+# The dashed box: one colour that reads on the dark and the paper (Graph) display.
+STRIP_BOX_COLOR = '#2EA8FF'
+AUTO_TAG_COLOR = '#FFC14D'          # an auto strip's tag text ("AUTO ...")
+AUTO_CHECK_SEC = 1.5                # Full Disclosure looks for changed results at most this often
+
+
+# ----------------------------------------------------------------------
+# The strips file
+# ----------------------------------------------------------------------
+def strips_path(session_dir: str) -> str:
+    return os.path.join(session_dir, STRIPS_FILENAME)
+
+
+def _read_file(session_dir: str) -> dict:
+    try:
+        with open(strips_path(session_dir), 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_strips(session_dir: str) -> List[dict]:
+    """The recording's saved strips -- the doctor's own (oldest first); []
+    when there are none or the file cannot be read."""
+    strips = _read_file(session_dir).get('strips')
+    if not isinstance(strips, list):
+        return []
+    return [s for s in strips if isinstance(s, dict) and 'start_sec' in s and 'end_sec' in s]
+
+
+def load_deleted_auto(session_dir: str) -> List[dict]:
+    """The auto strips the doctor deleted ({"kind", "event_sec", ...} each;
+    is_deleted, PART 2)."""
+    deleted = _read_file(session_dir).get('deleted_auto')
+    if not isinstance(deleted, list):
+        return []
+    return [d for d in deleted if isinstance(d, dict) and 'kind' in d and 'event_sec' in d]
+
+
+def save_strips(session_dir: str, strips: List[dict], deleted_auto: Optional[List[dict]] = None) -> bool:
+    """Write the strips and the deleted auto strips (`deleted_auto` None:
+    the file's own kept) via a temporary file, so a crash never leaves half
+    a file. False when it could not be written."""
+    if deleted_auto is None:
+        deleted_auto = load_deleted_auto(session_dir)
+    path = strips_path(session_dir)
+    tmp = path + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump({'version': STRIPS_VERSION, 'strips': strips, 'deleted_auto': deleted_auto},
+                      f, indent=2)
+        os.replace(tmp, path)
+        return True
+    except OSError as e:
+        print(f"[Report Strips] Could not save {path}: {e}")
+        return False
+
+
+def clock_text(recording_start_epoch: float, sec: float) -> str:
+    """HH:MM:SS system time of `sec` seconds into the recording."""
+    return datetime.fromtimestamp(float(recording_start_epoch) + float(sec)).strftime('%H:%M:%S')
+
+
+def make_strip(data: dict, recording_start_epoch: float, duration_sec: float,
+               old: Optional[dict] = None) -> Optional[dict]:
+    """A strip from the Add Event popup's data (AddEventDialog._collect_event_data):
+    start = the popup's "Strip start time" (whole seconds of system time),
+    end = start + "Print Len.", cut at the recording's end. `old`: the strip
+    being edited (keeps its id, source and creation time). None when the
+    start lies outside the recording."""
+    start_sec = float(data.get('timestamp', 0)) - float(recording_start_epoch)
+    if start_sec < 0.0 and start_sec > -1.0:
+        start_sec = 0.0             # the popup keeps whole seconds; the recording may start mid-second
+    if start_sec < 0.0 or start_sec >= float(duration_sec):
+        return None
+    length = float(data.get('print_length_sec') or DEFAULT_STRIP_SEC)
+    end_sec = min(start_sec + length, float(duration_sec))
+    now = datetime.now().isoformat(timespec='seconds')
+    strip = {
+        'id': (old or {}).get('id') or uuid.uuid4().hex,
+        'source': (old or {}).get('source', 'manual'),
+        'start_sec': round(start_sec, 3),
+        'end_sec': round(end_sec, 3),
+        'length_sec': round(end_sec - start_sec, 3),
+        # what the popup showed: its start time (epoch seconds) and Print Len.
+        # -- the Edit popup is filled from these, not from start_sec
+        'start_epoch': int(data.get('timestamp', 0)),
+        'print_length_sec': int(round(length)),
+        'start_time': clock_text(recording_start_epoch, start_sec),
+        'end_time': clock_text(recording_start_epoch, end_sec),
+        'label': str(data.get('label', '')),
+        'note': str(data.get('note', '') or ''),
+        'hr': int(data.get('hr') or 0),
+        'leads': list(data.get('selected_channels') or DEFAULT_STRIP_LEADS),
+        'gains': dict(data.get('channel_gains') or {}),
+        'channel_mode': data.get('channel_mode', '3-CH'),
+        'orientation': data.get('orientation', 'vertical'),
+        'display_type': data.get('display_type', 'Default'),
+        'preview_channel': data.get('preview_channel', 'Auto'),
+        'limb_reversal': bool(data.get('limb_reversal', False)),
+        'chest_exchange': bool(data.get('chest_exchange', False)),
+        'chest_from': data.get('chest_from'),
+        'chest_to': data.get('chest_to'),
+        'created': (old or {}).get('created') or now,
+        'modified': now,
+    }
+    return strip
+
+
+def same_strip(a: dict, b: dict) -> bool:
+    """Same stretch, leads and label (the second click on Add Event for
+    the same strip)."""
+    return (abs(float(a.get('start_sec', 0)) - float(b.get('start_sec', 0))) < 0.5
+            and abs(float(a.get('end_sec', 0)) - float(b.get('end_sec', 0))) < 0.5
+            and list(a.get('leads') or []) == list(b.get('leads') or [])
+            and a.get('label') == b.get('label'))
+
+
+# ----------------------------------------------------------------------
+# The popup's "Set as default"
+# ----------------------------------------------------------------------
+_DEFAULT_KEYS = ('print_length_sec', 'orientation', 'preview_channel', 'display_type',
+                 'channel_mode', 'selected_channels', 'channel_gains')
+
+
+def _settings():
+    try:
+        from utils.settings_manager import SettingsManager
+    except ImportError:
+        try:
+            from ecg.utils.settings_manager import SettingsManager
+        except ImportError:
+            return None
+    try:
+        return SettingsManager()
+    except Exception:
+        return None
+
+
+def load_dialog_defaults() -> dict:
+    """The popup settings saved with "Set as default" ({} when none)."""
+    s = _settings()
+    if s is None:
+        return {}
+    try:
+        d = s.get_setting(_DEFAULTS_SETTING, {}) or {}
+        return {k: d[k] for k in _DEFAULT_KEYS if k in d}
+    except Exception:
+        return {}
+
+
+def save_dialog_defaults(data: dict) -> bool:
+    """Keep the popup's length, orientation, preview channel, display type,
+    channel mode, leads and gains for the next strips. Not the time, label
+    or note -- those belong to one strip."""
+    s = _settings()
+    if s is None:
+        return False
+    try:
+        s.set_setting(_DEFAULTS_SETTING, {k: data.get(k) for k in _DEFAULT_KEYS})
+        return True
+    except Exception as e:
+        print(f"[Report Strips] Could not save the strip defaults: {e}")
+        return False
+
+
+# ======================================================================
+# PART 2  Auto strips (where each one goes)
+# ======================================================================
+EVENT_AT_SEC = 2.0          # the event this far into its strip
+AFTER_SEC = 1.0             # a longer finding: the strip ends this far after it
+MAX_AUTO_SEC = 14           # longest auto strip (two printed lines of 7 s)
+SAME_EVENT_SEC = 1.0        # a deleted auto strip: the same kind within this of its event
+
+# The order the kinds are listed in (and their strips made in).
+AUTO_KINDS = ('max_hr', 'min_hr', 'longest_rr', 'longest_v_run', 'fastest_v_run',
+              'longest_sv_run', 'fastest_sv_run', 'af', 'st_elevation', 'st_depression')
+
+# The saved results the auto strips come from: a change to one of these
+# files (a re-analysis, a beat relabelled, a segment edited / deleted, the
+# Auto Arrhythmia button, an ST TENDENCY change) works them out again.
+_INPUT_FILES = ('recording.ecgh', 'analysis_done.json',
+                'ectopic_beats_cache.json', 'beat_label_edits.json',
+                'auto_segments_cache.json', 'relabeled_auto_segments.json',
+                'deleted_auto_segments.json', 'asystole_segments_cache.json',
+                'auto_arrhythmia_marking_enabled.json',
+                'ischemia_cache.json', 'st_tendency.json')
+
+_auto_cache: Dict[str, Tuple[tuple, List[dict]]] = {}      # session dir -> (fingerprint, strips)
+_auto_cache_lock = threading.Lock()
+
+
+# ----------------------------------------------------------------------
+# Auto strips: when to work them out again
+# ----------------------------------------------------------------------
+def input_fingerprint(session_dir: str) -> tuple:
+    """(name, size, mtime) of each input file (None when missing) -- equal
+    fingerprints, equal auto strips. ~0.1 ms."""
+    out = []
+    for name in _INPUT_FILES:
+        try:
+            st = os.stat(os.path.join(session_dir, name))
+            out.append((name, st.st_size, st.st_mtime_ns))
+        except OSError:
+            out.append((name, None))
+    return tuple(out)
+
+
+def is_deleted(strip: dict, deleted: Sequence[dict]) -> bool:
+    """True when the doctor deleted this auto strip (report_strips.json
+    "deleted_auto": the same kind, its event within SAME_EVENT_SEC)."""
+    kinds = set(strip.get('auto_kinds') or [])
+    ev = float(strip.get('event_sec', 0.0) or 0.0)
+    for d in deleted or []:
+        try:
+            if d.get('kind') in kinds and abs(float(d.get('event_sec', 0.0)) - ev) <= SAME_EVENT_SEC:
+                return True
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return False
+
+
+# ----------------------------------------------------------------------
+# Auto strips: working them out
+# ----------------------------------------------------------------------
+def compute_auto_strips(session_dir: str) -> Optional[List[dict]]:
+    """Every auto strip of the recording (deleted ones too -- see
+    is_deleted), in AUTO_KINDS order; None while the saved results are not
+    there yet. Kept in memory per input_fingerprint(): the report and Full
+    Disclosure ask for the same thing. Safe to call from a worker thread."""
+    path = os.path.join(session_dir or '', 'recording.ecgh')
+    if not session_dir or not os.path.exists(path):
+        return None
+    fp = input_fingerprint(session_dir)
+    with _auto_cache_lock:
+        hit = _auto_cache.get(session_dir)
+        if hit is not None and hit[0] == fp:
+            return [dict(s) for s in hit[1]]
+    if not _results_saved(path):
+        return None
+    try:
+        strips = _work_out(session_dir, path)
+    except Exception as e:
+        import traceback
+        print(f"[Auto Strips] Could not work out the auto strips: {e}")
+        traceback.print_exc()
+        return None
+    with _auto_cache_lock:
+        _auto_cache[session_dir] = (fp, strips)
+    return [dict(s) for s in strips]
+
+
+def strips_for_report(session_dir: str) -> List[dict]:
+    """The report's strips: the doctor's own (report_strips.json) and the
+    auto strips the doctor has not deleted."""
+    out = list(load_strips(session_dir))
+    deleted = load_deleted_auto(session_dir)
+    out += [s for s in (compute_auto_strips(session_dir) or []) if not is_deleted(s, deleted)]
+    return out
+
+
+def _results_saved(path: str) -> bool:
+    """The PVC / PAC beats, the auto segments and Asystole are saved (the
+    report's numbers below would run a detection otherwise)."""
+    try:
+        from .ectopic_beats_detector import get_cached_ectopic_beats
+        from .auto_segment_arrthymia_detection import get_cached_asystole, get_cached_detection
+        return (get_cached_ectopic_beats(path) is not None and get_cached_detection(path) is not None
+                and get_cached_asystole(path) is not None)
+    except Exception as e:
+        print(f"[Auto Strips] Saved results unavailable: {e}")
+        return False
+
+
+def _work_out(session_dir: str, path: str) -> List[dict]:
+    from .report_generator import HR_AVG_BEATS, PAUSE_SEC, recording_stats
+    stats = recording_stats(session_dir)
+    if not stats:
+        return []
+    rec_start = float(stats.get('start_time', 0.0) or 0.0)
+    duration = float(stats.get('duration_sec', 0.0) or 0.0)
+    found = []          # (kinds, label, event s, finding's own length s, hr, extra leads)
+
+    hr = stats.get('hr') or {}
+    if hr.get('max'):
+        found.append((['max_hr'], f"Max HR {hr['max']:.0f} bpm", hr['max_t'],
+                      (HR_AVG_BEATS - 1) * 60.0 / hr['max'], hr['max'], []))
+    if hr.get('min'):
+        found.append((['min_hr'], f"Min HR {hr['min']:.0f} bpm", hr['min_t'],
+                      (HR_AVG_BEATS - 1) * 60.0 / hr['min'], hr['min'], []))
+
+    rr_ms = float(stats.get('longest_rr_ms', 0.0) or 0.0)
+    if rr_ms > 0:
+        label = (f"Longest pause {rr_ms / 1000.0:.2f} s" if rr_ms >= PAUSE_SEC * 1000.0
+                 else f"Longest RR {rr_ms:.0f} ms")
+        found.append((['longest_rr'], label, stats.get('longest_rr_t', 0.0), rr_ms / 1000.0, None, []))
+
+    runs = _fast_runs(session_dir, path) or {}
+    for code, name in (('V', 'V run'), ('S', 'SV run')):
+        key = 'v_run' if code == 'V' else 'sv_run'
+        longest, fastest = _longest_and_fastest(runs.get(code) or [])
+        if longest is None:
+            continue
+        if fastest is not None and abs(fastest[2] - longest[2]) < 1e-6:
+            pairs = [(['longest_' + key, 'fastest_' + key], f"Longest + fastest {name}", longest)]
+        else:
+            pairs = [(['longest_' + key], f"Longest {name}", longest)]
+            if fastest is not None:
+                pairs.append((['fastest_' + key], f"Fastest {name}", fastest))
+        for kinds, title, (n, bpm, t0) in pairs:
+            found.append((kinds, f"{title} {n} beats, {bpm:.0f} bpm", t0,
+                          (n - 1) * 60.0 / bpm if bpm > 0 else 0.0, bpm, []))
+
+    af = _longest_af(session_dir)
+    if af is not None:
+        a0, a1, label = af
+        found.append((['af'], f"{label} onset (longest episode {_dur_text(a1 - a0)})", a0, 0.0, None, []))
+
+    for kind, ep in _st_extremes(path, session_dir):
+        found.append(([kind], f"{ep['label']} {float(ep.get('st_mv', 0.0)):+.2f} mV ({ep['_lead']})",
+                      float(ep['start_sec']), 0.0, None, [ep['_lead']]))
+
+    return [_strip(kinds, label, ev, span, hr_val, extra, rec_start, duration)
+            for kinds, label, ev, span, hr_val, extra in found]
+
+
+def _strip(kinds: List[str], label: str, event_sec: float, span_sec: float, hr_val,
+           extra_leads: List[str], rec_start: float, duration: float) -> dict:
+    """One auto strip in make_strip()'s shape (PART 1), plus 'auto_kinds'
+    and 'event_sec'."""
+    event_sec = float(event_sec or 0.0)
+    length = float(min(MAX_AUTO_SEC, max(DEFAULT_STRIP_SEC,
+                                         math.ceil(EVENT_AT_SEC + max(0.0, span_sec) + AFTER_SEC))))
+    start = max(0.0, event_sec - EVENT_AT_SEC)
+    if start + length > duration:
+        start = max(0.0, duration - length)       # at the end: moved back, same length
+    end = min(duration, start + length)
+    leads = list(DEFAULT_STRIP_LEADS) + [l for l in extra_leads if l and l not in DEFAULT_STRIP_LEADS]
+    return {
+        'id': f"auto:{kinds[0]}:{event_sec:.3f}",
+        'source': 'auto',
+        'auto_kinds': list(kinds),
+        'event_sec': round(event_sec, 3),
+        'start_sec': round(start, 3),
+        'end_sec': round(end, 3),
+        'length_sec': round(end - start, 3),
+        'start_epoch': int(rec_start + start),
+        'print_length_sec': int(round(length)),
+        'start_time': clock_text(rec_start, start),
+        'end_time': clock_text(rec_start, end),
+        'label': label,
+        'note': '',
+        'hr': int(round(hr_val)) if hr_val else 0,
+        'leads': leads,
+        'gains': {},
+        'channel_mode': '3-CH' if len(leads) == 3 and tuple(leads) == tuple(DEFAULT_STRIP_LEADS) else 'Custom',
+        'orientation': 'vertical',
+        'display_type': 'Default',
+        'preview_channel': 'Auto',
+        'limb_reversal': False,
+        'chest_exchange': False,
+        'chest_from': None,
+        'chest_to': None,
+    }
+
+
+def _dur_text(sec: float) -> str:
+    """HH:MM:SS, whole seconds cut -- as report page 1 prints the AF /
+    Flutter "Longest" (51.7 s: 00:00:51)."""
+    h, rem = divmod(max(0, int(sec)), 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+# ----------------------------------------------------------------------
+# Auto strips: the V / SV runs, as report page 1 finds them
+# ----------------------------------------------------------------------
+def _fast_runs(session_dir: str, path: str) -> Optional[Dict[str, List[Tuple[int, float, float]]]]:
+    """{'V': [...], 'S': [...]}: (beats, s of the first, mean RR s) of every
+    fast part of every 3+ V (S) stretch -- the same steps as
+    report_generator._generate_pdf_report's VE / SVE boxes: the detector's
+    beats with the doctor's labels (pattern_beats), every beat of a VT (SVT)
+    segment a V (S) beat and an Artifact / unreadable one 'Q'
+    (lorenz_beats.beat_classes), an unreadable stretch inside one VT / SVT
+    segment bridged (bridged_unreadable_beats), the patterns
+    (label_beat_sequences), each stretch cut where it slows
+    (fast_run_parts). None when the beats are not saved."""
+    from .ectopic_beats_detector import get_cached_ectopic_beats, pattern_beats
+    from .beat_label_edits import apply_beat_edits
+    from .auto_segment_arrthymia_detection import get_cached_detection
+    from .auto_segment_edits import apply_edits_to_segments
+    from .lorenz_beats import beat_classes
+    from .holter_summary_calc import label_beat_sequences
+    from .report_generator import LONGEST_RUN_MIN_BEATS, bridged_unreadable_beats, fast_run_parts
+    raw = get_cached_ectopic_beats(path)
+    if raw is None:
+        return None
+    raw = apply_beat_edits(raw, session_dir)
+    beats = pattern_beats(raw)
+    for g, r in zip(beats, raw):
+        if r.get('edited'):
+            g['edited'] = True
+    segments = apply_edits_to_segments(get_cached_detection(path), session_dir) or []
+    beats.sort(key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
+    for b, c in zip(beats, beat_classes(beats, segments)):
+        if c in ('V', 'S') and b.get('label') in ('N', 'S', 'V'):
+            b['label'] = c
+        elif c in ('X', 'U', 'Other') and b.get('label') != 'P':
+            b['label'] = 'Q'
+    seq = beats
+    bridged = bridged_unreadable_beats(beats, segments)
+    if bridged:
+        seq = [b for b in beats if id(b) not in bridged]
+    label_beat_sequences(seq)
+    pos = {id(b): k for k, b in enumerate(beats)}
+    runs: Dict[str, List[Tuple[int, float, float]]] = {'V': [], 'S': []}
+    prev = None
+    for i, b in enumerate(seq):
+        code = b.get('short_code', '')
+        first = code != prev
+        prev = code
+        if code not in ('V', 'S'):
+            continue
+        n = int(b.get('run_length', 0) or 0)
+        if first and n >= LONGEST_RUN_MIN_BEATS:
+            runs[code].extend(fast_run_parts(seq[i:i + n], pos))
+    return runs
+
+
+def _longest_and_fastest(runs):
+    """((beats, bpm, first beat s) of the longest run -- report page 1's
+    "Longest V / SV run", the first of equal ones -- , the same of the
+    fastest run, the first of equal rates); (None, None) without a run of
+    LONGEST_RUN_MIN_BEATS+ beats over LONGEST_RUN_MIN_BPM."""
+    from .report_generator import LONGEST_RUN_MIN_BEATS, LONGEST_RUN_MIN_BPM
+    longest = fastest = None
+    for n, t0, mean_rr in runs:
+        bpm = (60.0 / mean_rr) if mean_rr > 0 else 0.0
+        if n < LONGEST_RUN_MIN_BEATS or bpm <= LONGEST_RUN_MIN_BPM:
+            continue
+        if longest is None or n > longest[0]:
+            longest = (n, bpm, t0)
+        if fastest is None or bpm > fastest[1]:
+            fastest = (n, bpm, t0)
+    return longest, fastest
+
+
+# ----------------------------------------------------------------------
+# Auto strips: AF / Flutter and ST, as the report lists them
+# ----------------------------------------------------------------------
+def _longest_af(session_dir: str) -> Optional[Tuple[float, float, str]]:
+    """(start s, end s, label) of the longest AF / Flutter episode among the
+    report's auto segments (report_generator._load_auto_segment_events:
+    only when "Auto Arrhythmia Detection" was clicked, deleted segments left
+    out, the doctor's label changes in), the first of equal ones; None
+    without one."""
+    from .report_generator import _load_auto_segment_events
+
+    def is_af(label: str) -> bool:          # as recording_stats counts AF / Flutter
+        lbl = str(label or '').lower()
+        return ('fibrillation' in lbl or 'flutter' in lbl) and 'ventricular' not in lbl
+
+    best = None
+    for e in _load_auto_segment_events(session_dir):
+        if not is_af(e.get('label', '')):
+            continue
+        a0 = float(e.get('start_sec', 0.0) or 0.0)
+        a1 = float(e.get('end_sec', 0.0) or 0.0)
+        if best is None or (a1 - a0) > (best[1] - best[0]):
+            best = (a0, a1, str(e.get('label', '')))
+    return best
+
+
+def _st_extremes(path: str, session_dir: str) -> List[Tuple[str, dict]]:
+    """[('st_elevation', the ST Elevation episode with the highest ST),
+    ('st_depression', the ST Depression episode with the lowest)] of the
+    ST ANALYSIS page's episodes (report_generator._load_st_episodes, the
+    doctor's ST TENDENCY changes applied), each with '_lead': its lead with
+    the largest ST change. Only when the ST measurement is saved (it is not
+    run here)."""
+    from .ischemia_detection import ST_DEPRESSION, ST_ELEVATION, get_cached_ischemia
+    if get_cached_ischemia(path) is None:
+        return []
+    from .report_generator import _load_st_episodes
+    episodes = _load_st_episodes(session_dir)
+    out = []
+    for kind, label, pick in (('st_elevation', ST_ELEVATION, max), ('st_depression', ST_DEPRESSION, min)):
+        eps = [e for e in episodes if e.get('label') == label]
+        if not eps:
+            continue
+        # the first of equal ones (max / min keep the first)
+        ep = dict(pick(eps, key=lambda e: float(e.get('st_mv', 0.0) or 0.0)))
+        per_lead = ep.get('st_lead_max_mm') or {}
+        if per_lead:
+            ep['_lead'] = pick(per_lead, key=lambda n: float(per_lead[n]))
+        else:
+            ep['_lead'] = (ep.get('st_leads') or ['II'])[0]
+        out.append((kind, ep))
+    return out
+
+
+# ======================================================================
+# PART 3  The report's ECG STRIPS pages
+# ======================================================================
+MM_PER_SEC = 25.0
+CHUNK_SEC = 7.0                     # one printed piece at most: 7 s x 25 mm/s = 175 mm
+LABEL_COL_MM = 0.0                  # lead names inside the paper (the page frame is 175.8 mm wide)
+PAPER_W_MM = 175.0                  # 7 s of paper; the context line is as wide
+HR_BAND_MM = 11.0                   # HR / RR / beat letter above the leads
+TIME_BAND_MM = 4.5                  # the seconds' system time under the leads
+EDGE_TIME_MM = 3.8                  # half a second's HH:MM:SS text
+# Each beat's HR / RR numbers (and the "HR" / "ms" row names, 2026-12-11):
+# solid black, bold, 6 pt, and the strip image
+# at 300 dpi. Was 5 pt regular at 200 dpi: strokes ~2 px wide, so a PDF at
+# 100% on screen showed them grey (median text pixel 142 of 255, 4% solid);
+# now 62 and 58% (the user, 2026-12-11: "font black color fade kyu").
+BEAT_TEXT_PT = 6.0
+DIGIT_MM = 1.5                      # one digit at BEAT_TEXT_PT bold (DejaVu Sans Bold 0.696 em)
+TEXT_GAP_MM = 0.6                   # least gap between two beats' numbers
+STRIP_DPI = 300
+CTX_GAP_MM = 3.0
+CTX_H_MM = 12.0
+_PNG_PREFIX = 'report_strip_'
+_LETTER_COLOURS = {'V': '#C62828', 'S': '#1565C0', 'P': '#6A1B9A'}
+
+
+# ----------------------------------------------------------------------
+# ECG STRIPS pages: the signal and the beats
+# ----------------------------------------------------------------------
+def _gain_mm_per_mv(text) -> float:
+    try:
+        return float(str(text).lower().split('mm')[0])
+    except (TypeError, ValueError):
+        return 10.0
+
+
+def _row_height_mm(n_leads: int) -> float:
+    """Height of one lead's row: 22 mm (+-1.1 mV at 10 mm/mV) for up to 3
+    leads, less when more leads share the strip (12 leads: 12.5 mm)."""
+    if n_leads <= 3:
+        return 22.0
+    return max(12.0, min(22.0, 150.0 / n_leads))
+
+
+def _read_mv(reader, t0: float, t1: float, mask_spans=None,
+             pad: float = 2.0) -> Tuple[Optional[Dict[str, np.ndarray]], float]:
+    """Every lead of [t0, t1] in mV, filtered as Full Disclosure shows it
+    (display_filter_block, baseline wander removal on, bridged across
+    `mask_spans` -- the PVC beats) with `pad` s of real signal on each
+    side, then cut. 0.5-40 Hz when that filter cannot be loaded. ({}, fs)
+    when nothing can be read."""
+    from .ischemia_detection import _SCREEN_ADC_PER_MV
+    try:
+        from .panels.holter_widgets import display_filter_block
+    except Exception as e:
+        print(f"[ECG Strips] Full Disclosure filter unavailable, 0.5-40 Hz: {e}")
+        display_filter_block = None
+    fs = float(reader.fs)
+    dur = float(reader.duration_sec)
+    a0, a1 = max(0.0, t0 - pad), min(dur, t1 + pad)
+    data = reader.read_range(a0, a1)
+    if data is None or data.shape[1] < int(1.0 * fs):
+        return {}, fs
+    i0 = int(round((t0 - a0) * fs))
+    i1 = i0 + int(round((t1 - t0) * fs))
+    out = {}
+    for k, name in enumerate(reader.lead_names):
+        if k >= data.shape[0]:
+            break
+        x = np.asarray(data[k], dtype=float)
+        if x.size < 16:
+            continue
+        y = None
+        if display_filter_block is not None:
+            try:
+                y = display_filter_block(x - float(np.median(x)), fs, a0, baseline_on=True,
+                                         mask_spans_sec=mask_spans or None)[0]
+            except Exception as e:
+                print(f"[ECG Strips] {name}: Full Disclosure filter failed, 0.5-40 Hz: {e}")
+        if y is None:
+            from scipy.signal import butter, filtfilt
+            b, a = butter(2, [0.5 / (fs / 2.0), 40.0 / (fs / 2.0)], btype='band')
+            y = filtfilt(b, a, x - float(np.median(x)))
+        out[name] = np.asarray(y, dtype=float)[i0:min(i1, len(y))] / _SCREEN_ADC_PER_MV
+    return out, fs
+
+
+def _pvc_spans(beats: List[dict], t0: float, t1: float) -> List[Tuple[float, float]]:
+    """The PVC beats' QRS + T spans in [t0, t1] -- the spans Full Disclosure's
+    baseline wander removal bridges across (holter_full_disclosure
+    _baseline_mask_spans / _ectopic_mark_spans: QRS/2 + 0.02 s before the
+    beat time, QRS/2 + 0.25 s after it)."""
+    out = []
+    for b in beats:
+        if b.get('label') != 'V':
+            continue
+        t = float(b.get('timestamp', -1.0))
+        if t < t0 - 1.0 or t > t1 + 1.0:
+            continue
+        half = (float(b['qrs_ms']) if b.get('qrs_ms') else 100.0) / 2000.0
+        out.append((t - half - 0.02, t + half + 0.25))
+    return out
+
+
+def _lead_exchange(sig: Dict[str, np.ndarray], strip: dict) -> Dict[str, np.ndarray]:
+    """The popup's lead exchange: limb lead reversal (RA / LA swapped) and
+    the chest lead exchange (two leads swapped)."""
+    sig = dict(sig)
+    if strip.get('limb_reversal'):
+        if 'I' in sig:
+            sig['I'] = -sig['I']
+        for a, b in (('II', 'III'), ('aVR', 'aVL')):
+            if a in sig and b in sig:
+                sig[a], sig[b] = sig[b], sig[a]
+    if strip.get('chest_exchange'):
+        a, b = strip.get('chest_from'), strip.get('chest_to')
+        if a and b and a != b and a in sig and b in sig:
+            sig[a], sig[b] = sig[b], sig[a]
+    return sig
+
+
+def _beats(session_dir: str, ecgh: str) -> List[dict]:
+    """The PVC / PAC detector's beats with the doctor's labels; [] when not
+    computed (the report computes them before this page)."""
+    try:
+        from .ectopic_beats_detector import get_cached_ectopic_beats
+        from .beat_label_edits import apply_beat_edits
+        return apply_beat_edits(get_cached_ectopic_beats(ecgh), session_dir) or []
+    except Exception as e:
+        print(f"[ECG Strips] Beats unavailable: {e}")
+        return []
+
+
+def _beats_between(beats: List[dict], t0: float, t1: float) -> List[dict]:
+    return [b for b in beats if t0 <= float(b.get('timestamp', -1.0)) < t1]
+
+
+def _mean_hr(beats: List[dict]) -> Optional[int]:
+    rr = [float(b['rr_ms']) for b in beats
+          if b.get('rr_ms') and b.get('label') != 'Q' and 200.0 <= float(b['rr_ms']) <= 3000.0]
+    return int(round(60000.0 / float(np.mean(rr)))) if rr else None
+
+
+# ----------------------------------------------------------------------
+# ECG STRIPS pages: drawing one printed piece
+# ----------------------------------------------------------------------
+def _paper(ax, x0: float, x1: float, y0: float, y1: float):
+    """ECG paper: 1 mm small and 5 mm big squares (in mm units)."""
+    small_x = np.arange(x0, x1 + 1e-6, 1.0)
+    small_y = np.arange(y0, y1 + 1e-6, 1.0)
+    ax.vlines(small_x, y0, y1, colors='#F6DADA', linewidth=0.25, zorder=0)
+    ax.hlines(small_y, x0, x1, colors='#F6DADA', linewidth=0.25, zorder=0)
+    ax.vlines(small_x[::5], y0, y1, colors='#E8A5A5', linewidth=0.5, zorder=0)
+    ax.hlines(y1 - np.arange(0.0, y1 - y0 + 1e-6, 5.0), x0, x1, colors='#E8A5A5', linewidth=0.5, zorder=0)
+
+
+def _render_piece(path: str, p0: float, p1: float, leads: List[str], sig: Dict[str, np.ndarray],
+                  sig_t0: float, fs: float, gains: Dict[str, str], beats: List[dict], clock,
+                  context: Optional[dict] = None) -> Tuple[float, float]:
+    """One printed piece [p0, p1] of a strip (all its leads, true size), with
+    the context line under it when `context` is given. Saves `path`;
+    returns its (width, height) in mm."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+
+    n = max(1, len(leads))
+    rh = _row_height_mm(n)
+    paper_w = (p1 - p0) * MM_PER_SEC
+    ctx_h = (CTX_GAP_MM + CTX_H_MM + TIME_BAND_MM) if context else 0.0
+    W = LABEL_COL_MM + PAPER_W_MM
+    H = ctx_h + TIME_BAND_MM + n * rh + HR_BAND_MM
+    fig = plt.figure(figsize=(W / 25.4, H / 25.4), dpi=STRIP_DPI)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, W)
+    ax.set_ylim(0, H)
+    ax.axis('off')
+    L = LABEL_COL_MM
+    y_bottom = ctx_h + TIME_BAND_MM             # bottom of the lead rows
+    y_top = y_bottom + n * rh                   # top of the lead rows
+    _paper(ax, L, L + paper_w, y_bottom, H)
+
+    # the leads
+    for k, name in enumerate(leads):
+        base = y_top - (k + 0.5) * rh
+        ax.text(L + 0.8, y_top - k * rh - 1.0, name, ha='left', va='top', fontsize=5.5, fontweight='bold',
+                zorder=4, bbox=dict(boxstyle='square,pad=0.15', facecolor='white', edgecolor='none', alpha=0.8))
+        x = sig.get(name)
+        if x is None or x.size == 0:
+            ax.text(L + 2, base, 'no signal', ha='left', va='center', fontsize=5, color='#888888')
+            continue
+        i0 = max(0, int(round((p0 - sig_t0) * fs)))
+        i1 = min(x.size, int(round((p1 - sig_t0) * fs)))
+        if i1 - i0 < 2:
+            continue
+        t = sig_t0 + np.arange(i0, i1) / fs
+        y = base + x[i0:i1] * _gain_mm_per_mv(gains.get(name, '10mm/mV'))
+        ax.plot(L + (t - p0) * MM_PER_SEC, np.clip(y, y_bottom, H), color='black', linewidth=0.55, zorder=2)
+
+    # HR / RR / letter above each beat. A beat at the piece's edge has its
+    # numbers moved inside the paper (not cut in half); when that would put
+    # them on the next beat's numbers they are left out for that beat (seen
+    # at 211 bpm: "209211"). Its letter stays over the beat.
+    piece_beats = _beats_between(beats, p0, p1)
+    marks = []          # [beat x, numbers x, half their width, (HR, RR) or None, label]
+    for b in piece_beats:
+        x = L + (float(b['timestamp']) - p0) * MM_PER_SEC
+        rr = b.get('rr_ms')
+        label = str(b.get('label') or '')
+        texts = ((f"{int(60000.0 / float(rr))}", f"{int(round(float(rr)))}")
+                 if rr and label != 'Q' else None)
+        half = DIGIT_MM * max(len(t) for t in texts) / 2.0 if texts else 0.0
+        marks.append([x, min(max(x, L + half), L + paper_w - half), half, texts, label])
+    for k, (x, tx, half, texts, label) in enumerate(marks):
+        if texts and abs(tx - x) > 1e-9:            # moved in from the edge: room for it?
+            j = k + 1 if tx > x else k - 1
+            nb = marks[j] if 0 <= j < len(marks) else None
+            if nb is not None and nb[3] and abs(nb[1] - tx) < half + nb[2] + TEXT_GAP_MM:
+                marks[k][3] = texts = None
+        if texts:
+            ax.text(tx, H - 2.4, texts[0], ha='center', va='center',
+                    fontsize=BEAT_TEXT_PT, fontweight='bold', color='black', zorder=3)
+            ax.text(tx, H - 5.2, texts[1], ha='center', va='center',
+                    fontsize=BEAT_TEXT_PT, fontweight='bold', color='black', zorder=3)
+        if label in _LETTER_COLOURS:
+            ax.text(min(max(x, L + 1.0), L + paper_w - 1.0), H - 8.4, label, ha='center', va='center',
+                    fontsize=6, fontweight='bold', color=_LETTER_COLOURS[label], zorder=3)
+    # the "HR" / "ms" row names, as the numbers (bold black BEAT_TEXT_PT;
+    # were 5 pt dark grey, the user 2026-12-11: "gehre bold"), unless a
+    # beat's numbers sit there: the names end at L + 4.1 mm ("ms" 3.47 mm
+    # wide at 6 pt bold), so the numbers must start TEXT_GAP_MM after that
+    if not any(m[3] and m[1] - m[2] < L + 4.7 for m in marks):
+        ax.text(L + 0.6, H - 2.4, 'HR', ha='left', va='center',
+                fontsize=BEAT_TEXT_PT, fontweight='bold', color='black', zorder=3)
+        ax.text(L + 0.6, H - 5.2, 'ms', ha='left', va='center',
+                fontsize=BEAT_TEXT_PT, fontweight='bold', color='black', zorder=3)
+
+    # the system time of each second (moved in at the piece's edges)
+    for s in np.arange(np.ceil(p0), p1 + 1e-6, 1.0):
+        sx = L + (s - p0) * MM_PER_SEC
+        sx = min(max(sx, L + EDGE_TIME_MM), L + paper_w - EDGE_TIME_MM)
+        ax.text(sx, y_bottom - TIME_BAND_MM / 2.0, clock(s), ha='center', va='center', fontsize=4.5,
+                color='#37474F')
+
+    # the 1 minute context line
+    if context:
+        c0, c1 = context['t0'], context['t1']
+        cy0 = TIME_BAND_MM
+        cy1 = cy0 + CTX_H_MM
+        ax.add_patch(Rectangle((L, cy0), PAPER_W_MM, CTX_H_MM, facecolor='none',
+                               edgecolor='#B0BEC5', linewidth=0.4, zorder=1))
+        s0, s1 = max(c0, context['s0']), min(c1, context['s1'])
+        if s1 > s0:
+            sx0 = L + (s0 - c0) / (c1 - c0) * PAPER_W_MM
+            sx1 = L + (s1 - c0) / (c1 - c0) * PAPER_W_MM
+            ax.add_patch(Rectangle((sx0, cy0), sx1 - sx0, CTX_H_MM, facecolor='#2EA8FF', alpha=0.22,
+                                   edgecolor='#2EA8FF', linewidth=0.6, zorder=1))
+        cx = context['signal']
+        if cx is not None and cx.size > 1:
+            lo, hi = np.percentile(cx, 0.5), np.percentile(cx, 99.5)
+            scale = (0.8 * CTX_H_MM) / max(hi - lo, 0.2)
+            mid = (cy0 + cy1) / 2.0 - ((hi + lo) / 2.0) * scale
+            ct = c0 + np.arange(cx.size) / fs
+            ax.plot(L + (ct - c0) / (c1 - c0) * PAPER_W_MM, np.clip(mid + cx * scale, cy0, cy1),
+                    color='black', linewidth=0.35, zorder=2)
+        ax.text(L + 0.8, cy1 - 0.8, context['lead'], ha='left', va='top', fontsize=5, fontweight='bold',
+                zorder=4, bbox=dict(boxstyle='square,pad=0.15', facecolor='white', edgecolor='none', alpha=0.8))
+        ax.text(L, cy0 - TIME_BAND_MM / 2.0, clock(c0), ha='left', va='center', fontsize=4.5, color='#37474F')
+        ax.text(L + PAPER_W_MM, cy0 - TIME_BAND_MM / 2.0, clock(c1), ha='right', va='center', fontsize=4.5,
+                color='#37474F')
+        ax.text(L + PAPER_W_MM / 2.0, cy0 - TIME_BAND_MM / 2.0,
+                f"Context {int(round(c1 - c0))} s ({context['lead']})", ha='center', va='center',
+                fontsize=4.5, color='#607080')
+
+    fig.savefig(path, dpi=STRIP_DPI)
+    plt.close(fig)
+    return W, H
+
+
+# ----------------------------------------------------------------------
+# ECG STRIPS pages: the report's flowables
+# ----------------------------------------------------------------------
+def strip_flowables(session_dir: str, title_style, body_style, small_style,
+                    accent, border, header_bg, text_colour) -> list:
+    """The ECG STRIPS pages for report_generator (a PageBreak first), or []
+    when the recording has no strips (the doctor's or auto). Styles and
+    colours are the report's."""
+    strips = sorted(strips_for_report(session_dir), key=lambda s: float(s.get('start_sec', 0.0)))
+    ecgh = os.path.join(session_dir, 'recording.ecgh')
+    if not strips or not os.path.exists(ecgh):
+        return []
+
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.units import mm
+    from reportlab.platypus import (HRFlowable, Image, KeepTogether, PageBreak, Paragraph, Spacer,
+                                    Table, TableStyle)
+    from .file_format import ECGHFileReader
+
+    for old in glob.glob(os.path.join(session_dir, _PNG_PREFIX + '*.png')):
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+
+    reader = ECGHFileReader(ecgh)
+    try:
+        rec_start = float(getattr(reader, 'start_time', 0.0) or 0.0)
+        dur = float(reader.duration_sec)
+
+        def clock(sec: float) -> str:
+            return datetime.fromtimestamp(rec_start + float(sec)).strftime('%H:%M:%S')
+
+        beats = _beats(session_dir, ecgh)
+        out = [PageBreak(), Paragraph("ECG STRIPS", title_style),
+               HRFlowable(width="100%", thickness=2, color=accent, spaceAfter=2*mm)]
+
+        # the index
+        rows = [['No.', 'Start - End', 'Length', 'Label', 'Leads', 'Type', 'Note']]
+        for i, s in enumerate(strips, 1):
+            rows.append([str(i), f"{s.get('start_time', '')} - {s.get('end_time', '')}",
+                         f"{float(s.get('length_sec', 0)):g} s",
+                         Paragraph(escape(str(s.get('label', ''))), small_style),
+                         Paragraph(escape(', '.join(s.get('leads') or [])), small_style),
+                         'Auto' if s.get('source') == 'auto' else 'Manual',
+                         Paragraph(escape(str(s.get('note', '') or '')), small_style)])
+        index = Table(rows, colWidths=[10*mm, 32*mm, 15*mm, 38*mm, 30*mm, 15*mm, 40*mm], repeatRows=1)
+        index.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), header_bg),
+            ('TEXTCOLOR', (0, 0), (-1, -1), text_colour),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, -1), 7.4),
+            ('GRID', (0, 0), (-1, -1), 0.4, border),
+            ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, header_bg]),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('PADDING', (0, 0), (-1, -1), 2.2),
+        ]))
+        out += [index, Spacer(1, 4*mm)]
+
+        # the strips
+        for i, s in enumerate(strips, 1):
+            s0, s1 = float(s.get('start_sec', 0.0)), min(float(s.get('end_sec', 0.0)), dur)
+            if s1 <= s0:
+                continue
+            leads = [l for l in (s.get('leads') or []) if l in reader.lead_names] or \
+                    [l for l in ('II', 'V1', 'V5') if l in reader.lead_names]
+            c0 = max(0.0, min((s0 + s1) / 2.0 - CONTEXT_SEC / 2.0, dur - CONTEXT_SEC))
+            c1 = min(dur, c0 + CONTEXT_SEC)
+            r0, r1 = min(s0, c0), max(s1, c1)
+            sig, fs = _read_mv(reader, r0, r1, _pvc_spans(beats, r0, r1))
+            sig = _lead_exchange(sig, s)
+            ctx_lead = leads[0] if leads else 'II'
+            ctx_sig = sig.get(ctx_lead)
+            if ctx_sig is not None:
+                ctx_sig = ctx_sig[int(round((c0 - r0) * fs)):int(round((c1 - r0) * fs))]
+            strip_beats = _beats_between(beats, s0, s1)
+            hr = _mean_hr(strip_beats)
+            gains = s.get('gains') or {}
+            gain_set = sorted({str(gains.get(l, '10mm/mV')) for l in leads})
+            # the label alone, no "Strip <n>:" (the user, 2026-12-11)
+            head = (f"<b>{escape(str(s.get('label', '')))}</b> &nbsp; "
+                    f"{s.get('start_time', '')} - {s.get('end_time', '')} ({s1 - s0:g} s) &nbsp;|&nbsp; "
+                    f"Leads {escape(', '.join(leads))} &nbsp;|&nbsp; "
+                    f"Avg HR {hr if hr is not None else '--'} bpm &nbsp;|&nbsp; "
+                    f"25 mm/s, {escape(', '.join(g.replace('mm/mV', ' mm/mV') for g in gain_set))} &nbsp;|&nbsp; "
+                    f"{'Auto' if s.get('source') == 'auto' else 'Manual'}")
+            block = [Paragraph(head, body_style)]
+            if s.get('note'):
+                block.append(Paragraph(f"Note: {escape(str(s['note']))}", small_style))
+            n_pieces = max(1, int(np.ceil((s1 - s0) / CHUNK_SEC - 1e-6)))
+            step = (s1 - s0) / n_pieces              # equal pieces: 15 s -> 3 x 5 s
+            pieces = [(s0 + k * step, s0 + (k + 1) * step) for k in range(n_pieces)]
+            images = []
+            for k, (p0, p1) in enumerate(pieces):
+                last = k == len(pieces) - 1
+                path = os.path.join(session_dir, f"{_PNG_PREFIX}{i}_{k}.png")
+                context = ({'t0': c0, 't1': c1, 's0': s0, 's1': s1, 'signal': ctx_sig, 'lead': ctx_lead}
+                           if last else None)
+                w, h = _render_piece(path, p0, p1, leads, sig, r0, fs, gains, beats, clock, context)
+                images.append(Image(path, width=w*mm, height=h*mm))
+            out.append(KeepTogether(block + images[:1] + [Spacer(1, 4*mm)]))
+            for img in images[1:]:
+                out += [img, Spacer(1, 4*mm)]
+        return out
+    finally:
+        reader.close()
+
+
+# ======================================================================
+# PART 4  Full Disclosure: the dashed boxes and the controller
+# ======================================================================
+# ----------------------------------------------------------------------
+# The dashed boxes over Full Disclosure
+# ----------------------------------------------------------------------
+class ReportStripOverlay(QWidget):
+    """Transparent layer over Full Disclosure's canvas frame that draws
+    every strip of the report as a dashed box across all leads, with its tag
+    at the bottom of the first lead's row -- clear of the segment labels (top
+    of the frame) and of the HR / RR numbers the strips draw above the trace.
+    The doctor's strips are tagged "STRIP", the auto ones "AUTO" (amber
+    text); a tag that would cover another one moves up. Mouse events pass
+    through to the strips (the right-click is hit-tested by time in
+    ReportStripController.strip_at_sec)."""
+
+    _TAG_Y = 26                     # used until set_view() gives the first row's bottom
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setStyleSheet("background: transparent;")
+        self._strips: List[dict] = []
+        self._view = None           # (start_sec, end_sec, x0, x1) of the strips on screen
+        self._row_bottom = None     # y of the first lead row's bottom edge
+
+    def set_view(self, start_sec: float, end_sec: float, x0: int, x1: int, row_bottom: Optional[int] = None):
+        self._view = (float(start_sec), float(end_sec), int(x0), int(x1))
+        self._row_bottom = row_bottom
+        self.update()
+
+    def set_strips(self, strips: List[dict]):
+        self._strips = list(strips)
+        self.update()
+
+    def paintEvent(self, event):
+        if not self._strips or self._view is None:
+            return
+        v0, v1, x0, x1 = self._view
+        if v1 <= v0 or x1 <= x0:
+            return
+        scale = (x1 - x0) / (v1 - v0)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        h = self.height()
+        col = QColor(STRIP_BOX_COLOR)
+        fill = QColor(col.red(), col.green(), col.blue(), 20)
+        pen = QPen(col, 2, Qt.CustomDashLine)
+        pen.setDashPattern([5, 4])
+        font = QFont(painter.font())
+        font.setPixelSize(10)
+        font.setBold(True)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        placed: List[QRectF] = []           # tags drawn so far (one never covers another)
+        for s in sorted(self._strips, key=lambda s: float(s.get('start_sec', 0))):
+            a, b = float(s.get('start_sec', 0)), float(s.get('end_sec', 0))
+            if b <= v0 or a >= v1:
+                continue
+            sx = x0 + (max(a, v0) - v0) * scale
+            ex = x0 + (min(b, v1) - v0) * scale
+            painter.fillRect(QRectF(sx, 0, ex - sx, h), fill)
+            painter.setPen(pen)
+            painter.drawLine(int(sx), 1, int(ex), 1)
+            painter.drawLine(int(sx), h - 2, int(ex), h - 2)
+            if a >= v0:                 # the strip's own edges only, not the screen's
+                painter.drawLine(int(sx), 1, int(sx), h - 2)
+            if b <= v1:
+                painter.drawLine(int(ex), 1, int(ex), h - 2)
+            auto = s.get('source') == 'auto'
+            tag = (f"{'AUTO' if auto else 'STRIP'}  {s.get('label', '')}  "
+                   f"{s.get('start_time', '')} - {s.get('end_time', '')}")
+            tw = fm.horizontalAdvance(tag) + 10
+            th = fm.height() + 4
+            tx = int(sx) + 4
+            ty = (self._row_bottom - th - 4) if self._row_bottom else self._TAG_Y
+            r = QRectF(tx, ty, tw, th)
+            for _ in range(6):              # up one tag height while it covers another
+                if not any(r.intersects(p) for p in placed) or r.top() - th - 2 < 0:
+                    break
+                r.translate(0, -(th + 2))
+            placed.append(QRectF(r))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(10, 20, 35, 200))
+            painter.drawRoundedRect(r, 3, 3)
+            painter.setPen(QColor(AUTO_TAG_COLOR if auto else STRIP_BOX_COLOR))
+            painter.drawText(r, Qt.AlignCenter, tag)
+            painter.setBrush(Qt.NoBrush)
+        painter.end()
+
+
+# ----------------------------------------------------------------------
+# Full Disclosure's side: add / edit / delete, Undo, the overlay
+# ----------------------------------------------------------------------
+class ReportStripController:
+    """Owns one recording's strips while Full Disclosure is open: loads and
+    saves the doctor's strips and the deleted auto strips, works out the
+    auto strips (PART 2, on a worker thread: ~0.2 s for 1 h,
+    seconds for 24-48 h), keeps the dashed boxes in step with the strips on
+    screen, and runs Add / Edit / Delete (each one an Undo step of the
+    dialog)."""
+
+    def __init__(self, fd_dialog, canvas_frame):
+        self._fd = fd_dialog
+        self._frame = canvas_frame
+        self.overlay = ReportStripOverlay(canvas_frame)
+        self.overlay.setGeometry(canvas_frame.rect())
+        self.overlay.show()
+        sd = self.session_dir
+        self._strips: List[dict] = load_strips(sd) if sd else []           # the doctor's
+        self._deleted_auto: List[dict] = load_deleted_auto(sd) if sd else []
+        self._auto: List[dict] = []         # every auto strip (deleted ones too)
+        self._auto_fp = None                # input_fingerprint the auto strips are from
+        self._auto_job = None               # [fingerprint, result, done] of the running worker
+        self._auto_checked = 0.0
+        self._auto_timer = QTimer(self.overlay)
+        self._auto_timer.setInterval(200)
+        self._auto_timer.timeout.connect(self._auto_poll)
+        self._show()
+        self.check_auto(force=True)
+
+    # -- recording -----------------------------------------------------
+    @property
+    def session_dir(self) -> Optional[str]:
+        p = getattr(getattr(self._fd, '_engine', None), 'ecgh_path', None)
+        return os.path.dirname(p) if p else None
+
+    def _recording_start(self) -> float:
+        reader = getattr(getattr(self._fd, '_engine', None), '_reader', None)
+        try:
+            return float(getattr(reader, 'start_time', 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _duration(self) -> float:
+        try:
+            return float(self._fd._engine.duration_sec)
+        except Exception:
+            return 0.0
+
+    @property
+    def strips(self) -> List[dict]:
+        """The doctor's own strips."""
+        return list(self._strips)
+
+    def visible_auto(self) -> List[dict]:
+        """The auto strips the doctor has not deleted."""
+        return [s for s in self._auto if not is_deleted(s, self._deleted_auto)]
+
+    # -- the auto strips -------------------------------------------------
+    def check_auto(self, force: bool = False):
+        """Work the auto strips out again (on a worker thread) when their
+        saved results changed -- a detection re-run, a beat relabelled, a
+        segment edited, the Auto Arrhythmia button. Looks at most every
+        AUTO_CHECK_SEC unless `force`."""
+        sd = self.session_dir
+        if not sd or self._auto_job is not None:
+            return
+        now = time.monotonic()
+        if not force and now - self._auto_checked < AUTO_CHECK_SEC:
+            return
+        self._auto_checked = now
+        fp = input_fingerprint(sd)
+        if fp == self._auto_fp:
+            return
+        job = [fp, None, False]
+
+        def work():
+            try:
+                job[1] = compute_auto_strips(sd)
+            except Exception as e:
+                print(f"[Report Strips] Auto strips failed: {e}")
+            job[2] = True
+
+        self._auto_job = job
+        threading.Thread(target=work, name='report-auto-strips', daemon=True).start()
+        self._auto_timer.start()
+
+    def _auto_poll(self):
+        job = self._auto_job
+        if job is None or not job[2]:
+            return
+        self._auto_timer.stop()
+        self._auto_job = None
+        self._auto_fp = job[0]          # None (results not saved yet): tried again when they change
+        self._auto = list(job[1] or [])
+        self._show()
+        self.sync_overlay()
+        if job[1]:
+            print(f"[Report Strips] {len(self._auto)} auto strips "
+                  f"({len(self.visible_auto())} not deleted)")
+
+    # -- overlay -------------------------------------------------------
+    def _show(self):
+        self.overlay.set_strips(self._strips + self.visible_auto())
+
+    def sync_overlay(self):
+        """Put the dashed boxes where the strips on screen are now (called
+        on every Full Disclosure frame, ~0.1 ms; every AUTO_CHECK_SEC it also
+        looks whether the auto strips' results changed, ~0.1 ms)."""
+        self.overlay.setGeometry(self._frame.rect())
+        self.check_auto()
+        canvases = getattr(self._fd, '_canvases', None) or []
+        ref = canvases[0] if canvases else None
+        if ref is None or not hasattr(ref, '_start_sec') or getattr(ref, '_data', None) is None:
+            return
+        n, fs, w = len(ref._data), float(getattr(ref, '_fs', 0) or 0), ref.width()
+        if n <= 0 or fs <= 0 or w <= 0:
+            return
+        x0 = ref.mapTo(self._frame, QPoint(0, 0)).x()
+        bottom = ref.mapTo(self._frame, QPoint(w, ref.height()))
+        self.overlay.set_view(ref._start_sec, ref._start_sec + n / fs, x0, bottom.x(), bottom.y())
+        self.overlay.raise_()
+
+    def strip_at_sec(self, sec: float) -> Optional[dict]:
+        """The strip under a time: the doctor's (the latest added when
+        several) before an auto one."""
+        for s in list(reversed(self._strips)) + self.visible_auto():
+            if float(s.get('start_sec', 0)) <= sec <= float(s.get('end_sec', 0)):
+                return s
+        return None
+
+    # -- Undo ------------------------------------------------------------
+    def snapshot(self) -> dict:
+        return {'strips': copy.deepcopy(self._strips), 'deleted_auto': copy.deepcopy(self._deleted_auto)}
+
+    def restore(self, snap):
+        """Undo: the strips and deleted auto strips as they were (`snap` from
+        snapshot(); a plain list: the doctor's strips only). Written only
+        when they differ (an Undo of a beat / segment action leaves the file
+        alone)."""
+        if isinstance(snap, dict):
+            strips = copy.deepcopy(snap.get('strips') or [])
+            deleted = copy.deepcopy(snap.get('deleted_auto') or [])
+        else:
+            strips, deleted = copy.deepcopy(snap or []), list(self._deleted_auto)
+        if strips == self._strips and deleted == self._deleted_auto:
+            return
+        self._strips, self._deleted_auto = strips, deleted
+        self._save()
+
+    def _save(self):
+        if self.session_dir:
+            save_strips(self.session_dir, self._strips, self._deleted_auto)
+        self._show()
+        self.sync_overlay()
+
+    def _push_undo(self, label: str):
+        snap = getattr(self._fd, '_snapshot_state', None)
+        if callable(snap):
+            snap(label)
+
+    def _mark_auto_deleted(self, strip: dict):
+        now = datetime.now().isoformat(timespec='seconds')
+        for kind in strip.get('auto_kinds') or []:
+            self._deleted_auto.append({'kind': kind, 'event_sec': strip.get('event_sec', strip.get('start_sec')),
+                                       'label': strip.get('label', ''), 'deleted': now})
+
+    # -- Add / Edit / Delete -------------------------------------------
+    def _message(self, text: str):
+        try:
+            from PyQt5.QtWidgets import QMessageBox
+            from .panels.holter_hrv import themed_message_box
+            themed_message_box(self._fd, QMessageBox.Information, "Report strip", text)
+        except Exception as e:
+            print(f"[Report Strips] {text} ({e})")
+
+    def add_from_dialog(self, data: dict) -> Optional[dict]:
+        """The Add Event popup's "Add Event": save the strip (one Undo step)."""
+        strip = make_strip(data, self._recording_start(), self._duration())
+        if strip is None:
+            self._message("The strip start time is outside this recording.")
+            return None
+        for s in self._strips:
+            if same_strip(s, strip):
+                self._message(f"This strip is already in the report ({s.get('start_time')} - {s.get('end_time')}).")
+                return None
+        self._push_undo("Add strip")
+        self._strips.append(strip)
+        self._save()
+        print(f"[Report Strips] Added {strip['label']} {strip['start_time']} - {strip['end_time']} "
+              f"({strip['length_sec']:g} s, {', '.join(strip['leads'])})")
+        return strip
+
+    def edit(self, strip: dict):
+        """Open the Add Event popup filled with this strip; its "Save" changes
+        the strip (one Undo step). An auto strip saved this way becomes the
+        doctor's own strip, and the auto one is left out (as deleted)."""
+        try:
+            from .add_event_dialog import AddEventDialog
+        except ImportError:
+            from ecg.holter.add_event_dialog import AddEventDialog
+        start = datetime.fromtimestamp(self._recording_start())
+        dlg = AddEventDialog(self._fd, start_time=start, current_sec=float(strip.get('start_sec', 0)),
+                             hr=float(strip.get('hr') or 0))
+        dlg.load_strip(strip)
+        if strip.get('source') == 'auto':
+            dlg.event_added.connect(lambda data: self._on_auto_edited(strip, data))
+        else:
+            sid = strip.get('id')
+            dlg.event_added.connect(lambda data: self._on_edited(sid, data))
+        dlg.exec_()
+
+    def _on_edited(self, sid: str, data: dict):
+        if data.get('action', 'add_event') != 'add_event':
+            return
+        idx = next((i for i, s in enumerate(self._strips) if s.get('id') == sid), None)
+        if idx is None:
+            return
+        new = make_strip(data, self._recording_start(), self._duration(), old=self._strips[idx])
+        if new is None:
+            self._message("The strip start time is outside this recording.")
+            return
+        self._push_undo("Edit strip")
+        self._strips[idx] = new
+        self._save()
+        print(f"[Report Strips] Edited {new['label']} {new['start_time']} - {new['end_time']}")
+
+    def _on_auto_edited(self, auto_strip: dict, data: dict):
+        if data.get('action', 'add_event') != 'add_event':
+            return
+        new = make_strip(data, self._recording_start(), self._duration())
+        if new is None:
+            self._message("The strip start time is outside this recording.")
+            return
+        self._push_undo("Edit strip")
+        self._strips.append(new)
+        self._mark_auto_deleted(auto_strip)
+        self._save()
+        print(f"[Report Strips] Auto strip {auto_strip.get('label')} saved as the doctor's: "
+              f"{new['label']} {new['start_time']} - {new['end_time']}")
+
+    def delete(self, strip: dict):
+        if strip.get('source') == 'auto':
+            if is_deleted(strip, self._deleted_auto):
+                return
+            self._push_undo("Delete auto strip")
+            self._mark_auto_deleted(strip)
+            self._save()
+            print(f"[Report Strips] Deleted auto strip {strip.get('label')} "
+                  f"{strip.get('start_time')} - {strip.get('end_time')}")
+            return
+        sid = strip.get('id')
+        if not any(s.get('id') == sid for s in self._strips):
+            return
+        self._push_undo("Delete strip")
+        self._strips = [s for s in self._strips if s.get('id') != sid]
+        self._save()
+        print(f"[Report Strips] Deleted {strip.get('label')} {strip.get('start_time')} - {strip.get('end_time')}")
+
+    # -- right-click menu ------------------------------------------------
+    def add_menu_actions(self, menu, strip: dict):
+        """"Edit strip" / "Delete strip" ("Delete auto strip") for the strip
+        under the click, added to one of Full Disclosure's right-click menus."""
+        from PyQt5.QtWidgets import QAction
+        span = f"{strip.get('start_time', '')} - {strip.get('end_time', '')}"
+        edit_act = QAction(f"Edit strip ({span})", menu)
+        edit_act.triggered.connect(lambda _=False: self.edit(strip))
+        menu.addAction(edit_act)
+        del_act = QAction("Delete auto strip" if strip.get('source') == 'auto' else "Delete strip", menu)
+        del_act.triggered.connect(lambda _=False: self.delete(strip))
+        menu.addAction(del_act)
+
+    def show_strip_menu(self, strip: dict, global_pos, style_sheet: str = ''):
+        """A menu with only the strip's actions (Segment Selection mode,
+        right-click on a strip outside any segment)."""
+        from PyQt5.QtWidgets import QMenu
+        menu = QMenu(self._fd)
+        if style_sheet:
+            menu.setStyleSheet(style_sheet)
+        self.add_menu_actions(menu, strip)
+        menu.exec_(global_pos)

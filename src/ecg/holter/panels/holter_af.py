@@ -46,16 +46,16 @@ from ..holter_helpers import (
 
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas
 
-def _episode_avg_hr(beat_times, start_sec: float, end_sec: float) -> Optional[float]:
-    """Average HR (bpm) of an episode from the Full Disclosure beats inside it:
-    beat-to-beat pairs counted / the time they span (as the report's HR)."""
-    import bisect
-    i = bisect.bisect_left(beat_times, start_sec)
-    j = bisect.bisect_right(beat_times, end_sec)
-    inside = beat_times[i:j]
-    if len(inside) < 2 or inside[-1] <= inside[0]:
+def _episode_avg_hr(hr_pairs, start_sec: float, end_sec: float) -> Optional[float]:
+    """Average HR (bpm) of an episode from the report's HR beat pairs inside
+    it (report_generator.saved_hr_pairs: the PVC / PAC detector's beats):
+    the pairs counted / the time they span, as the report's AF Avg HR. Was
+    the Full Disclosure strip's beats (until 2026-12-09)."""
+    inside = [rr for t0, t1, rr in hr_pairs if start_sec <= t0 and t1 <= end_sec]
+    total = sum(inside)
+    if not inside or total <= 0:
         return None
-    return 60.0 * (len(inside) - 1) / (inside[-1] - inside[0])
+    return 60.0 * len(inside) / total
 
 
 # 12. HOLTER AF ANALYSIS PANEL
@@ -615,7 +615,7 @@ class HolterAFPanel(QWidget):
         self._update_af_stats(segments)
         # "Analysis Af/AF" only while something removed here is still out
         self._restore_btn.setEnabled(self._has_removed_episodes())
-        beat_times = self._full_disclosure_beats() if segments else None
+        hr_pairs = self._hr_beat_pairs() if segments else None
         if segments:
             self._no_items_lbl.hide()
             for i, seg in enumerate(segments):
@@ -626,7 +626,7 @@ class HolterAFPanel(QWidget):
                 else:
                     start_str = _sec_to_hms(start_sec)
                 duration_str = _sec_to_hms(duration_sec)
-                hr = _episode_avg_hr(beat_times, start_sec, seg["end_sec"]) if beat_times else None
+                hr = _episode_avg_hr(hr_pairs, start_sec, seg["end_sec"]) if hr_pairs else None
                 source = seg.get("source", "Auto")
                 for j, val in enumerate([str(i + 1), start_str, duration_str, seg["type"],
                                          f"{hr:.0f} bpm" if hr else "--", source]):
@@ -661,16 +661,18 @@ class HolterAFPanel(QWidget):
             for key in ("total", "longest", "burden"):
                 self._af_stats[key].setText("--")
 
-    def _full_disclosure_beats(self):
-        """The Full Disclosure strip's beat times (s) saved with the
-        recording's analysis; None when they are not saved (Avg HR "--")."""
+    def _hr_beat_pairs(self):
+        """The report's HR beat pairs (t0, t1, RR s) of the recording, from
+        the PVC / PAC beats saved with its analysis
+        (report_generator.saved_hr_pairs); None when they are not saved
+        (Avg HR "--")."""
         if not self.session_dir:
             return None
         try:
-            from ..report_generator import _full_disclosure_beat_times
-            return _full_disclosure_beat_times(self.session_dir, compute=False)
+            from ..report_generator import saved_hr_pairs
+            return saved_hr_pairs(self.session_dir)
         except Exception as e:
-            print(f"[HolterAFPanel] Full Disclosure beats unavailable: {e}")
+            print(f"[HolterAFPanel] PVC / PAC beats unavailable: {e}")
             return None
 
     def _step_episode(self, step: int):

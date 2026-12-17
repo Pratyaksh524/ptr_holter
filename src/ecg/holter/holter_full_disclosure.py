@@ -34,14 +34,15 @@ from PyQt5.QtWidgets import (
     QFrame, QSpinBox, QScrollBar, QSizePolicy, QApplication, QTabBar,
     QScrollArea,
 )
-from PyQt5.QtCore import Qt, QEvent, QRect, QTimer
-from PyQt5.QtGui import QPainter, QPen, QColor
+from PyQt5.QtCore import Qt, QEvent, QRect, QTimer, QSize, QPointF
+from PyQt5.QtGui import QPainter, QPen, QColor, QPixmap, QIcon
 
 try:
     from .theme import (COL_BLACK, COL_DARK, COL_GREEN, COL_GREEN_DRK, COL_WHITE, COL_GRID_MAJOR, COL_GRID_MINOR,
                         TOOL_RULER, TOOL_CALIPER, TOOL_MAGNIFY, TOOL_SELECT)
     from .holter_ui import ECGStripCanvas, MagnifierOverlay
-    from .panels.holter_widgets import apply_artifact_wiggle_from_recording, StableBeatTimes
+    from .panels.holter_widgets import (apply_artifact_wiggle_from_recording, apply_lead_artifact_marks,
+                                        LeadArtifactMarks, StableBeatTimes, display_filter_block)
     from .auto_segment_edits import (LABEL_GROUPS, LABEL_COLORS, apply_auto_segments_with_edits,
                                      apply_edits_to_segments, edited_segments_for, load_edits,
                                      save_edits, set_label)
@@ -49,7 +50,8 @@ except ImportError:
     from ecg.holter.theme import (COL_BLACK, COL_DARK, COL_GREEN, COL_GREEN_DRK, COL_WHITE, COL_GRID_MAJOR, COL_GRID_MINOR,
                                    TOOL_RULER, TOOL_CALIPER, TOOL_MAGNIFY, TOOL_SELECT)
     from ecg.holter.holter_ui import ECGStripCanvas, MagnifierOverlay
-    from ecg.holter.panels.holter_widgets import apply_artifact_wiggle_from_recording, StableBeatTimes
+    from ecg.holter.panels.holter_widgets import (apply_artifact_wiggle_from_recording, apply_lead_artifact_marks,
+                                                  LeadArtifactMarks, StableBeatTimes, display_filter_block)
     from ecg.holter.auto_segment_edits import (LABEL_GROUPS, LABEL_COLORS, apply_auto_segments_with_edits,
                                                apply_edits_to_segments, edited_segments_for, load_edits,
                                                save_edits, set_label)
@@ -62,7 +64,389 @@ except ImportError:
     except ImportError:
         SettingsManager = None
 
-from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtCore import pyqtSignal, QObject
+import threading
+
+
+class _AutoDetectProgressDialog(QDialog):
+    """The popup shown while "Auto Arrhythmia Detection" runs its first
+    (uncached) detection of a recording, in the app's dark style (as the ST
+    trend's progress popup): a busy bar and the seconds gone. It has no
+    Cancel -- the background detection cannot be stopped -- and Esc does not
+    close it; finish() closes it once the result has arrived
+    (_on_auto_segments_ready). Window-modal on Full Disclosure, so the
+    button and the strips cannot be used meanwhile."""
+
+    def __init__(self, parent):
+        super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint)
+        try:
+            from .holter_helpers import UI_ACCENT, UI_BG, UI_BORDER, UI_MUTED, UI_PANEL, UI_TEXT
+        except ImportError:
+            from ecg.holter.holter_helpers import UI_ACCENT, UI_BG, UI_BORDER, UI_MUTED, UI_PANEL, UI_TEXT
+        import time as _time
+        from PyQt5.QtWidgets import QProgressBar
+        self._finished = False
+        self.setObjectName("autoDetectProgress")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setWindowModality(Qt.WindowModal)
+        self.setFixedSize(460, 140)
+        self.setStyleSheet(
+            f"QDialog#autoDetectProgress{{background:{UI_PANEL};border:1px solid {UI_ACCENT};border-radius:12px;}}"
+            f"QDialog#autoDetectProgress QLabel{{background:transparent;border:none;}}"
+            f"QDialog#autoDetectProgress QProgressBar{{background:{UI_BG};border:1px solid {UI_BORDER};"
+            f"border-radius:5px;}}"
+            f"QDialog#autoDetectProgress QProgressBar::chunk{{background:{UI_ACCENT};border-radius:5px;}}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(28, 22, 28, 20)
+        lay.setSpacing(10)
+        head = QHBoxLayout()
+        dot = QLabel("●")
+        dot.setStyleSheet(f"color:{UI_ACCENT};font-size:13px;")
+        head.addWidget(dot)
+        title = QLabel("Detecting...")
+        title.setStyleSheet(f"color:{UI_TEXT};font-size:14px;font-weight:bold;letter-spacing:1px;")
+        head.addWidget(title)
+        head.addStretch()
+        self._elapsed = QLabel("0 s")
+        self._elapsed.setStyleSheet(f"color:{UI_ACCENT};font-size:12px;font-weight:bold;")
+        head.addWidget(self._elapsed)
+        lay.addLayout(head)
+        what = QLabel("Auto Arrhythmia Detection is analysing this recording. "
+                      "This window closes by itself when it is done.")
+        what.setWordWrap(True)
+        what.setStyleSheet(f"color:{UI_MUTED};font-size:12px;")
+        lay.addWidget(what)
+        bar = QProgressBar()
+        bar.setRange(0, 0)                      # busy: the detector reports no progress
+        bar.setTextVisible(False)
+        bar.setFixedHeight(10)
+        lay.addWidget(bar)
+        t0 = _time.monotonic()
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(lambda: self._elapsed.setText(f"{int(_time.monotonic() - t0)} s"))
+        self._timer.start(500)
+
+    def finish(self):
+        self._finished = True
+        self._timer.stop()
+        self.close()
+
+    def reject(self):                           # Esc
+        if self._finished:
+            super().reject()
+
+    def closeEvent(self, event):
+        if self._finished:
+            super().closeEvent(event)
+        else:
+            event.ignore()
+
+
+class _DisplayFilterCache:
+    """The strips' display-filtered signal, kept per fixed 30 s block of the
+    recording so a scroll frame only slices it (2026-12-10, scroll
+    smoothness).
+
+    Why: every scroll frame read its window and ran the 12 strips' filter
+    chain on it (ECGStripCanvas.set_data; 42 ms a 10 s frame, 375 ms a
+    2 Min frame on the dev PC, 2026-12-10_10-54-52) although nearly all of
+    those samples were on screen in the frame before. Here a block (BLOCK_SEC,
+    aligned at multiples of it, read with PAD_SEC of real samples on each
+    side exactly as set_data pads a strip) goes through
+    holter_widgets.display_filter_block once; a window is the slice of one
+    or two blocks, which costs under a millisecond. The strip's own level is
+    put back by set_data (prefiltered=...), so the picture is the strip
+    filtered on its own to within a tenth of a pixel (see
+    display_filter_block). Display only: detection reads the recording.
+
+    The blocks on both sides of the window are filtered ahead on a worker
+    thread with its own reader (ECGHFileReader; same file, read only), so
+    the user does not feel a block start while dragging. A block the frame
+    needs right now and does not have yet is filtered on the spot.
+
+    A block is keyed by the baseline wander mask (the PVC / VT spans the
+    strips bridge across, _baseline_mask_spans): when the ectopic detector
+    finishes or the doctor relabels a beat, the mask changes and the blocks
+    are filtered again, as the strips were. Safety net: the raw samples of
+    the slice are compared with the frame's own read of the window; any
+    difference (a reader whose seconds do not map to samples as
+    int(sec * fs)) hands the frame back to set_data's own filtering.
+    """
+    BLOCK_SEC = 30.0
+    PAD_SEC = 2.0          # ECGStripCanvas._padded_raw: real samples around the strip
+    MAX_BLOCKS = 16        # ~1.4 MB each (12 leads x 30 s: raw int16 + 2 float32)
+
+    def __init__(self, reader):
+        self._reader = reader
+        self._fs = float(getattr(reader, 'fs', 500) or 500)
+        self._dur = float(getattr(reader, 'duration_sec', 0.0) or 0.0)
+        self._path = getattr(reader, 'path', None)
+        self._lock = threading.Lock()
+        self._blocks = {}          # (block index, mask key) -> [raw int16, display f32, wiggle f32, last use]
+        self._use = 0
+        self._worker = None
+        self._wanted = []          # (block index, mask key, baseline_on, mask spans) to filter ahead
+        self._failed = False       # one raw mismatch: stay off for this reader
+
+    # -- geometry --------------------------------------------------------
+    def _block_bounds(self, k):
+        b0 = k * self.BLOCK_SEC
+        b1 = min(self._dur, (k + 1) * self.BLOCK_SEC)
+        return b0, b1
+
+    def _filter_block(self, k, baseline_on, mask_spans, reader):
+        """(raw int16, display f32, wiggle f32) for block k, every lead."""
+        fs = self._fs
+        b0, b1 = self._block_bounds(k)
+        if b1 <= b0:
+            return None
+        r0 = max(0.0, b0 - self.PAD_SEC)
+        r1 = min(self._dur, b1 + self.PAD_SEC)
+        ctx = reader.read_range(r0, r1)
+        lead_in = int(b0 * fs) - int(r0 * fs)
+        nb = int(b1 * fs) - int(b0 * fs)
+        if ctx is None or ctx.shape[1] < lead_in + nb or nb <= 1:
+            return None
+        raw = np.ascontiguousarray(ctx[:, lead_in:lead_in + nb])
+        # Mirror where the recording itself starts / ends (as _padded_raw).
+        want = int(min(nb - 1, self.PAD_SEC * fs))
+        extra_l = max(0, want - lead_in)
+        extra_r = max(0, want - (ctx.shape[1] - lead_in - nb))
+        pad_start_sec = b0 - (lead_in + extra_l) / fs
+        disp = np.empty(raw.shape, dtype=np.float32)
+        wig = np.empty(raw.shape, dtype=np.float32)
+        for i in range(ctx.shape[0]):
+            padded = np.asarray(ctx[i], dtype=float)
+            if extra_l or extra_r:
+                padded = np.pad(padded, (extra_l, extra_r), mode="reflect")
+            d, w = display_filter_block(padded, fs, pad_start_sec, baseline_on=baseline_on,
+                                        mask_spans_sec=mask_spans)
+            s = lead_in + extra_l
+            disp[i] = d[s:s + nb]
+            wig[i] = w[s:s + nb]
+        return np.asarray(np.rint(raw), dtype=np.int16), disp, wig
+
+    # -- lookup ----------------------------------------------------------
+    def _get(self, k, mask_key, baseline_on, mask_spans):
+        key = (k, mask_key)
+        with self._lock:
+            ent = self._blocks.get(key)
+            if ent is not None:
+                self._use += 1
+                ent[3] = self._use
+                return ent
+        got = self._filter_block(k, baseline_on, mask_spans, self._reader)
+        if got is None:
+            return None
+        self._store(key, got)
+        return self._blocks.get(key)
+
+    def _store(self, key, got):
+        with self._lock:
+            self._use += 1
+            self._blocks[key] = [got[0], got[1], got[2], self._use]
+            while len(self._blocks) > self.MAX_BLOCKS:
+                oldest = min(self._blocks, key=lambda kk: self._blocks[kk][3])
+                del self._blocks[oldest]
+
+    def window(self, start_sec, raw_window, baseline_on, mask_spans):
+        """(display, wiggle), each (leads, n) float32 and WITHOUT the strips'
+        level, for the n samples the frame read from start_sec
+        (raw_window, as read_range returned them) -- or None when this cache
+        cannot vouch for them (the frame then filters as before)."""
+        if self._failed or raw_window is None or raw_window.ndim != 2 or raw_window.shape[1] < 2:
+            return None
+        fs = self._fs
+        n = raw_window.shape[1]
+        s0 = int(start_sec * fs)
+        mask_spans = list(mask_spans or [])
+        mask_key = (bool(baseline_on), hash(tuple(mask_spans)))
+        k0 = int(start_sec // self.BLOCK_SEC)
+        k1 = int(max(start_sec, start_sec + (n - 1) / fs) // self.BLOCK_SEC)
+        disp, wig, rawp = [], [], []
+        for k in range(k0, k1 + 1):
+            ent = self._get(k, mask_key, baseline_on, mask_spans)
+            if ent is None:
+                return None
+            rawp.append(ent[0]); disp.append(ent[1]); wig.append(ent[2])
+        off = s0 - int(k0 * self.BLOCK_SEC * fs)
+        raw_all = rawp[0] if len(rawp) == 1 else np.concatenate(rawp, axis=1)
+        if off < 0 or off + n > raw_all.shape[1]:
+            return None
+        if not np.array_equal(raw_all[:raw_window.shape[0], off:off + n].astype(np.float32), raw_window):
+            self._failed = True
+            print("[Full Disclosure] display cache: block samples differ from the window read; cache off")
+            return None
+        d_all = disp[0] if len(disp) == 1 else np.concatenate(disp, axis=1)
+        w_all = wig[0] if len(wig) == 1 else np.concatenate(wig, axis=1)
+        self._prefetch((k0 - 1, k1 + 1), mask_key, baseline_on, mask_spans)
+        return d_all[:, off:off + n], w_all[:, off:off + n]
+
+    # -- filtering ahead -------------------------------------------------
+    def _prefetch(self, ks, mask_key, baseline_on, mask_spans):
+        if not self._path:
+            return
+        with self._lock:
+            have = set(self._blocks)
+            self._wanted = [(k, mask_key, baseline_on, mask_spans) for k in ks
+                            if k >= 0 and k * self.BLOCK_SEC < self._dur and (k, mask_key) not in have]
+            if not self._wanted or (self._worker is not None and self._worker.is_alive()):
+                return
+            self._worker = threading.Thread(target=self._prefetch_run, name="fd-display-filter", daemon=True)
+            self._worker.start()
+
+    def _prefetch_run(self):
+        try:
+            from .file_format import ECGHFileReader
+        except ImportError:
+            from ecg.holter.file_format import ECGHFileReader
+        reader = None
+        try:
+            reader = ECGHFileReader(self._path)
+            while True:
+                with self._lock:
+                    if not self._wanted:
+                        return
+                    k, mask_key, baseline_on, mask_spans = self._wanted.pop(0)
+                    if (k, mask_key) in self._blocks:
+                        continue
+                got = self._filter_block(k, baseline_on, mask_spans, reader)
+                if got is not None:
+                    self._store((k, mask_key), got)
+        except Exception as e:
+            print(f"[Full Disclosure] display cache prefetch: {e}")
+        finally:
+            try:
+                if reader is not None:
+                    reader.close()
+            except Exception:
+                pass
+
+
+class _PqrstRecordingBeats:
+    """Every beat's PR / QRS / QT of the whole recording, as the analysis
+    measured them (pqrst_measure.recording_frames: pqrst_cache.json, or the
+    copy in memory), for the Full Disclosure header WHILE the scrollbar is
+    dragged (2026-12-11, the user: the header must keep changing with the
+    scroll, as it did before the scroll fix).
+
+    A drag frame's header is then summarize() over the beats in the window
+    -- under a millisecond, any window size -- instead of the window's own
+    measurement (pqrst_measure.measure_beats; 0.2 s for 10 s in the worker
+    process, 1.5-3 s for 2 Min). The status (noise / non-ECG / test signal)
+    is that of the recording's 10 s frames, weighted by how much of the
+    window each covers. Checked against the window's own measurement on
+    2026-12-10_10-54-52, 2026-11-12_13-54-02 (VT simulator) and
+    2026-11-28_15-04-51 (Atrial Flutter), 30 random 10 s, 12 x 30 s and
+    10 x 2 Min windows each: the same header in 29-30 of 30 10 s windows
+    (the rest within 4 ms, or one frame on a noise / non-ECG edge), 11-12 of
+    12 at 30 s, 10 of 10 at 2 Min. The beats are measured on 60 s chunks,
+    the window's own measurement on the window +/- 2 s, hence the odd ms.
+
+    The window's own measurement still follows (worker process) and
+    replaces it, and the release of the scrollbar always shows that one.
+    Used only when the saved frames belong to this recording, this code and
+    this configuration (pqrst_measure._frames_cache_key) -- a recording
+    analysed with older code has none until it is analysed again; the
+    header then waits for the worker, as before. Loaded on a thread; never
+    measures anything itself. Display only."""
+    RETRY_SEC = 30.0       # cache not there (or stale) yet: look again after this
+
+    def __init__(self, path):
+        self.path = path
+        self._lock = threading.Lock()
+        self._loading = False
+        self._last_try = 0.0
+        self._t = None          # beat times, sorted
+        self._vals = None       # (n, 4): rr, pr, qrs, qt (nan = not measured)
+        self._f_start = None    # the 10 s frames: start, end, status
+        self._f_end = None
+        self._f_status = None
+        self._load_async()
+
+    def _load_async(self):
+        import time as _time
+        with self._lock:
+            if self._loading or self._t is not None:
+                return
+            if _time.time() - self._last_try < self.RETRY_SEC and self._last_try:
+                return
+            self._loading = True
+            self._last_try = _time.time()
+        threading.Thread(target=self._load, name="fd-pqrst-beats", daemon=True).start()
+
+    def _load(self):
+        try:
+            try:
+                from . import pqrst_measure as pm
+            except ImportError:
+                from ecg.holter import pqrst_measure as pm
+            key = pm._frames_cache_key(self.path)
+            if not key[3]:
+                return              # no code fingerprint: pqrst_measure does not trust its disk cache either
+            frames = pm._frames_memory.get(json.dumps(key))
+            if frames is None:
+                cache_path = os.path.join(os.path.dirname(os.path.abspath(self.path)), pm._CACHE_FILENAME)
+                with open(cache_path, 'r', encoding='utf-8') as f:
+                    saved = json.load(f)
+                if not isinstance(saved, dict) or saved.get('key') != key or not isinstance(saved.get('frames'), list):
+                    return
+                frames = saved['frames']
+            rows = []
+            for fr in frames:
+                for b in fr.get('beats') or []:
+                    rows.append([float(b[0])] + [np.nan if v is None else float(v) for v in b[1:5]])
+            arr = np.array(rows, dtype=float).reshape(-1, 5)
+            arr = arr[np.argsort(arr[:, 0], kind='stable')]
+            fs_ = np.array([float(fr['start']) for fr in frames], dtype=float)
+            fe_ = np.array([float(fr['end']) for fr in frames], dtype=float)
+            st_ = [str(fr.get('status') or 'ok') for fr in frames]
+            order = np.argsort(fs_, kind='stable')
+            with self._lock:
+                self._vals = arr[:, 1:]
+                self._f_start, self._f_end = fs_[order], fe_[order]
+                self._f_status = [st_[i] for i in order]
+                self._t = arr[:, 0]
+        except (OSError, ValueError):
+            pass                    # not analysed yet / unreadable: tried again later
+        except Exception as e:
+            print(f"[Full Disclosure] PR/QRS/QT recording beats: {e}")
+        finally:
+            with self._lock:
+                self._loading = False
+
+    def window(self, start_sec, end_sec):
+        """(beats, status) for [start_sec, end_sec) in the shape
+        measure_beats / frame_status give them, or None while not loaded."""
+        with self._lock:
+            t, vals = self._t, self._vals
+            f_start, f_end, f_status = self._f_start, self._f_end, self._f_status
+        if t is None:
+            self._load_async()
+            return None
+        lo, hi = np.searchsorted(t, [start_sec, end_sec], side='left')
+        nan = lambda v: None if v != v else float(v)
+        beats = [{'t': float(t[i]), 'rr_ms': nan(vals[i, 0]), 'pr_ms': nan(vals[i, 1]),
+                  'qrs_ms': nan(vals[i, 2]), 'qt_ms': nan(vals[i, 3]),
+                  'p_present': vals[i, 1] == vals[i, 1]}
+                 for i in range(int(lo), int(hi))]
+        weight = {}
+        k0 = max(0, int(np.searchsorted(f_end, start_sec, side='right')))
+        for k in range(k0, len(f_start)):
+            if f_start[k] >= end_sec:
+                break
+            w = min(end_sec, f_end[k]) - max(start_sec, f_start[k])
+            if w > 0:
+                weight[f_status[k]] = weight.get(f_status[k], 0.0) + w
+        status = max(weight, key=weight.get) if weight else 'ok'
+        return beats, status
+
+
+class _PqrstFrameBridge(QObject):
+    """Carries a PR / QRS / QT frame measurement from its worker thread to the
+    dialog (queued signal, so the slot runs on the GUI thread)."""
+    done = pyqtSignal(object)
+
 
 # TODO: Expanded view / Overlay double click handler - Disabled for now
 # def _on_overlay_double_clicked(self, start_sec, duration):
@@ -157,6 +541,33 @@ from PyQt5.QtCore import pyqtSignal
 #         painter.setPen(QPen(QColor(0, 120, 215, 180), 2))
 #         painter.drawRect(rect)
 # ============================================================================
+
+
+def _clock_icon(color, size=16):
+    """Clock icon for the Go to Time button: a ring with hands at ten past
+    ten, drawn (not an emoji) so it looks the same on every PC and stays sharp
+    on a high-DPI screen."""
+    scale = 2
+    pm = QPixmap(size * scale, size * scale)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.scale(scale, scale)
+    c = size / 2.0
+    pen = QPen(QColor(color), 1.6)
+    pen.setCapStyle(Qt.RoundCap)
+    p.setPen(pen)
+    p.drawEllipse(QPointF(c, c), c - 1.2, c - 1.2)
+    pen.setWidthF(1.8)
+    p.setPen(pen)
+    p.drawLine(QPointF(c, c), QPointF(c, c - size * 0.30))       # minute hand
+    p.drawLine(QPointF(c, c), QPointF(c + size * 0.22, c + 0.5))  # hour hand
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(color))
+    p.drawEllipse(QPointF(c, c), 1.3, 1.3)
+    p.end()
+    pm.setDevicePixelRatio(scale)
+    return QIcon(pm)
 
 
 class VerticalLineOverlay(QWidget):
@@ -1007,7 +1418,8 @@ class HolterFullDisclosureDialog(QDialog):
         self._magnifier_overlay.setGeometry(self.rect())
         self._magnifier_overlay.hide()
 
-        # Throttling state for smooth scrollbar dragging (updates limited to max ~30 FPS / 33ms)
+        # Throttling state for smooth scrollbar dragging: one frame at a time, paced by the last
+        # frame's own cost (_scroll_throttle_interval), between 16 and 60 ms.
         self._scroll_timer = QTimer(self)
         self._scroll_timer.setSingleShot(True)
         self._scroll_timer.timeout.connect(self._on_scroll_timer_timeout)
@@ -1201,7 +1613,10 @@ class HolterFullDisclosureDialog(QDialog):
         """"Auto Arrhythmia Detection" button: run (or apply the cached
         result of) auto rhythm-region detection and redraw the strips with
         it. Mirrors what used to run automatically on dialog open -- see
-        the comment above self._auto_segments_pending in __init__."""
+        the comment above self._auto_segments_pending in __init__. The first
+        (uncached) run shows the "Detecting..." popup; once the result is
+        applied the button is greyed out (_set_auto_button_applied) until
+        this action is undone."""
         if self._auto_segments_pending:
             return
         # Clear deleted auto segments file so report includes all detected segments again
@@ -1228,6 +1643,7 @@ class HolterFullDisclosureDialog(QDialog):
                     print(f"[Full Disclosure] Added {added} automatic rhythm regions.")
                 self._auto_marking_visible = True
                 self._persist_auto_marking_enabled()
+                self._set_auto_button_applied(True)
                 self._event_index_dirty = True
                 self._update_canvases(self._current_start)
                 self._refresh_segment_overlay()
@@ -1236,16 +1652,23 @@ class HolterFullDisclosureDialog(QDialog):
                 if hasattr(self, 'btn_auto_arrhythmia'):
                     self.btn_auto_arrhythmia.setEnabled(False)
                     self.btn_auto_arrhythmia.setText("⏳ Detecting...")
+                # First (uncached) run: the "Detecting..." popup until the
+                # result arrives (closed in _on_auto_segments_ready). A
+                # cached result is applied at once above, without a popup.
+                self._show_auto_detect_popup()
                 detect_arrhythmias_async(reader_path, self._on_auto_segments_ready)
         except Exception as e:
             print(f"[Full Disclosure] Automatic rhythm detection unavailable: {e}")
 
     def _on_auto_segments_ready(self, segments):
         """Background auto-segment detection finished (see
-        _run_auto_arrhythmia_detection)."""
+        _run_auto_arrhythmia_detection). Closes the "Detecting..." popup;
+        the button gets its text back but stays greyed out -- the detection
+        has been applied (_set_auto_button_applied); Undo of this action
+        makes it clickable again."""
         self._auto_segments_pending = False
+        self._close_auto_detect_popup()
         if hasattr(self, 'btn_auto_arrhythmia'):
-            self.btn_auto_arrhythmia.setEnabled(True)
             self.btn_auto_arrhythmia.setText("⚡ Auto Arrhythmia Detection")
         # Clear deleted auto segments file
         try:
@@ -1267,9 +1690,48 @@ class HolterFullDisclosureDialog(QDialog):
             print(f"[Full Disclosure] Automatic rhythm detection unavailable: {e}")
         self._auto_marking_visible = True
         self._persist_auto_marking_enabled()
+        self._set_auto_button_applied(True)
         self._event_index_dirty = True
         self._update_canvases(self._current_start)
         self._refresh_segment_overlay()
+
+    def _show_auto_detect_popup(self):
+        """Show the "Detecting..." popup (_AutoDetectProgressDialog) over
+        Full Disclosure while the first detection runs."""
+        self._close_auto_detect_popup()
+        try:
+            dlg = _AutoDetectProgressDialog(self)
+            dlg.move(self.geometry().center() - dlg.rect().center())
+            dlg.show()
+            self._auto_detect_popup = dlg
+        except Exception as e:
+            print(f"[Full Disclosure] Could not show the detecting popup: {e}")
+
+    def _close_auto_detect_popup(self):
+        dlg = getattr(self, '_auto_detect_popup', None)
+        self._auto_detect_popup = None
+        if dlg is not None:
+            try:
+                dlg.finish()
+                dlg.deleteLater()
+            except RuntimeError:
+                pass                            # already gone with the dialog
+
+    def _set_auto_button_applied(self, applied: bool):
+        """Grey out "Auto Arrhythmia Detection" once its result is applied
+        (clicking it again would bring back the auto segments the doctor
+        deleted -- see _run_auto_arrhythmia_detection), and make it
+        clickable again when that action is undone. The text stays the
+        same; only the tooltip says why it is greyed."""
+        btn = getattr(self, 'btn_auto_arrhythmia', None)
+        if btn is None:
+            return
+        btn.setEnabled(not applied)
+        btn.setToolTip(
+            "Auto arrhythmia detection is already applied to this recording - Undo it to run it again"
+            if applied else
+            "Run rule-based arrhythmia detection and draw the rhythm markings for this recording"
+        )
 
     def _on_lead_off_spans_ready(self, spans):
         """Background lead-off scan finished: refresh the "Lead off" label."""
@@ -1337,6 +1799,7 @@ class HolterFullDisclosureDialog(QDialog):
         for c in getattr(self, '_canvases', []) or []:
             c._vfib_label_spans = spans
             c.update()
+        self._apply_lead_artifact_marks()     # no electrode artifact "A" inside VFib
 
     def _persist_auto_marking_enabled(self):
         """Record on disk that auto arrhythmia marking was enabled for this
@@ -1428,6 +1891,12 @@ class HolterFullDisclosureDialog(QDialog):
                     print(f"[Full Disclosure] Error applying deleted auto segments filter on restore: {_de}")
             self._auto_marking_visible = True
             self._event_index_dirty = True
+            # Greyed out as right after the click -- but only when the
+            # marking was re-applied from the cache; without it (detector
+            # code changed) the button stays clickable to redo detection.
+            # Undo (the snapshot above) makes it clickable again either way.
+            if cached is not None:
+                self._set_auto_button_applied(True)
         except Exception as e:
             print(f"[Full Disclosure] Could not restore auto-marking state: {e}")
 
@@ -1544,6 +2013,128 @@ class HolterFullDisclosureDialog(QDialog):
         sb = self.time_scrollbar
         sb.setValue(sb.value() + direction * int(round(self._window_sec * 100)))
 
+    def _go_to_time_dialog(self):
+        """Go to Time (toolbar): the doctor types a clock time of the
+        recording -- the local time "Capture Frame Time" shows -- and OK
+        moves the strip there (_go_to_time). Opens on the frame now on
+        screen. A recording under 24 h needs the time only: a time before
+        the start's clock time is the next date (a recording over midnight).
+        Longer ones also pick the day (D1, D2, ... = the dates the recording
+        covers). A time outside the recording is not taken: a message gives
+        the recording's span and the box opens again with what was typed."""
+        from datetime import timedelta
+        from datetime import time as clock_time
+        from PyQt5.QtCore import QTime
+        from PyQt5.QtWidgets import QComboBox, QMessageBox, QTimeEdit
+        from .panels.holter_hrv import themed_message_box
+        reader = getattr(self._engine, '_reader', None)
+        t0 = float(getattr(reader, 'start_time', 0.0) or 0.0)
+        dur = float(getattr(self._engine, 'duration_sec', 0.0) or 0.0)
+        if t0 <= 0 or dur <= 0:
+            themed_message_box(self, QMessageBox.Information, "Go to Time",
+                               "This recording has no clock time to go to.")
+            return
+        rec_start = datetime.fromtimestamp(t0)
+        rec_end = datetime.fromtimestamp(t0 + dur)
+        first_sec = rec_start.replace(microsecond=0)      # the first second the strip shows
+        one_day = dur < 24 * 3600.0
+        days = []
+        d = rec_start.date()
+        while d <= rec_end.date():
+            days.append(d)
+            d += timedelta(days=1)
+        fmt = '%H:%M:%S' if len(days) == 1 else '%d-%m-%Y %H:%M:%S'
+        span = f"{rec_start.strftime(fmt)}  to  {rec_end.strftime(fmt)}"
+        now = datetime.fromtimestamp(t0 + float(getattr(self, '_current_start', 0.0) or 0.0))
+
+        # The REPLAY / Add Event popups' navy theme; each button styled on
+        # itself (a parent's stylesheet keeps a dialog's own button rules
+        # from reaching them -- panels.holter_hrv.style_box_buttons).
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Go to Time")
+        dlg.setModal(True)
+        dlg.setWindowFlags(dlg.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+        dlg.setStyleSheet(
+            "QDialog { background: #0B1220; }"
+            "QLabel { color: #E6EDF7; font-size: 12px; background: transparent; }"
+            "QTimeEdit, QComboBox { background: #0B1322; color: #E6EDF7; border: 1px solid #243552;"
+            " border-radius: 6px; padding: 6px 8px; font-size: 15px; font-weight: 700;"
+            " selection-background-color: #1E3A5F; }"
+            "QTimeEdit:focus, QComboBox:focus, QComboBox:on { border-color: #2F80ED; background: #0F1A2E; }"
+            "QComboBox QAbstractItemView { background: #0F1A2E; color: #E6EDF7;"
+            " selection-background-color: #2F80ED; selection-color: #FFFFFF; border: 1px solid #243552; }")
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+        title = QLabel("Go to time (clock time of the recording)")
+        title.setStyleSheet("color: #E6EDF7; font-size: 13px; font-weight: 700; background: transparent;")
+        lay.addWidget(title)
+        rec_lbl = QLabel(f"Recording: {span}")
+        rec_lbl.setStyleSheet("color: #9AAECB; font-size: 12px; background: transparent;")
+        lay.addWidget(rec_lbl)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        day_box = None
+        if not one_day:
+            day_box = QComboBox()
+            for i, day in enumerate(days):
+                day_box.addItem(f"D{i + 1}  {day.strftime('%d-%m-%Y')}")
+            day_box.setCurrentIndex(max(0, min(len(days) - 1, (now.date() - days[0]).days)))
+            row.addWidget(day_box)
+        time_edit = QTimeEdit()
+        time_edit.setDisplayFormat("HH:mm:ss")
+        time_edit.setTime(QTime(now.hour, now.minute, now.second))
+        time_edit.setMinimumWidth(130)
+        row.addWidget(time_edit, 1)
+        lay.addLayout(row)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        ok_btn, cancel_btn = QPushButton("OK"), QPushButton("Cancel")
+        base = ("QPushButton { background: %s; color: #FFFFFF; border: 1px solid %s; border-radius: 6px;"
+                " padding: 6px 16px; min-width: 64px; font-size: 12px; font-weight: bold; }"
+                "QPushButton:hover { background: %s; border-color: #2F80ED; }")
+        ok_btn.setStyleSheet(base % ('#2F80ED', '#5EA4FF', '#4B96FA'))
+        cancel_btn.setStyleSheet(base % ('#13213A', '#243552', '#1A2C49'))
+        for b in (ok_btn, cancel_btn):
+            b.setCursor(Qt.PointingHandCursor)
+            btns.addWidget(b)
+        ok_btn.setDefault(True)
+        ok_btn.clicked.connect(dlg.accept)
+        cancel_btn.clicked.connect(dlg.reject)
+        lay.addLayout(btns)
+        time_edit.setFocus()
+        time_edit.selectAll()
+
+        while dlg.exec_() == QDialog.Accepted:
+            qt = time_edit.time()
+            hms = clock_time(qt.hour(), qt.minute(), qt.second())
+            if one_day:
+                target = datetime.combine(first_sec.date(), hms)
+                if target < first_sec:
+                    target += timedelta(days=1)          # after midnight
+            else:
+                target = datetime.combine(days[day_box.currentIndex()], hms)
+            offset = target.timestamp() - t0
+            # The first second shown starts before the recording's first
+            # sample (it starts at a fraction of a second): still in it.
+            if -1.0 < offset <= dur:
+                self._go_to_time(max(0.0, offset))
+                return
+            shown = target.strftime('%H:%M:%S' if one_day else '%d-%m-%Y %H:%M:%S')
+            themed_message_box(dlg, QMessageBox.Warning, "Go to Time",
+                               f"{shown} is not in this recording.\n\nRecording: {span}")
+
+    def _go_to_time(self, offset_sec: float):
+        """The strip's frame to start at `offset_sec` (s from the recording's
+        start) through the time scrollbar, as a drag or an arrow key does --
+        so the labels, segments and lead overview follow. Rounded UP to the
+        scrollbar's 0.01 s so "Capture Frame Time" starts at the very second
+        typed (rounding down could show the second before). Near the end the
+        scrollbar's range stops it at the last frame, which still holds that
+        time."""
+        val = int(math.ceil(max(0.0, float(offset_sec)) * 100.0 - 1e-6))
+        self.time_scrollbar.setValue(min(val, self.time_scrollbar.maximum()))
+
     def _update_scrollbar_range(self):
         total = max(0.0, self._engine.duration_sec - self._window_sec)
         self.time_scrollbar.setRange(0, max(0, int(total * 100)))
@@ -1643,6 +2234,47 @@ class HolterFullDisclosureDialog(QDialog):
         # Pushes the Undo button away from the Frame Time group on the
         # right, so it sits further left instead of flush against it.
         top_layout.addStretch()
+
+        # Go to Time -- left of the PR / QRS / QT readout (2026-12-10, the
+        # user): the doctor types a clock time of the recording (the time
+        # "Capture Frame Time" shows) and the strip jumps there
+        # (_go_to_time_dialog). Raised like Auto Arrhythmia Detection, but in
+        # the toolbar's dark grey with a green edge and a drawn clock icon,
+        # so it reads as a button without competing with that green action.
+        self.btn_goto_time = QPushButton("  Go to Time")
+        self.btn_goto_time.setIcon(_clock_icon(COL_GREEN))
+        self.btn_goto_time.setIconSize(QSize(16, 16))
+        self.btn_goto_time.setCursor(Qt.PointingHandCursor)
+        self.btn_goto_time.setToolTip("Jump the strip to a clock time of the recording")
+        self.btn_goto_time.setStyleSheet(f"""
+            QPushButton {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #4A4F54, stop:0.5 #3A3E42, stop:1 #2A2D30);
+                color: #F2FFF6;
+                border: 1px solid #2E9E62; border-bottom: 2px solid #141618;
+                padding: 6px 14px 6px 10px; font-size: 13px; font-weight: bold;
+                border-radius: 5px;
+            }}
+            QPushButton:hover:enabled {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #565C62, stop:0.5 #45494E, stop:1 #323538);
+                border-color: #55E39B;
+            }}
+            QPushButton:pressed:enabled {{
+                background: #2A2D30; border-bottom: 1px solid #141618;
+                padding-top: 7px;
+            }}
+            QPushButton:disabled {{
+                background: #2E2E2E; color: #6a6a6a; border: 1px solid #444444;
+            }}
+        """)
+        self.btn_goto_time.clicked.connect(self._go_to_time_dialog)
+        top_layout.addWidget(self.btn_goto_time)
+
+        sep_goto = QFrame()
+        sep_goto.setFrameShape(QFrame.VLine)
+        sep_goto.setStyleSheet(f"color: {COL_GREEN_DRK};")
+        top_layout.addWidget(sep_goto)
 
         # PR / QRS / QT of the visible frame, updated by
         # _update_pr_qrs_label() below (pqrst_measure).
@@ -1842,6 +2474,18 @@ class HolterFullDisclosureDialog(QDialog):
         self._segment_overlay.setGeometry(canvas_frame.rect())
         self._segment_overlay.raise_()
         self._segment_overlay.show()
+
+        # Report strips added with Add Event: dashed boxes over the strips,
+        # right-click Edit / Delete, Undo (all in report_strips.py).
+        try:
+            from .report_strips import ReportStripController
+        except ImportError:
+            from ecg.holter.report_strips import ReportStripController
+        try:
+            self._report_strips = ReportStripController(self, canvas_frame)
+        except Exception as e:
+            print(f"[Full Disclosure] Report strips unavailable: {e}")
+            self._report_strips = None
         
         # Install event filter BEFORE adding canvas_frame to layout
         # (self._canvas_frame was already assigned up top, before any child
@@ -2135,7 +2779,9 @@ class HolterFullDisclosureDialog(QDialog):
                 # canvas width every time a resize happens so segments always
                 # line up, on first open and on every subsequent resize.
                 self._refresh_segment_overlay()
-        
+            if getattr(self, '_report_strips', None) is not None:
+                self._report_strips.sync_overlay()
+
         # Only process mouse events from canvas_frame and canvases, NOT from other widgets
         is_canvas_event = (obj == self._canvas_frame or obj in self._canvases)
         if not is_canvas_event:
@@ -2204,8 +2850,25 @@ class HolterFullDisclosureDialog(QDialog):
                             clicked_segment = seg
                             break
 
+            # An added report strip under the click (its dashed box):
+            # "Edit strip" / "Delete strip" in the menu (report_strips.py).
+            clicked_strip = None
+            if getattr(self, '_report_strips', None) is not None:
+                clicked_strip = self._report_strips.strip_at_sec(click_sec)
+
             if self._selection_mode == 'segment':
-                if clicked_segment is not None:
+                if clicked_segment is None and clicked_strip is not None and self._pending_segment is None:
+                    self._report_strips.show_strip_menu(clicked_strip, event.globalPos(), f"""
+                        QMenu {{
+                            background-color: {COL_DARK};
+                            color: {COL_WHITE};
+                            border: 1px solid {COL_GRID_MAJOR};
+                            font-size: 13px; font-weight: bold;
+                        }}
+                        QMenu::item:selected {{ background-color: {COL_GRID_MAJOR}; }}
+                        QMenu::item {{ padding: 6px 20px; }}
+                    """)
+                elif clicked_segment is not None:
                     # Show segment deletion menu
                     from PyQt5.QtWidgets import QMenu, QAction
                     menu = QMenu(self)
@@ -2222,13 +2885,17 @@ class HolterFullDisclosureDialog(QDialog):
                     del_act = QAction("Delete segment", self)
                     del_act.triggered.connect(lambda: self._delete_segment(clicked_segment))
                     menu.addAction(del_act)
+                    if clicked_strip is not None:
+                        menu.addSeparator()
+                        self._report_strips.add_menu_actions(menu, clicked_strip)
                     menu.exec_(event.globalPos())
                 else:
                     # In segment mode: show labeling menu for pending segment
                     self._show_segment_context_menu(event.globalPos())
             else:
                 # In parallel mode (single or multi): original beat-level context menu with segment option if on a segment
-                self._show_beat_context_menu(click_x, event.globalPos(), clicked_segment=clicked_segment)
+                self._show_beat_context_menu(click_x, event.globalPos(), clicked_segment=clicked_segment,
+                                             clicked_strip=clicked_strip)
             return True  # Consume the event
 
 
@@ -2768,6 +3435,9 @@ class HolterFullDisclosureDialog(QDialog):
             'structured_events': copy.deepcopy(getattr(self._engine, '_structured_events', None)),
             'deleted_auto_segments': del_auto_snapshot,
             'relabeled_auto_segments': self._saved_relabels(),
+            # the report strips (Add Event), so Undo takes back an add / edit / delete
+            'report_strips': (self._report_strips.snapshot()
+                              if getattr(self, '_report_strips', None) is not None else None),
         }
         self._undo_stack.append(snapshot)
         if len(self._undo_stack) > self._UNDO_STACK_LIMIT:
@@ -2793,7 +3463,8 @@ class HolterFullDisclosureDialog(QDialog):
             print(f"[Full Disclosure] Error persisting segment annotations: {e}")
 
     def _undo_last_action(self):
-        """Revert the most recent beat/segment annotation action."""
+        """Revert the most recent beat/segment annotation action (or report
+        strip add / edit / delete)."""
         if not self._undo_stack:
             return
 
@@ -2832,14 +3503,19 @@ class HolterFullDisclosureDialog(QDialog):
             except Exception as e:
                 print(f"[Full Disclosure] Error restoring relabeled_auto_segments on undo: {e}")
 
+        # Report strips as they were (saved again to report_strips.json).
+        if snapshot.get('report_strips') is not None and getattr(self, '_report_strips', None) is not None:
+            self._report_strips.restore(snapshot['report_strips'])
+
         # Undoing the "Auto Arrhythmia Detection" click itself additionally
         # hides all non-manual rhythm marking again (plain wave, no tint, no
         # auto rhythm label -- same as before the button was ever clicked)
-        # and un-persists the report-visibility flag. Manual beat/segment
-        # undos never touch this.
+        # and un-persists the report-visibility flag, and makes the greyed
+        # button clickable again. Manual beat/segment undos never touch this.
         if snapshot.get('action') == "Auto Arrhythmia Detection":
             self._auto_marking_visible = False
             self._clear_auto_marking_enabled()
+            self._set_auto_button_applied(False)   # clickable again
 
         # Persist the reverted state to disk so it stays consistent with
         # report generation and future reloads.
@@ -3334,8 +4010,10 @@ class HolterFullDisclosureDialog(QDialog):
             self._update_canvases(self._current_start)
 
 
-    def _show_beat_context_menu(self, click_x: int, global_pos, clicked_segment=None):
-        """Show right-click context menu for beat labeling with hierarchical dropdown menus."""
+    def _show_beat_context_menu(self, click_x: int, global_pos, clicked_segment=None, clicked_strip=None):
+        """Show right-click context menu for beat labeling with hierarchical dropdown menus.
+        clicked_strip: the added report strip under the click, if any --
+        its "Edit strip" / "Delete strip" go under "Add/Print Strip(space)"."""
         from PyQt5.QtWidgets import QMenu, QAction
         
         menu = QMenu(self)
@@ -3470,6 +4148,8 @@ class HolterFullDisclosureDialog(QDialog):
         # (2026-12-08, the user; was connected to nothing)
         add_strip_action.triggered.connect(lambda _=False: HolterToolHandlers.handle_add_event(self))
         menu.addAction(add_strip_action)
+        if clicked_strip is not None and getattr(self, '_report_strips', None) is not None:
+            self._report_strips.add_menu_actions(menu, clicked_strip)
         # (Interval reanalysis, Add AFib / AF Evt., Set as starting / ending,
         # equal interval bulkinsert beats: taken out 2026-12-08, the user --
         # none of them did anything)
@@ -4651,14 +5331,15 @@ class HolterFullDisclosureDialog(QDialog):
             )
 
     def _scroll_throttle_interval(self):
-        """Minimum seconds between live redraws while dragging, scaled to window size."""
-        win = getattr(self, '_window_sec', self._BASE_WIN_SEC)
-        if win <= 15.0:
-            return 0.030   # Full disc / 30 Sec — ~33 FPS, very cheap to redraw
-        elif win <= 65.0:
-            return 0.045   # 1 Min — a bit more data per frame
-        else:
-            return 0.060   # 2 Min — heaviest window, throttle a little more
+        """Minimum seconds between live redraws while dragging: the last
+        frame's own cost plus a tenth, between 16 ms (a 60 Hz screen cannot
+        show more) and 60 ms. Was a table by window size (30 / 45 / 60 ms)
+        that asked for frames the machine could not deliver -- a 10 s frame
+        cost 150-240 ms (2026-12-10), so the handle ran ahead and the trace
+        caught up in jumps. Pacing by the measured frame keeps the trace on
+        the handle on any machine and window."""
+        last = float(getattr(self, '_last_frame_cost', 0.0) or 0.0)
+        return min(0.060, max(0.016, 1.1 * last))
 
     def _on_scrollbar_pressed(self):
         self._is_scrubbing = True
@@ -4733,6 +5414,11 @@ class HolterFullDisclosureDialog(QDialog):
             (now - self._last_extras_time >= self._EXTRAS_MIN_INTERVAL)
 
         self._update_canvases(start_sec, update_extras=do_extras)
+        # Paces the next frame (_scroll_throttle_interval). Full frames (the
+        # extras, lead I's own beat detection) are not what the in-between
+        # frames cost, so they do not set the pace.
+        if not do_extras:
+            self._last_frame_cost = time.time() - now
 
         if do_extras:
             self._last_extras_time = now
@@ -4794,11 +5480,25 @@ class HolterFullDisclosureDialog(QDialog):
         (auto_segment_edits.rhythm_spans; 2026-12-08). PVC beats
         (ectopic_beats_detector 'V') are left out when >= 2 other beats
         remain, so the values are the dominant beats'. Called on every
-        scroll / window change. Display only."""
+        scroll frame (while the scrollbar is dragged too) and window
+        change. Display only.
+
+        The window's own measurement (pqrst_measure.measure_beats +
+        frame_status) runs in a worker process with its own reader of the
+        same file (pqrst_frame_worker; 2026-12-10/11): on the GUI thread it
+        took 0.5-1.2 s for a 10 s frame and 3+ s for a 2 Min frame
+        (2026-12-10_10-54-52) on every scroll frame -- by far the biggest
+        cost of a scroll. Until it is in, the header shows the frame from
+        the analysis' per-beat measurements of the whole recording
+        (_PqrstRecordingBeats: at once, the same header in nearly every
+        frame, see there), so it keeps changing with the scroll as it did
+        before; without those it keeps its last text. One window is measured
+        at a time, always the latest on screen (frames scrolled past are
+        skipped), and the release of the scrollbar ends on the window's own
+        values. Frames already measured (_pqrst_frame_cache) show at once."""
         if not hasattr(self, 'lbl_pr_qrs'):
             return
         try:
-            from .pqrst_measure import measure_beats, summarize, frame_status
             reader = getattr(getattr(self, '_engine', None), '_reader', None) or getattr(self, '_reader', None)
             if reader is None:
                 self.lbl_pr_qrs.setText("PR: --   QRS: --   QT: --")
@@ -4807,11 +5507,128 @@ class HolterFullDisclosureDialog(QDialog):
             cache = getattr(self, '_pqrst_frame_cache', None)
             if cache is None:
                 cache = self._pqrst_frame_cache = {}
+            self._pqrst_wanted = (key, float(start_sec), float(end_sec))
             if key not in cache:
-                if len(cache) > 256:
-                    cache.clear()
-                cache[key] = (measure_beats(reader, start_sec, end_sec), frame_status(reader, start_sec, end_sec))
-            beats, status = cache[key]
+                path = getattr(reader, 'path', None)
+                if path:
+                    if getattr(getattr(self, '_pqrst_recording_beats', None), 'path', None) != path:
+                        self._pqrst_recording_beats = _PqrstRecordingBeats(path)
+                    quick = self._pqrst_recording_beats.window(float(start_sec), float(end_sec))
+                    if quick is not None:
+                        self._render_pr_qrs_label(start_sec, end_sec, reader, *quick)
+                self._start_pqrst_measure(reader)
+                return
+            self._render_pr_qrs_label(start_sec, end_sec, reader, *cache[key])
+        except Exception as e:
+            print(f"[Full Disclosure] PR/QRS/QT label error: {e}")
+            self.lbl_pr_qrs.setText("PR: --   QRS: --   QT: --")
+
+    def _start_pqrst_measure(self, reader):
+        """Measure the wanted frame (_pqrst_wanted) off the GUI thread, one
+        at a time; _on_pqrst_measured takes the result and starts the next
+        wanted one, so while the scrollbar is dragged the latest window on
+        screen is measured and the ones scrolled past are skipped. The
+        measurement is pure Python -- even on its own thread it held the GIL
+        and the scroll frames went 80-650 ms (2026-12-11, real dialog
+        offscreen) -- so it runs in a worker PROCESS (pqrst_frame_worker,
+        own GIL), and on a thread only where no process can be had."""
+        if getattr(self, '_pqrst_running', False):
+            return      # _on_pqrst_measured picks up _pqrst_wanted when it is done
+        if getattr(self, '_pqrst_bridge', None) is None:
+            self._pqrst_bridge = _PqrstFrameBridge(self)
+            self._pqrst_bridge.done.connect(self._on_pqrst_measured)
+        key, start_sec, end_sec = self._pqrst_wanted
+        path = getattr(reader, 'path', None)
+        bridge = self._pqrst_bridge
+        self._pqrst_running = True
+
+        def deliver(result):
+            try:
+                bridge.done.emit(result)
+            except RuntimeError:
+                pass        # the dialog is gone
+
+        try:
+            from . import pqrst_frame_worker
+        except ImportError:
+            from ecg.holter import pqrst_frame_worker
+        future = pqrst_frame_worker.submit(path, start_sec, end_sec) if path else None
+        if future is not None:
+            def on_done(f, key=key):
+                try:
+                    beats, status = f.result()
+                except Exception as e:
+                    print(f"[Full Disclosure] PR/QRS/QT measurement (process): {e}")
+                    pqrst_frame_worker.reset_after_failure()
+                    beats, status = [], 'ok'
+                deliver((key, beats, status))
+            future.add_done_callback(on_done)
+            return
+
+        def run():
+            own = None
+            try:
+                from .pqrst_measure import measure_beats, frame_status
+                try:
+                    from .file_format import ECGHFileReader
+                    own = ECGHFileReader(path) if path else None
+                except Exception:
+                    own = None
+                rd = own if own is not None else reader
+                result = (key, measure_beats(rd, start_sec, end_sec), frame_status(rd, start_sec, end_sec))
+            except Exception as e:
+                print(f"[Full Disclosure] PR/QRS/QT measurement: {e}")
+                result = (key, [], 'ok')
+            finally:
+                try:
+                    if own is not None:
+                        own.close()
+                except Exception:
+                    pass
+            deliver(result)
+
+        self._pqrst_thread = threading.Thread(target=run, name="fd-pqrst-frame", daemon=True)
+        self._pqrst_thread.start()
+
+    def _on_pqrst_measured(self, result):
+        """A frame's PR / QRS / QT measurement is in (GUI thread): cache it,
+        show it if that frame is still on screen, measure the next wanted.
+        A frame the scroll has already moved past is still shown when the
+        recording's per-beat measurements are not there to show the frame
+        on screen (_PqrstRecordingBeats): while the scrollbar is dragged the
+        header then follows the scroll ~0.2 s behind (10 s window) instead
+        of holding its old text until the release."""
+        self._pqrst_running = False
+        try:
+            key, beats, status = result
+            cache = getattr(self, '_pqrst_frame_cache', None)
+            if cache is None:
+                cache = self._pqrst_frame_cache = {}
+            if len(cache) > 256:
+                cache.clear()
+            cache[key] = (beats, status)
+            wanted = getattr(self, '_pqrst_wanted', None)
+            reader = getattr(getattr(self, '_engine', None), '_reader', None) or getattr(self, '_reader', None)
+            if wanted is None or reader is None:
+                return
+            if wanted[0] == key:
+                self._render_pr_qrs_label(wanted[1], wanted[2], reader, beats, status)
+            elif wanted[0] in cache:
+                self._render_pr_qrs_label(wanted[1], wanted[2], reader, *cache[wanted[0]])
+            else:
+                source = getattr(self, '_pqrst_recording_beats', None)
+                if source is None or source.window(wanted[1], wanted[2]) is None:
+                    self._render_pr_qrs_label(key[0], key[1], reader, beats, status)
+                self._start_pqrst_measure(reader)
+        except Exception as e:
+            print(f"[Full Disclosure] PR/QRS/QT label error: {e}")
+
+    def _render_pr_qrs_label(self, start_sec: float, end_sec: float, reader, beats, status):
+        """The PR / QRS / QT text for a measured frame (see
+        _update_pr_qrs_label for the rules)."""
+        try:
+            from .pqrst_measure import summarize
+            beats = list(beats or [])
             # PR / QRS / QT are the dominant (sinus) beats' intervals: a PVC
             # has no PR (it does not start from a P wave -- the search then
             # took the previous T for one, PR 290 ms beside 164), and its
@@ -4885,6 +5702,8 @@ class HolterFullDisclosureDialog(QDialog):
         path = getattr(getattr(self._engine, '_reader', None), 'path', None)
         if not path:
             return None
+        if getattr(self, '_ectopic_pending_path', None) == path:
+            return None      # detector running (_start_ectopic_detection); its cache is not there yet
         if getattr(self, '_ectopic_v_path', None) != path:
             from .beat_label_edits import edited_cached_beats
             beats = edited_cached_beats(path)      # the doctor's beat labels too
@@ -4919,6 +5738,7 @@ class HolterFullDisclosureDialog(QDialog):
             if window and getattr(getattr(self._engine, '_reader', None), 'path', None) == p:
                 self._update_time_and_arrhythmia_labels(*window)
                 self._apply_ectopic_marks()
+                self._apply_lead_artifact_marks()
 
         detect_ectopic_beats_async(path, _done)
 
@@ -4941,6 +5761,8 @@ class HolterFullDisclosureDialog(QDialog):
         path = getattr(getattr(self._engine, '_reader', None), 'path', None)
         if not path:
             return None
+        if getattr(self, '_ectopic_pending_path', None) == path:
+            return None      # detector running (_start_ectopic_detection); its cache is not there yet
         if getattr(self, '_ectopic_marks_path', None) != path:
             from .beat_label_edits import edited_cached_beats
             beats = edited_cached_beats(path)      # the doctor's beat labels too
@@ -4982,6 +5804,44 @@ class HolterFullDisclosureDialog(QDialog):
                 c._ectopic_marks = marks
                 c.update()
 
+    def _lead_artifact_source(self):
+        """holter_widgets.LeadArtifactMarks of this recording (each lead's
+        electrode artifact, judged against the ectopic beats detector's
+        beats, the doctor's beat labels applied), or None while the detector
+        has not run (_ectopic_mark_spans starts it; its _done applies the
+        marks). Built once per recording; works its tiles out on a thread
+        (while the strips are not being scrolled) and redraws through
+        _apply_lead_artifact_marks."""
+        path = getattr(getattr(self._engine, '_reader', None), 'path', None)
+        if not path:
+            return None
+        if getattr(self, '_ectopic_pending_path', None) == path:
+            return None      # detector running (_start_ectopic_detection); its cache is not there yet
+        if getattr(self, '_lead_artifact_path', None) != path:
+            from .beat_label_edits import edited_cached_beats
+            beats = edited_cached_beats(path)      # the doctor's beat labels too
+            if beats is None:
+                return None
+            marks = LeadArtifactMarks(path, beats, parent=self)
+            marks.tile_ready.connect(lambda: self._apply_lead_artifact_marks(frame=False))
+            self._lead_artifact_marks = marks
+            self._lead_artifact_path = path
+        return self._lead_artifact_marks
+
+    def _apply_lead_artifact_marks(self, frame=True):
+        """Colour each lead's electrode artifact on that lead and put one "A"
+        per episode on lead I (holter_widgets.apply_lead_artifact_marks);
+        none inside Ventricular Fibrillation (_vfib_label_spans). Independent
+        of the "Auto Arrhythmia Detection" button, like the PVC / PAC marks.
+        `frame` False: a redraw for a tile just worked out, not a new frame.
+        While the scrollbar is held (_is_scrubbing) no tile is worked out."""
+        try:
+            apply_lead_artifact_marks(getattr(self, '_canvases', []) or [], self._lead_artifact_source(),
+                                      getattr(self, '_vfib_label_spans', []), frame=frame,
+                                      held=bool(getattr(self, '_is_scrubbing', False)))
+        except Exception as e:
+            print(f"[Full Disclosure] lead artifact marks: {e}")
+
     def _ectopic_window_badges(self, start_sec: float, end_sec: float):
         """Beat badges (PVC / PAC patterns) inside [start_sec, end_sec], built
         once over the whole recording from ectopic_beats_detector (the
@@ -4993,6 +5853,8 @@ class HolterFullDisclosureDialog(QDialog):
         path = getattr(getattr(self._engine, '_reader', None), 'path', None)
         if not path:
             return None
+        if getattr(self, '_ectopic_pending_path', None) == path:
+            return None      # detector running (_start_ectopic_detection); its cache is not there yet
         if getattr(self, '_ectopic_badges_path', None) != path:
             from .ectopic_beats_detector import pattern_beats
             from .beat_label_edits import edited_cached_beats
@@ -5017,6 +5879,8 @@ class HolterFullDisclosureDialog(QDialog):
         path = getattr(getattr(self._engine, '_reader', None), 'path', None)
         if not path:
             return None
+        if getattr(self, '_ectopic_pending_path', None) == path:
+            return None      # detector running (_start_ectopic_detection); its cache is not there yet
         if getattr(self, '_paced_beats_path', None) != path:
             from .beat_label_edits import edited_cached_beats
             beats = edited_cached_beats(path)      # the doctor's beat labels too
@@ -5035,16 +5899,18 @@ class HolterFullDisclosureDialog(QDialog):
         from .holter_summary_calc import PACED_BEAT_NAMES
         return PACED_BEAT_NAMES.get(self._beat_paces[k], 'Paced Beat')
 
-    def _update_time_and_arrhythmia_labels(self, start_sec: float, end_sec: float):
-        self._last_label_window = (start_sec, end_sec)
-        self._update_pr_qrs_label(start_sec, end_sec)
-
-        # Update real-time display
+    def _update_capture_frame_time(self, start_sec: float, end_sec: float):
+        """"Capture Frame Time: HH:MM:SS - HH:MM:SS" of the window on screen
+        (system time). The one label every scroll frame updates."""
         if hasattr(self._engine, '_reader') and hasattr(self._engine._reader, 'start_time'):
             start_real = datetime.fromtimestamp(self._engine._reader.start_time + start_sec)
             end_real = datetime.fromtimestamp(self._engine._reader.start_time + end_sec)
             self.lbl_real_time.setText(f"Capture Frame Time: {start_real.strftime('%H:%M:%S')} - {end_real.strftime('%H:%M:%S')}")
-        
+
+    def _update_time_and_arrhythmia_labels(self, start_sec: float, end_sec: float):
+        self._last_label_window = (start_sec, end_sec)
+        self._update_pr_qrs_label(start_sec, end_sec)
+        self._update_capture_frame_time(start_sec, end_sec)
         # Update arrhythmia indicator based on BADGE LABELS detected in the current window
         # Collect beats from current window and generate badges
         lead_i_canvas = None
@@ -5322,10 +6188,15 @@ class HolterFullDisclosureDialog(QDialog):
         # Top-left "Time" shows the TOTAL recording length (not the scroll
         # position -- that is what "Capture Frame Time" already shows), so
         # it no longer changes while scrolling. The arrhythmia/event label
-        # rebuild involves gathering and sorting events and is gated by
-        # update_extras (see _process_scroll_update).
+        # rebuild (every event of the recording looked at, the PVC / PAC
+        # badges, the PR / QRS / QT measurement) is gated by update_extras
+        # (see _process_scroll_update): an in-between scroll frame only moves
+        # the Capture Frame Time. Was: run on every frame regardless.
         self.lbl_time.setText(f"Time:  {self._engine._sec_to_hms(eff_dur)}")
-        self._update_time_and_arrhythmia_labels(start_sec, end_sec)
+        if update_extras:
+            self._update_time_and_arrhythmia_labels(start_sec, end_sec)
+        else:
+            self._update_capture_frame_time(start_sec, end_sec)
         if getattr(self, '_overview_strip', None) is not None:
             self._overview_strip.set_view(start_sec, self._window_sec, eff_dur)
 
@@ -5352,6 +6223,24 @@ class HolterFullDisclosureDialog(QDialog):
         except Exception:
             data = self._reader.read_range(start_sec, read_end_sec)
         expected_len = int(self._window_sec * self._engine.fs)
+
+        # The strips' display filtering, from the block cache
+        # (_DisplayFilterCache) when it can vouch for this window: every
+        # strip then gets its samples already filtered (set_data
+        # prefiltered=...) and the frame skips the 12-lead filter pass. A
+        # window short of the full frame (the recording's end) is padded
+        # below, so it filters as before.
+        bw_mask = self._baseline_mask_spans()
+        prefiltered = None
+        try:
+            if getattr(self, '_display_cache_reader', None) is not self._reader:
+                self._display_cache = _DisplayFilterCache(self._reader)
+                self._display_cache_reader = self._reader
+            if data is not None and data.ndim == 2 and data.shape[1] == expected_len:
+                prefiltered = self._display_cache.window(start_sec, data, True, bw_mask)
+        except Exception as e:
+            print(f"[Full Disclosure] display cache: {e}")
+            prefiltered = None
         
         # Get beat annotations for this window
         beat_annotations = []
@@ -5637,7 +6526,14 @@ class HolterFullDisclosureDialog(QDialog):
         # two_stage_median_baseline_filter), always on here like the 0.5 Hz
         # high-pass, with the PVC / VT beats bridged across.
         bw_on = True
-        bw_mask = self._baseline_mask_spans()
+        # While the scrollbar is held, every frame is a preview for the strips
+        # (set_data fast_preview: lead I takes its beats from StableBeatTimes
+        # instead of running Pan-Tompkins + measure_beat on the slice), the
+        # extras frames too -- a 2 Min slice's own detection is ~280 ms, and
+        # with an extras frame every 0.15 s (_EXTRAS_MIN_INTERVAL) the drag
+        # stuttered on it (2026-12-11, real dialog). The release frame
+        # (_on_scrollbar_released, not scrubbing) judges the slice itself.
+        scrub_preview = bool(getattr(self, '_is_scrubbing', False))
         # Optimization: Process data in parallel using numpy vectorization
         for i, c in enumerate(self._canvases):
             c._baseline_filter_on = bw_on
@@ -5662,16 +6558,21 @@ class HolterFullDisclosureDialog(QDialog):
                         padded[len(d_i):] = d_i[-1] if len(d_i) > 0 else 0
                         d_i = padded
                 # Convert to float32 for faster rendering and pass beat annotations
-                c.set_data(x, np.asarray(d_i, dtype=np.float32), beat_annotations=beat_annotations, start_sec=start_sec, structured_events=visible_structured_events, fast_preview=not update_extras,
-                           context_before=before_i, context_after=after_i)
+                pre_i = (prefiltered[0][i], prefiltered[1][i]) if prefiltered is not None and i < prefiltered[0].shape[0] else None
+                c.set_data(x, np.asarray(d_i, dtype=np.float32), beat_annotations=beat_annotations, start_sec=start_sec, structured_events=visible_structured_events, fast_preview=scrub_preview,
+                           context_before=before_i, context_after=after_i, prefiltered=pre_i)
             else:
-                c.set_data(x, np.zeros(expected_len, dtype=np.float32), beat_annotations=beat_annotations, start_sec=start_sec, structured_events=visible_structured_events, fast_preview=not update_extras)
-        # Artifact wiggle is coloured only where every lead shows it, judged
-        # on a fixed stretch of the recording around each Artifact edge so
-        # the mark does not come and go while scrolling.
+                c.set_data(x, np.zeros(expected_len, dtype=np.float32), beat_annotations=beat_annotations, start_sec=start_sec, structured_events=visible_structured_events, fast_preview=scrub_preview)
+        # The auto Artifact's mains wiggle is coloured only where every lead
+        # shows it, judged on a fixed stretch of the recording around each
+        # Artifact edge so the mark does not come and go while scrolling.
         apply_artifact_wiggle_from_recording(
             self._canvases, getattr(self._engine, '_reader', None),
             getattr(self._engine, '_structured_events', []))
+        # An electrode artifact is coloured on each lead that shows it (one
+        # electrode moving spoils only the leads built from it), with one "A"
+        # per episode on lead I (holter_widgets.LeadArtifactMarks).
+        self._apply_lead_artifact_marks()
         # PVC / PAC beats coloured, "V" / "S" on lead I (ectopic_beats_detector).
         try:
             self._apply_ectopic_marks()
@@ -5685,6 +6586,10 @@ class HolterFullDisclosureDialog(QDialog):
         # the initial '--' text even though the waveform and RR labels had
         # already moved.  This is display synchronization only; the same
         # Lead-II measurement path and all arrhythmia rules remain unchanged.
+        # On every scroll frame, the in-between ones while the scrollbar is
+        # dragged too (2026-12-11, the user: the header changes with the
+        # scroll, as before): ~1 ms here -- the window's own measurement runs
+        # in the worker process (see _update_pr_qrs_label).
         self._update_pr_qrs_label(start_sec, end_sec)
 
         # Clear and repopulate segment overlay with only visible segments.
@@ -5726,6 +6631,10 @@ class HolterFullDisclosureDialog(QDialog):
             self._segment_overlay.update()
             # Raise overlay to ensure it's visible on top of canvases
             self._segment_overlay.raise_()
+
+        # Report strips' dashed boxes follow the strips on every frame.
+        if getattr(self, '_report_strips', None) is not None:
+            self._report_strips.sync_overlay()
 
     def _refresh_segment_overlay(self):
         """Force refresh of segment overlay to ensure loaded segments are visible."""
@@ -5786,6 +6695,8 @@ class HolterFullDisclosureDialog(QDialog):
             self._segment_overlay.update()
         else:
             print(f"[Full Disclosure] _refresh_segment_overlay: overlay or annotations not available")
+        if getattr(self, '_report_strips', None) is not None:
+            self._report_strips.sync_overlay()
 
 
 
@@ -6189,18 +7100,20 @@ class HolterToolHandlers:
     
     @staticmethod
     def _on_event_added(parent, event_data: dict):
-        """Handle event data from Add Event dialog."""
+        """Handle event data from Add Event dialog. "Add Event" saves a report
+        strip (report_strips.py: report_strips.json in the recording folder,
+        dashed box in Full Disclosure, Undo); was kept in memory only."""
         print(f"[Add Event] Event added: {event_data}")
-        
+
         # Add event to parent's event list
         if hasattr(parent, '_custom_events'):
             parent._custom_events.append(event_data)
         else:
             parent._custom_events = [event_data]
-        
+
         # Handle different actions
         action = event_data.get('action', 'add_event')
-        
+
         if action == 'instant_print':
             # TODO: Implement instant print
             print("[Add Event] Instant print triggered")
@@ -6208,14 +7121,7 @@ class HolterToolHandlers:
             # TODO: Implement PDF export
             print("[Add Event] PDF export triggered")
         elif action == 'add_event':
-            # Just add to event list
             print(f"[Add Event] Event added at timestamp {event_data['timestamp']}")
-        if action == 'instant_print':
-            # TODO: Implement instant print
-            print("[Add Event] Instant print triggered")
-        elif action == 'export_pdf':
-            # TODO: Implement PDF export
-            print("[Add Event] PDF export triggered")
-        elif action == 'add_event':
-            # Just add to event list
-            print(f"[Add Event] Event added at timestamp {event_data['timestamp']}")
+            controller = getattr(parent, '_report_strips', None)
+            if controller is not None:
+                controller.add_from_dialog(event_data)

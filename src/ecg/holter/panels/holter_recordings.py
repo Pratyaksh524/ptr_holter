@@ -52,6 +52,10 @@ from ..recording_analysis import is_analysed
 # 10. HOLTER RECORDINGS PANEL
 class HolterRecordManagementPanel(QWidget):
     session_selected = pyqtSignal(str)  # session dir path
+    # Edit Details saved this recording's details (session dir path): the
+    # window reads them again when it is the open one (holter_ui.
+    # _reload_patient_details)
+    details_edited = pyqtSignal(str)
 
     def __init__(self, output_dir: str = "recordings"):
         super().__init__()
@@ -430,7 +434,8 @@ class HolterRecordManagementPanel(QWidget):
         menu.exec_(self._table.viewport().mapToGlobal(position))
 
     def _edit_record_details(self, row: int):
-        """Edit patient metadata for one completed recording."""
+        """Edit patient metadata for one completed recording (patient.json and
+        session.json); a saved edit is announced by details_edited."""
         item = self._table.item(row, 0)
         session_dir = item.data(Qt.UserRole) if item else ""
         if not session_dir:
@@ -556,6 +561,7 @@ class HolterRecordManagementPanel(QWidget):
             with open(session_path, "w", encoding="utf-8") as handle:
                 json.dump(session_data, handle, indent=2)
             self.refresh_records()
+            self.details_edited.emit(session_dir)
             _show_message_box(self, QMessageBox.Information, "Edit Details", "Recording details updated successfully.")
         except Exception as exc:
             _show_message_box(self, QMessageBox.Warning, "Edit Details", f"Could not save patient details:\n{exc}")

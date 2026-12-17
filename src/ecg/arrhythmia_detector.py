@@ -279,7 +279,17 @@ def _savgol_cubic_span(signal: np.ndarray, window: int, lo: int, hi: int) -> np.
     return convolve1d(x, _savgol_cubic_coeffs(window), mode="constant")[half:half + hi - lo]
 
 
+# _qrs_bounds onset search: a quiet point with steep slopes of opposite sign
+# within this reach on both sides is the bottom of a notch (a small Q wave's
+# trough), not the QRS onset -- see the comment in the function.
+QRS_NOTCH_MS = 8.0
+
+
 def _qrs_bounds(signal: np.ndarray, r_idx: int, fs: float) -> Tuple[int, int, float, bool]:
+    """QRS onset, J point, pre-QRS baseline and whether both boundaries were
+    found as real quiet points (not the +-80 ms search edge). The onset is
+    the first quiet point before R that is not a notch bottom
+    (QRS_NOTCH_MS); the J point the first quiet point after R."""
     if signal.size == 0:
         return 0, 0, 0.0, False
     qrs_left = max(0, r_idx - _ms_to_samples(80, fs))
@@ -321,10 +331,45 @@ def _qrs_bounds(signal: np.ndarray, r_idx: int, fs: float) -> Tuple[int, int, fl
     # point anywhere nearby, so both loops fall through and q_onset/j_point
     # silently default to qrs_left/qrs_right -- producing a fake, perfectly
     # uniform ~160ms "QRS" on every beat instead of signalling "undetermined".
+    #
+    # The onset search skips a quiet point that is the bottom of a notch --
+    # a small Q wave's trough (or the notch of an RSR'): the slope there is
+    # ~0 and a Q under 15% of the QRS height is inside the baseline band,
+    # so the search stopped at the trough and the q wave was left out of
+    # the QRS, on some beats and not others (the trough's one or two samples
+    # pass the slope threshold or just miss it). Seen 2026-12-16 on a human
+    # recording (2026-12-14_11-13-55, Lead II, q wave 7-16% of the QRS,
+    # trough at R - 26 ms, real onset at R - 44 ms): the onset read -26 on
+    # 19 of 56 beats and -42..-48 on the rest, so the AV-block window rule's
+    # typical Q-onset-to-R distance flipped between 16 and 32 ms from one
+    # window to the next and the same beats read PR ~178 ms in one window
+    # and ~200 ms in the next -- two false First-degree AV Blocks. A notch
+    # bottom has steep slopes of opposite sign on its two sides, within
+    # QRS_NOTCH_MS; a real onset has the flat PR segment on its outer side.
+    # Measured (first 300 s, onset vs neurokit2 dwt): 11-13-55 -30 -> -46
+    # ms (ref -44), mit_228 -52 -> -70 (ref -68), 10-58-27 -32 -> -48 (ref
+    # -40), incart_I41 -54 -> -70 (ref -62), mit_100 -52 -> -56 (ref -48);
+    # incart_I17 / mit_118 / mit_214 / incart_I05 within 0-6 ms of before.
+    # The J-point search is unchanged: the same rule there walked past the
+    # J point into the ST segment and read the QRS 14-28 ms wider than the
+    # reference on 5 of 11 recordings.
+    notch_reach = max(2, _ms_to_samples(QRS_NOTCH_MS, fs))
+
+    def _notch_bottom(idx):
+        for a in range(1, notch_reach + 1):
+            lo, hi = idx - a - off, idx + a - off
+            if lo < 0 or hi >= slopes.size:
+                return False
+            if (abs(slopes[lo]) > slope_threshold and abs(slopes[hi]) > slope_threshold
+                    and slopes[lo] * slopes[hi] < 0):
+                return True
+        return False
+
     q_onset = qrs_left
     q_resolved = False
     for idx in range(r_idx, qrs_left - 1, -1):
-        if abs(slopes[idx - off]) <= slope_threshold and abs(smoothed[idx - off] - baseline) <= baseline_threshold:
+        if abs(slopes[idx - off]) <= slope_threshold and abs(smoothed[idx - off] - baseline) <= baseline_threshold \
+                and not _notch_bottom(idx):
             q_onset = idx
             q_resolved = True
             break
@@ -372,11 +417,59 @@ def _qrs_bounds(signal: np.ndarray, r_idx: int, fs: float) -> Tuple[int, int, fl
     return int(q_onset), int(j_point), baseline, bool(q_resolved and j_resolved)
 
 
+# r_peak_on_lead(): the lead's own R peak is looked for this far each side
+# of a beat found on another lead. The leads' peaks differ by a few ms up to
+# ~50 ms (2026-12-15, Lead II against the best lead's Pan-Tompkins beat,
+# median: best lead II 2 ms; V4 22 ms on mit_228 and 2026-11-03_19-30-06, 48
+# ms on incart_I17 whose Lead II QRS is notched; V5 16 ms on incart_I05). A
+# P wave peaks further before R (120-250 ms there).
+R_PEAK_SEARCH_MS = 50.0
+
+
+def r_peak_on_lead(signal: np.ndarray, r_idx: int, fs: float, search_ms: float = R_PEAK_SEARCH_MS) -> int:
+    """Index of this lead's own R peak near r_idx, a beat found on another
+    lead: the largest deflection from the pre-QRS baseline (_qrs_bounds's)
+    within search_ms either side of r_idx. r_idx itself when that window
+    does not fit in the signal.
+
+    measure_beat() measures the lead at the index it is given -- the
+    baseline window, the P search window, the T-collision test's R height
+    and the QRS onset / offset search all start there. Handed the best
+    lead's beat on Lead II, it read R on the upstroke or in the Q wave:
+    the T-collision test (a wave before the QRS above 55% of R) rejected
+    the real P, and the P / PR check of the sinus rhythm gate passed on 2-29%
+    of sinus beats (incart_I17 2%, incart_I05 3%, 2026-11-03_19-30-06 29%,
+    mit_228 20%, first 600 s, best lead V4 / V5) against 56-87% at the
+    lead's own peak; with the best lead II (2026-12-14_11-13-55) the peaks
+    coincide and nothing changes (98% both ways)."""
+    x = np.asarray(signal, dtype=float)
+    w = _ms_to_samples(search_ms, fs)
+    r = int(r_idx)
+    if w <= 0 or r - w < 0 or r + w + 1 > x.size:
+        return r
+    baseline = _qrs_bounds(x, r, fs)[2]
+    return r - w + int(np.argmax(np.abs(x[r - w:r + w + 1] - baseline)))
+
+
 # _detect_p_wave(strict_selection=True): a candidate this soon after a
 # candidate of the opposite sign at least this many times as prominent is
 # that wave's own undershoot, not a P.
 P_UNDERSHOOT_MS = 100.0
 P_UNDERSHOOT_RATIO = 2.0
+# _detect_p_wave(qrs_onset=...): the P search ends this long before the QRS
+# onset measure_beat() found (and never later than R - 50 ms, as before). A
+# P wave lies before the QRS; with the window reaching R - 50 ms it took in
+# the QRS's own first deflection on a wide or notched complex -- the first R
+# of an RSR' (incart_I17, RBBB, QRS 116-148 ms: the strict search chose it,
+# "P onset" sat on its upstroke, PR < 60 ms, no PR on 28% of sinus beats)
+# and the Q wave in front of a tall R (mit_228, PR read 62-80 ms) -- while a
+# beat whose QRS onset is within 60 ms of R keeps the window it had.
+# Measured 2026-12-15 (first 600 s, Lead II at its own R peak, the sinus
+# gate's per-beat P / PR check): incart_I17 72% -> 99%, mit_228 56% -> 71%,
+# mit_108 83% -> 86%, 2026-11-12_16-19-27 47% -> 52%, incart_I01 71% -> 75%,
+# 2026-11-03_19-30-06 87% -> 90%; 2026-12-14_11-13-55, mit_100, mit_232,
+# incart_I05, 2026-12-10_10-54-52 within 1%; none lower.
+P_END_BEFORE_QRS_MS = 10.0
 
 
 def _detect_p_wave(
@@ -388,7 +481,11 @@ def _detect_p_wave(
     prev_rr_ms: Optional[float] = None,
     collision_check: bool = True,
     collision_skip_prev_qrs_ms: Optional[float] = None,
+    qrs_onset: Optional[int] = None,
 ) -> Dict[str, object]:
+    """P wave before the beat at r_idx. qrs_onset (sample index, the QRS
+    onset _qrs_bounds found, resolved or its fallback): the search ends
+    P_END_BEFORE_QRS_MS before it, see that constant."""
     result = {
         "p_present": False,
         "p_peak": None,
@@ -426,6 +523,8 @@ def _detect_p_wave(
 
     p_start = max(0, r_idx - _ms_to_samples(400, fs))
     p_end = max(p_start + 1, r_idx - _ms_to_samples(50, fs))
+    if qrs_onset is not None:
+        p_end = max(p_start + 1, min(p_end, int(qrs_onset) - _ms_to_samples(P_END_BEFORE_QRS_MS, fs)))
     if p_end - p_start < 5:
         return result
 
@@ -668,7 +767,8 @@ def measure_beat(
 
     beat.update(_detect_p_wave(signal_arr, int(r_idx), baseline, fs, strict_selection=strict_pr,
                                prev_rr_ms=prev_rr_ms, collision_check=p_collision_check,
-                               collision_skip_prev_qrs_ms=p_collision_skip_prev_qrs_ms))
+                               collision_skip_prev_qrs_ms=p_collision_skip_prev_qrs_ms,
+                               qrs_onset=int(q_onset)))
     if beat["p_present"] and beat["p_onset"] is not None:
         p_onset = int(beat["p_onset"])
         p_peak = int(beat.get("p_peak") or p_onset)
