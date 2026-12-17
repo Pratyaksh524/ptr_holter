@@ -71,9 +71,9 @@ V V V V as a run instead of N N V N N V (trigeminy).
     Fibrillation, Asystole, Artifact -- not a mains 50 / 60 Hz Artifact,
     see _blocks_qrs), with fewer than
     MIN_SHAPE_LEADS usable leads, or (when not V) with no QRS bounds get
-    'Q' (not classified), and so does a spike: narrower than MIN_QRS_MS,
-    unlike the dominant beat, splitting one normal cycle in two (an
-    artifact, not a beat). Everything else not V is 'N'.
+    'Q' (not classified), and so does an artifact taken for a beat: too
+    narrow for a PVC (< MIN_PVC_QRS_MS), unlike the dominant beat, splitting
+    one normal cycle in two. Everything else not V is 'N'.
   - Beats inside an auto Unidentified segment (NORMAL_ONLY_SEGMENTS) are
     judged one by one but can only be 'N' -- QRS bounds measured and the
     shape like the dominant beat (>= SHAPE_SAME_CORR) -- else 'Q'; never
@@ -115,7 +115,13 @@ CACHE_FILENAME = 'ectopic_beats_cache.json'
 
 PIECE_SEC = 60.0
 PAD_SEC = 3.0
-MIN_BEAT_GAP_SEC = 0.20
+# A beat is kept only this far from the one before it: Pan-Tompkins' own
+# shortest gap (0.16 s, ~375 bpm). Was 0.20 s, which dropped beats of a
+# ~300 bpm rhythm (RR 198-202 ms) -- 2026-12-09, E58.
+MIN_BEAT_GAP_SEC = 0.16
+# Search-back (_search_back) looks for a missed beat at least this far from
+# both neighbours (the old 0.20 s gap, unchanged).
+SEARCHBACK_EDGE_SEC = 0.20
 LEAD_DEAD_FRACTION = 0.10      # a lead whose 60 s peak-to-peak falls under this x its first 30 s is off there
 SEARCHBACK_RR_RATIO = 1.6        # an RR this many times the local RR is searched
 SEARCHBACK_MIN_SLOPE = 0.35      # a QRS there: combined slope >= this x neighbours'
@@ -125,7 +131,6 @@ WIDE_QRS_MS = 110.0
 SHAPE_SAME_CORR = 0.80
 VERY_DIFFERENT_CORR = 0.50
 MIN_PVC_QRS_MS = 90.0
-MIN_QRS_MS = 60.0                # narrower than any QRS
 SPLIT_RR_FRACTION = 0.10         # this beat's RR + the next one's within this of the normal RR: it split one cycle
 RETRY_SHIFTS_SEC = (-0.05, 0.05, -0.10, 0.10)
 TEMPLATE_UPDATE_CORR = 0.90
@@ -722,7 +727,7 @@ def _slope_energy(leads: np.ndarray, fs: float) -> np.ndarray:
 
 def _search_back(peaks, energy, t0, fs):
     """Beats added where an RR is >= SEARCHBACK_RR_RATIO x the local RR: the
-    highest slope-energy point >= MIN_BEAT_GAP_SEC from both neighbours,
+    highest slope-energy point >= SEARCHBACK_EDGE_SEC from both neighbours,
     when it reaches SEARCHBACK_MIN_SLOPE of the neighbours' own."""
     added = []
     for k in range(1, len(peaks)):
@@ -735,8 +740,8 @@ def _search_back(peaks, energy, t0, fs):
         ref = float(np.median(local))
         if b - a < SEARCHBACK_RR_RATIO * ref:
             continue
-        i0 = int((a + MIN_BEAT_GAP_SEC - t0) * fs)
-        i1 = int((b - MIN_BEAT_GAP_SEC - t0) * fs)
+        i0 = int((a + SEARCHBACK_EDGE_SEC - t0) * fs)
+        i1 = int((b - SEARCHBACK_EDGE_SEC - t0) * fs)
         ia, ib = int((a - t0) * fs), int((b - t0) * fs)
         if i0 < 0 or i1 >= energy.size or i1 <= i0 or ia < 0 or ib >= energy.size:
             continue
@@ -1917,7 +1922,7 @@ def _detect_uncached(reader, segments) -> List[Dict[str, Any]]:
         run = []
         prev_label = 'N'
         last_judged = 'N'
-        if qrs < MIN_QRS_MS and v_corr < VERY_DIFFERENT_CORR:
+        if qrs < MIN_PVC_QRS_MS and v_corr < VERY_DIFFERENT_CORR:
             spikes.append((len(out) - 1, normal_rr))
         # normal beat: running RR and template
         if rr is not None and (normal_rr is None or NORMAL_RR_MIN_FRACTION * normal_rr <= rr <= NORMAL_RR_MAX_FRACTION * normal_rr):
@@ -2090,16 +2095,21 @@ def _detect_uncached(reader, segments) -> List[Dict[str, Any]]:
                 and corrs[i + 1] is not None and corrs[i + 1] >= SHAPE_SAME_CORR):
             continue
         out[i]['label'] = 'N'
-    # Not a beat: an N "beat" narrower than any QRS (< MIN_QRS_MS), unlike
+    # Not a beat: an N "beat" too narrow for a PVC (< MIN_PVC_QRS_MS), unlike
     # the dominant beat (< VERY_DIFFERENT_CORR), that splits one normal cycle
     # in two (its RR + the next beat's = the normal RR, within
-    # SPLIT_RR_FRACTION) is a step / spike artifact Pan-Tompkins took. As N
-    # it made the next real beat "early": an electrode artifact 704 ms into
-    # a 1000 ms cycle (QRS 26 ms, similarity 0.06) and the sinus beat 294 ms
-    # after it read PAC (2026-10-30_12-01-08 at 160.35 s; 2026-11-16_14-56-18
-    # at 383.0 s). It is 'Q' (and _classify_pacs restarts after a Q). Over
-    # all recordings 10 such beats, every one a baseline step; MIT-BIH 1,
-    # INCART 0; no PVC or PAC count changed except those two false PACs.
+    # SPLIT_RR_FRACTION) is an artifact Pan-Tompkins took: a beat from above
+    # the ventricles has the dominant QRS shape, a narrow beat unlike it is
+    # none, and the sinus rhythm going on as if it were not there says no
+    # beat reset it. As N it made the next real beat "early": an electrode
+    # artifact 704 ms into a 1000 ms cycle (QRS 26 ms, similarity 0.06) and
+    # the sinus beat 294 ms after it read PAC (2026-10-30_12-01-08 at
+    # 160.35 s; 2026-11-16_14-56-18 at 383.0 s). It is 'Q' (and
+    # _classify_pacs restarts after a Q). The limit was "narrower than any
+    # QRS" (60 ms) until 2026-12-15: a motion-noise burst on I / II / aVL
+    # (human recording 2026-12-14_11-13-55, 4196.95 s) measured QRS 62 ms,
+    # similarity 0.26, 704 + 268 ms of a 926 ms cycle, stayed N, and the
+    # sinus beat after it read PAC ("224 bpm" in the report).
     for i, nrr in spikes:
         if out[i]['label'] != 'N' or nrr is None or i + 1 >= len(out):
             continue

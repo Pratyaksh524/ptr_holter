@@ -23,6 +23,7 @@ Screens:
  16. HolterReportTablePanel   - Hour-by-hour report table
  17. HolterUtilitiesPanel     - UTILITIES tab, right of HRV: QT Dispersion (to come) / Sleep Apnea screening
  18. HolterMainWindow         - Orchestrates all panels in tabbed layout
+ 19. HolterEditPreviewPanel   - EDIT PREVIEW tab, left of PREVIEW: the report pages to print, export / print
 """
 
 import os
@@ -133,6 +134,87 @@ def _load_patient_info_from_session(session_dir: str, fallback_info: Optional[di
             pass
 
     return _normalize_patient_info(merged)
+
+
+# ----------------------------------------------------------------------
+# Edit Details (RECORDINGS list, right-click) -> the open recording's window
+# ----------------------------------------------------------------------
+# 2026-12-14, the user: "if recording is analysed and some one edit the
+# details using right click and edit details then in preview report or
+# generate report vale me also these details should be updated".
+#
+# Edit Details (panels/holter_recordings._edit_record_details) writes the
+# name, age and gender to the recording's patient.json and session.json. The
+# window reads the patient details from those files only when a recording is
+# opened (HolterMainWindow._load_session) and hands what it read to PREVIEW
+# (_build_report_preview) and Generate Report (_generate_report). So an edit
+# of the recording already open -- e.g. the newest analysed one, which
+# "Previous Recordings" opens behind the list (main._open_previous) --
+# printed the old name / age / gender until the recording was opened again
+# (checked on a copy of 2026-12-14_10-58-27: "test2 / 20 / Female" after an
+# edit to "Edited Name Test / 20 / Male").
+#
+# Now, after a saved edit of the open recording (the panel's details_edited
+# signal), the window reads the details again from its files, the same way
+# as on opening, and passes them on: PREVIEW (its preview key holds the
+# details, so the next preview is built again with them), Generate Report,
+# and the Patient chip in the session bar. Nothing else of the window
+# changes. An edit of another recording changes nothing here: that one reads
+# its files when it is opened. An age change still makes the recording "Not
+# analyzed" (the age is part of the analysis key: the SVT rate bound is
+# 220 - age); the window's tabs keep their results until it is opened again.
+# (Was a file of its own, patient_details_sync.py, until 2026-12-15.)
+def _is_open_recording(window, session_dir: str) -> bool:
+    """True when session_dir is the recording open in the window."""
+    open_dir = getattr(window, 'session_dir', '') or ''
+    if not open_dir or not session_dir:
+        return False
+    return (os.path.normcase(os.path.abspath(open_dir))
+            == os.path.normcase(os.path.abspath(session_dir)))
+
+
+def _reload_patient_details(window, session_dir: str) -> bool:
+    """After Edit Details saved session_dir's details: when it is the open
+    recording, read its patient details again (as HolterMainWindow.
+    _load_session does on opening -- session.json, then patient.json on top)
+    and show them. True when the window was updated. Never raises: the edit
+    is saved by then, and the panel would report a failure to save."""
+    try:
+        if not _is_open_recording(window, session_dir):
+            return False
+        window.patient_info = _load_patient_info_from_session(window.session_dir, window.patient_info)
+        if isinstance(getattr(window, '_summary', None), dict):
+            window._summary['patient_info'] = dict(window.patient_info)
+        _pass_patient_details_to_preview(window)
+        _show_patient_details_in_session_bar(window)
+    except Exception as e:
+        print(f"[Edit Details] Could not show the new patient details in the open recording: {e}")
+        return False
+    print(f"[Edit Details] Open recording's patient details read again: "
+          f"{window.patient_info.get('name', '')} / {window.patient_info.get('age', '')} / "
+          f"{window.patient_info.get('gender', '')}")
+    return True
+
+
+def _pass_patient_details_to_preview(window) -> None:
+    """PREVIEW keeps its own copy of the details (HolterInsightPanel.
+    update_text, part of its preview key)."""
+    panel = getattr(window, '_insight_panel', None)
+    if panel is not None:
+        panel.update_text(window.patient_info, getattr(window, '_summary', None) or {})
+
+
+def _show_patient_details_in_session_bar(window) -> None:
+    """The Patient / Doctor chips, the same text as HolterMainWindow.
+    _refresh_ui writes."""
+    info = window.patient_info or {}
+    chip = getattr(window, '_patient_chip', None)
+    if chip is not None:
+        name = info.get("patient_name") or info.get("name") or "Unknown Patient"
+        chip.setText(_chip_html("Patient", name, UI_SUCCESS))
+    chip = getattr(window, '_doctor_chip', None)
+    if chip is not None:
+        chip.setText(_chip_html("Doctor", info.get("doctor") or "No referring doctor"))
 
 
 
@@ -1126,6 +1208,7 @@ from .panels.holter_edit_segments import HolterEditSegmentsPanel
 from .panels.holter_report_table import HolterReportTablePanel
 from .panels.holter_recordings import HolterRecordManagementPanel
 from .panels.holter_preview import HolterInsightPanel
+from .panels.holter_edit_preview import HolterEditPreviewPanel
 from .panels.holter_hrv import HolterHRVPanel
 from .panels.holter_utilities import HolterUtilitiesPanel
 from .panels.holter_record_settings import HolterRecordSettingsPanel
@@ -1933,6 +2016,16 @@ class HolterMainWindow(QDialog):
                 path.lineTo(15, 8)
                 painter.drawPath(path)
 
+            elif tab_type == "EDIT PREVIEW":
+                # Document with a pencil: PREVIEW's page, an edit stroke over it
+                painter.setPen(QPen(QColor('#42A5F5'), 1.8))
+                painter.drawRect(4, 4, 11, 16)
+                painter.drawLine(7, 8, 12, 8)
+                painter.drawLine(7, 12, 10, 12)
+                painter.setPen(QPen(QColor('#FF7043'), 1.8))
+                painter.drawLine(12, 20, 20, 9)
+                painter.drawLine(18, 7, 21, 10)
+
             elif tab_type == "PREVIEW":
                 # Eye / document preview
                 painter.setPen(QPen(QColor('#42A5F5'), 1.8))
@@ -2095,6 +2188,9 @@ class HolterMainWindow(QDialog):
         )
         # double-click and Import open through the analysis popup
         self._record_mgmt_panel.session_selected.connect(self._open_recording)
+        # right-click Edit Details on the open recording: its new name / age /
+        # gender to PREVIEW, Generate Report and the Patient chip at once
+        self._record_mgmt_panel.details_edited.connect(lambda sd: _reload_patient_details(self, sd))
         if self.session_dir:
             self._record_mgmt_panel.set_active_session(self.session_dir)
         _recordings_tab_idx = self._tabs.addTab(self._record_mgmt_panel, _make_icon("RECORDINGS"), "RECORDINGS")
@@ -2105,6 +2201,14 @@ class HolterMainWindow(QDialog):
         # it's just not offered as something the user clicks into from here.
         self._tabs.tabBar().setTabVisible(_recordings_tab_idx, False)
 
+        # Edit Preview: the tab left of PREVIEW (2026-12-15, the user): which
+        # report pages to print, with export / print buttons and the
+        # PREVIEW tab's pages (panels/holter_edit_preview.py; wired to the
+        # PREVIEW panel below)
+        self._edit_preview_panel = HolterEditPreviewPanel()
+        self._edit_preview_panel.set_session_dir(self.session_dir)
+        self._tabs.addTab(self._edit_preview_panel, _make_icon("EDIT PREVIEW"), "EDIT PREVIEW")
+
         # Report Preview
         scroll_insight = QScrollArea()
         scroll_insight.setWidgetResizable(True)
@@ -2113,6 +2217,11 @@ class HolterMainWindow(QDialog):
         self._insight_panel = HolterInsightPanel()
         self._insight_panel.update_text(self.patient_info, self._summary)
         self._insight_panel.preview_requested.connect(self._build_report_preview)
+        # EDIT PREVIEW shows this panel's PDF and asks it for a new one
+        self._insight_panel.pdf_shown.connect(self._edit_preview_panel.set_pdf)
+        self._insight_panel.preview_requested.connect(self._edit_preview_panel.preview_building)
+        self._insight_panel.preview_error.connect(self._edit_preview_panel.preview_failed)
+        self._edit_preview_panel.preview_needed.connect(self._edit_preview_wants_pdf)
         self._insight_panel.set_session_dir(self.session_dir)
         scroll_insight.setWidget(self._insight_panel)
         self._tabs.addTab(scroll_insight, _make_icon("PREVIEW"), "PREVIEW")
@@ -2630,6 +2739,8 @@ class HolterMainWindow(QDialog):
         if hasattr(self, '_insight_panel'):
             self._insight_panel.update_text(self.patient_info, self._summary)
             self._insight_panel.set_session_dir(self.session_dir)
+        if hasattr(self, '_edit_preview_panel'):
+            self._edit_preview_panel.set_session_dir(self.session_dir)
         if hasattr(self, '_overview_panel'):
             self._overview_panel.update_summary(self._summary)
         if hasattr(self, '_expert_panel'):
@@ -2891,6 +3002,20 @@ class HolterMainWindow(QDialog):
         worker.finished.connect(worker.deleteLater)
         self._preview_worker = worker
         worker.start()
+
+    def _edit_preview_wants_pdf(self, force: bool = False):
+        """EDIT PREVIEW shows the PREVIEW tab's PDF: PREVIEW builds it again
+        when it is out of date (force: the ticks just changed), else the one
+        it shows is handed over."""
+        panel = getattr(self, '_insight_panel', None)
+        edit = getattr(self, '_edit_preview_panel', None)
+        if panel is None or edit is None or not self.session_dir:
+            return
+        panel.refresh(force=force)
+        if panel.is_building():
+            edit.preview_building()
+        elif panel.current_pdf():
+            edit.set_pdf(panel.current_pdf())
 
     def _generate_report(self):
         from PyQt5.QtCore import QThread, pyqtSignal

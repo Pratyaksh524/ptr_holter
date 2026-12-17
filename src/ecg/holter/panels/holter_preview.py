@@ -126,10 +126,14 @@ class HolterInsightPanel(QFrame):
     report_preview_key.json) and shown at once -- after opening another
     recording or restarting the app -- while that data is unchanged
     (_show_saved_preview). Saving a report stays with Generate Report /
-    PRINT."""
+    PRINT. The report holds the sections ticked in the EDIT PREVIEW tab
+    (HolterEditPreviewPanel), which shows the same PDF: pdf_shown /
+    preview_error / current_pdf / is_building."""
 
     preview_requested = pyqtSignal()   # owner builds a preview PDF, then calls show_preview()
     generate_requested = pyqtSignal()  # kept for older wiring; not emitted
+    pdf_shown = pyqtSignal(str)        # a PDF is shown (load_pdf): its path
+    preview_error = pyqtSignal(str)    # a preview build failed: why
 
     _DESK_BG = "#1B2433"
     _FIT_MAX = 1.75
@@ -146,6 +150,7 @@ class HolterInsightPanel(QFrame):
         self._built_key = None         # data state the shown PDF was built from
         self._building = False
         self._rebuild_after = False
+        self._rebuild_force = False    # a refresh(force=True) came during a build
         self._page_sizes = []          # (w, h) in PDF points
         self._page_labels = []
         self._zoom = 1.0
@@ -239,7 +244,10 @@ class HolterInsightPanel(QFrame):
         """Build a new preview if the recording's data changed since the
         shown PDF was built (or always, with force). The last preview saved
         with the recording (_save_to_recording) is shown instead of a build
-        when it was built from the data the recording has now."""
+        when it was built from the data the recording has now.
+        force during a build: built again after it, whatever the key says
+        -- the key is taken when a build ends, so a change made during it
+        (EDIT PREVIEW's ticks, 2026-12-15) would count as built."""
         if not self._session_dir:
             return
         if not force and self._pdf_path and self._built_key == self._state_key():
@@ -248,9 +256,11 @@ class HolterInsightPanel(QFrame):
             return
         if self._building:
             self._rebuild_after = True
+            self._rebuild_force = self._rebuild_force or force
             return
         self._building = True
         self._rebuild_after = False
+        self._rebuild_force = False
         self._refresh_btn.setEnabled(False)
         if not self._pdf_path:
             self._show_message("Preparing the report preview…", busy=True)
@@ -266,13 +276,29 @@ class HolterInsightPanel(QFrame):
         self._built_key = self._state_key()
         self.load_pdf(path, kind='preview')
         self._save_to_recording(path)
-        if self._rebuild_after:
-            self._rebuild_after = False
-            QTimer.singleShot(0, self.refresh)
+        self._refresh_after_build()
 
     def preview_failed(self, message: str):
         self._finish_build()
         self._show_message(f"Could not build the report preview:\n{message}", busy=False)
+        self.preview_error.emit(message)
+        self._refresh_after_build()
+
+    def _refresh_after_build(self):
+        """A refresh asked for during the build: now (forced when one of
+        them was)."""
+        if self._rebuild_after:
+            force = self._rebuild_force
+            self._rebuild_after = False
+            self._rebuild_force = False
+            QTimer.singleShot(0, lambda: self.refresh(force=force))
+
+    def current_pdf(self) -> str:
+        """The PDF shown now ('' for none)."""
+        return self._pdf_path or ''
+
+    def is_building(self) -> bool:
+        return self._building
 
     def load_pdf(self, path: str, kind: str = 'saved'):
         """Show a PDF: a preview build, or a report Generate Report / PRINT
@@ -312,6 +338,7 @@ class HolterInsightPanel(QFrame):
             self._render()
         if kind == 'saved':
             self._save_to_recording(path)
+        self.pdf_shown.emit(path)
 
     # -- the last preview, kept with the recording -----------------------------
     # The preview PDF used to live only in the temp folder and in this panel's
@@ -393,13 +420,13 @@ class HolterInsightPanel(QFrame):
         """What a preview depends on: the patient details and every data file
         of the recording (name, size, mtime) -- edits, deletions and
         re-analysis all rewrite one of them. Report images / PDFs that a
-        build itself writes there, and the kept preview's own key file, are
-        left out."""
+        build itself writes there, JPG pages EDIT PREVIEW may export there,
+        and the kept preview's own key file, are left out."""
         files = []
         sd = self._session_dir
         try:
             for f in sorted(os.listdir(sd)):
-                if f.lower().endswith(('.png', '.pdf', '.txt', '.tmp')) or f == self._SAVED_KEY:
+                if f.lower().endswith(('.png', '.pdf', '.txt', '.tmp', '.jpg', '.jpeg')) or f == self._SAVED_KEY:
                     continue
                 st = os.stat(os.path.join(sd, f))
                 files.append((f, st.st_size, int(st.st_mtime)))
@@ -426,14 +453,40 @@ class HolterInsightPanel(QFrame):
         # tab's sleep apnea screening; 2026-12-09: the ST ANALYSIS page's
         # "ST / T Conclusion:" in a box as the HRV one's, always, the HRV
         # SUMMARY page's "HRV Conclusion:", the SLEEP APNEA page's "Sleep
-        # Apnea Conclusion:") builds every kept preview again once. (The Conclusions' own changes need no bump: hrv_events.json
+        # Apnea Conclusion:"; then page 1's Heart Rate, Tachy / Brady time
+        # and AF Avg HR from the PVC / PAC detector's beats, Max / Min the
+        # mean of 5 beats in a row -- E58; 2026-12-11: the ECG STRIPS pages
+        # before Full Disclosure, then the auto strips on them, then no
+        # "Strip <n>:" in a strip's header and its beats' HR / RR bold black,
+        # then the "HR" / "ms" row names too -- report_strips.py; 2026-12-14:
+        # the ARRHYTHMIA SUMMARY table's rows run on to the next page, its
+        # header printed again there, then the Full Disclosure pages' trace
+        # a thin dark grey for black; 2026-12-15: page 1's heading band with
+        # the recording start date / time and the patient details form --
+        # report_generator._page1_header_flowables --, then its heading "COMPREHENSIVE
+        # HOLTER ECG SUMMARY", then the start date / time moved to every
+        # page's header line, then page 1's heading, start date / time and
+        # duration line in one box, the header line from page 2 on, then that
+        # box as a navy bar over a light strip, rounded, then the patient's
+        # name in the middle of the page 2 on header line, then page 1's
+        # "Sex" label printed "Gender", then its Weight under ID#, then the
+        # SIGNIFICANT ECG EVENTS box above the Clinical Impression, the HRV box
+        # on 2 lines and page 1's body shrunk to fit one page, then page 1
+        # starting 7 mm from the top, its boxes 180 mm wide and the sign-off's
+        # signing row taking the room left, then a PDF bookmark on each
+        # section's first page -- EDIT PREVIEW reads them -- and only the
+        # sections ticked there, report_sections.json, one of the files
+        # above; 2026-12-16: page 1's "Arrhythmias detected" list without
+        # Artifact / Unidentified, then the ARRHYTHMIA SUMMARY table without
+        # their rows) builds every kept preview again once.
+        # (The Conclusions' own changes need no bump: hrv_events.json
         # and st_tendency.json are among the files above; so are qt_dispersion_cache.json,
         # sleep_apnea_events.json and record_settings.json -- the Day / Night
         # hours RECORD SETTINGS saves.)
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'conclusion-headings-2026-12-09'
+    _REPORT_CONTENT_VERSION = 'arrhythmia-summary-table-2026-12-16'
 
     def _finish_build(self):
         self._building = False
@@ -497,10 +550,16 @@ class HolterInsightPanel(QFrame):
         # than a poster; zoom in for more.
         return max(0.3, min(self._FIT_MAX, avail / float(widest)))
 
-    def _render(self):
+    def _render(self, keep_view: bool = False):
+        """Lay the pages out at the zoom and render them. `keep_view` (zoom
+        - / +, Fit Width, a resize): the page at the middle of the view stays
+        there, at the same point of it (_view_anchor / _restore_anchor) --
+        the scroll position used to stay the same in pixels, so 175% -> 150%
+        on page 23 of 30 showed page 27 (2026-12-11, the user)."""
         if not self._pdf_path or not self._page_sizes:
             return
         self._needs_render = False
+        anchor = self._view_anchor() if keep_view else None
         if self._fit_width:
             self._zoom = self._fit_zoom()
         self._zoom_label.setText(f"{int(round(self._zoom * 100))}%")
@@ -537,6 +596,67 @@ class HolterInsightPanel(QFrame):
         th.finished.connect(lambda t=th: self._threads.remove(t) if t in self._threads else None)
         self._threads.append(th)
         th.start()
+        if anchor is not None:
+            # Lay the new pages out now and put the view back on its page at
+            # once: Qt would show and place them only after the event loop is
+            # free again (~0.5-0.7 s of page drawing on a 34-page report), the
+            # view showing another page meanwhile. Resizing the page area
+            # updates the scroll bar's range right away (QScrollArea watches it).
+            for k in range(self._pages_layout.count()):
+                w = self._pages_layout.itemAt(k).widget()
+                if w is not None:
+                    w.show()
+            self._pages_layout.activate()
+            need = self._pages_layout.minimumSize()
+            vp = self._scroll.viewport()
+            self._desk.resize(max(vp.width(), need.width()), max(vp.height(), need.height()))
+            self._restore_anchor(anchor, token)
+
+    def _view_anchor(self):
+        """(page index, how far down it 0-1, how far across it 0-1) of the
+        point at the middle of the view; a point between two pages counts as
+        the page above. None before any page is laid out."""
+        if not self._page_labels:
+            return None
+        vp = self._scroll.viewport()
+        cy = self._scroll.verticalScrollBar().value() + vp.height() / 2.0
+        cx = self._scroll.horizontalScrollBar().value() + vp.width() / 2.0
+        idx = 0
+        for i, lbl in enumerate(self._page_labels):
+            if lbl.geometry().top() <= cy:
+                idx = i
+        g = self._page_labels[idx].geometry()
+        fy = min(1.0, max(0.0, (cy - g.top()) / float(max(1, g.height()))))
+        fx = min(1.0, max(0.0, (cx - g.left()) / float(max(1, g.width()))))
+        return idx, fy, fx
+
+    def _restore_anchor(self, anchor, token, tries: int = 60):
+        """Scroll so the anchor's point of its page is at the middle of the
+        view again. Called by _render right after it lays the new pages out;
+        should they not be laid out yet (Qt on its own places them later: all
+        at the top first, then squeezed into the old height when zooming in,
+        then the full height and the scroll bar's range), this looks again
+        every 15 ms (up to 60 times) until the pages sit one under the other
+        inside a page area of the full height and the scroll bar reaches it."""
+        if token != self._token:
+            return
+        idx, fy, fx = anchor
+        if idx >= len(self._page_labels):
+            return
+        vp = self._scroll.viewport()
+        vbar = self._scroll.verticalScrollBar()
+        full_h = self._pages_layout.minimumSize().height()
+        first, last = self._page_labels[0].geometry(), self._page_labels[-1].geometry()
+        laid_out = ((len(self._page_labels) == 1 or last.top() > first.top())
+                    and last.bottom() < self._desk.height()
+                    and self._desk.height() >= full_h - 1
+                    and vbar.maximum() >= self._desk.height() - vp.height() - 1)
+        if not laid_out and tries > 0:
+            QTimer.singleShot(15, lambda: self._restore_anchor(anchor, token, tries - 1))
+            return
+        g = self._page_labels[idx].geometry()
+        vbar.setValue(int(round(g.top() + fy * g.height() - vp.height() / 2.0)))
+        self._scroll.horizontalScrollBar().setValue(int(round(g.left() + fx * g.width() - vp.width() / 2.0)))
 
     def _on_page(self, token, index, img, dpr):
         if token != self._token or index >= len(self._page_labels):
@@ -558,11 +678,11 @@ class HolterInsightPanel(QFrame):
             nxt = next((z for z in reversed(steps) if z < cur - 1e-3), steps[0])
         self._fit_width = False
         self._zoom = nxt
-        self._render()
+        self._render(keep_view=True)
 
     def _set_fit_width(self):
         self._fit_width = True
-        self._render()
+        self._render(keep_view=True)
 
     def _open_external(self):
         if self._pdf_path and os.path.isfile(self._pdf_path):
@@ -573,7 +693,7 @@ class HolterInsightPanel(QFrame):
     def _on_resized(self):
         if self._fit_width and self._pdf_path and self.isVisible():
             if abs(self._fit_zoom() - self._zoom) > 0.01:
-                self._render()
+                self._render(keep_view=True)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
