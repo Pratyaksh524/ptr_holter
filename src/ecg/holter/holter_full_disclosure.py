@@ -7085,7 +7085,6 @@ class HolterToolHandlers:
         # Get current time and position
         start_time = datetime.now()
         current_sec = 0.0
-        hr = 0.0
         
         engine = getattr(parent, '_replay_engine', None) or getattr(parent, '_engine', None)
         if engine:
@@ -7100,20 +7099,32 @@ class HolterToolHandlers:
             except Exception:
                 pass
         
-        # Get current HR from status if available
-        if hasattr(parent, '_current_bpm'):
-            hr = parent._current_bpm
-        
-        # Open dialog
-        dialog = AddEventDialog(parent, start_time=start_time, current_sec=current_sec, hr=hr)
+        # Open dialog (no HR: the popup's HR box went 2026-12-17, E81 -- it
+        # was never filled in, `_current_bpm` was set nowhere)
+        dialog = AddEventDialog(parent, start_time=start_time, current_sec=current_sec)
         dialog.event_added.connect(lambda data: HolterToolHandlers._on_event_added(parent, data))
-        dialog.exec_()
+        # Its strip as a dashed box on Full Disclosure from the moment it
+        # opens, moved by << / >> / a new start time or Print Len., gone
+        # when it closes; "Add Event" leaves the saved strip with its label
+        # (2026-12-17, the user; report_strips.ReportStripController.
+        # set_preview). The screen is not moved when it opens.
+        controller = getattr(parent, '_report_strips', None)
+        if controller is not None:
+            dialog.strip_changed.connect(controller.set_preview)
+            controller.set_preview(dialog.strip_data(), follow=False)
+        try:
+            dialog.exec_()
+        finally:
+            if controller is not None:
+                controller.set_preview(None)
     
     @staticmethod
     def _on_event_added(parent, event_data: dict):
         """Handle event data from Add Event dialog. "Add Event" saves a report
         strip (report_strips.py: report_strips.json in the recording folder,
-        dashed box in Full Disclosure, Undo); was kept in memory only."""
+        dashed box in Full Disclosure, Undo); was kept in memory only.
+        "Instant print" / "Export as pdf" add it the same way, then print it /
+        write it to a PDF (2026-12-17, E80)."""
         print(f"[Add Event] Event added: {event_data}")
 
         # Add event to parent's event list
@@ -7125,12 +7136,13 @@ class HolterToolHandlers:
         # Handle different actions
         action = event_data.get('action', 'add_event')
 
-        if action == 'instant_print':
-            # TODO: Implement instant print
-            print("[Add Event] Instant print triggered")
-        elif action == 'export_pdf':
-            # TODO: Implement PDF export
-            print("[Add Event] PDF export triggered")
+        if action in ('instant_print', 'export_pdf'):
+            # the strip added as with "Add Event", then printed / written to a
+            # PDF (2026-12-17, E80; were TODO: nothing happened and the strip
+            # was not saved) -- report_strips.ReportStripController.output_from_dialog
+            controller = getattr(parent, '_report_strips', None)
+            if controller is not None:
+                controller.output_from_dialog(event_data, action)
         elif action == 'add_event':
             print(f"[Add Event] Event added at timestamp {event_data['timestamp']}")
             controller = getattr(parent, '_report_strips', None)

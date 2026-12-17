@@ -18,6 +18,13 @@ the tab is left / another recording is opened. Right: the report's pages;
 the current page is the one clicked, or the one at the middle of the view
 after scrolling.
 
+In Print Options only a section's box ticks / unticks it; a click on its
+name shows that section's first page on the right and makes it the current
+page (2026-12-17, the user: "boxes par click krega select desleect krne k
+liye toh vo select dselect ho, gar koi text name par ckick krega list me
+toh vahi page par edit preview me report me land kro"). A name clicked
+while the report is being built again lands once the new pages are shown.
+
 The ticks are kept with the recording (report_generator.save_report_sections,
 report_sections.json) and both the PREVIEW and Generate Report / PRINT build
 only the ticked sections. The pages shown here are the PREVIEW tab's PDF
@@ -35,7 +42,7 @@ from PyQt5.QtCore import QEvent, QRect, QStandardPaths, QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter, QPalette, QPixmap
 from PyQt5.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QGridLayout,
                              QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
-                             QVBoxLayout, QWidget)
+                             QStyle, QStyleOptionButton, QVBoxLayout, QWidget)
 
 from ..theme import COL_BLACK
 from ..holter_helpers import (UI_ACCENT, UI_BORDER, UI_MUTED, UI_PANEL, UI_PANEL_ALT, UI_SUCCESS, UI_TEXT,
@@ -112,6 +119,33 @@ class _PageLabel(QLabel):
         super().mousePressEvent(event)
 
 
+class _SectionCheckBox(QCheckBox):
+    """One Print Options row: a click on the box ticks / unticks it, a left
+    click on the name emits name_clicked (the panel shows the section's
+    first page) and leaves the tick as it is. The keyboard's Space still
+    ticks / unticks."""
+
+    name_clicked = pyqtSignal()
+    _BOX_MARGIN = 4                     # px around the 14 px box that still tick it
+
+    def _box_rect(self) -> QRect:
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        r = self.style().subElementRect(QStyle.SE_CheckBoxIndicator, opt, self)
+        m = self._BOX_MARGIN
+        return r.adjusted(-m, -m, m, m)
+
+    def hitButton(self, pos) -> bool:
+        return self._box_rect().contains(pos)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and not self.hitButton(event.pos()):
+            event.accept()
+            self.name_clicked.emit()
+            return
+        super().mousePressEvent(event)
+
+
 class HolterEditPreviewPanel(QWidget):
     """The EDIT PREVIEW tab's page (see the module note)."""
 
@@ -142,6 +176,7 @@ class HolterEditPreviewPanel(QWidget):
         self._token = 0
         self._threads = []
         self._needs_render = False
+        self._goto_key = ''             # a section whose name was clicked while the report was being built
         self.setStyleSheet(f"background:{COL_BLACK};")
 
         root = QHBoxLayout(self)
@@ -209,11 +244,14 @@ class HolterEditPreviewPanel(QWidget):
         for key, name, what in self._sections:
             row = QHBoxLayout()
             row.setContentsMargins(10, 5, 10, 5)
-            cb = QCheckBox(name)
-            cb.setToolTip(what)
+            # the box ticks / unticks, the name shows the section's first page
+            cb = _SectionCheckBox(name)
+            cb.setToolTip(f"{what}\nBox: tick / untick. Name: go to its first page.")
             cb.setStyleSheet(_CHECK_STYLE)
+            cb.setCursor(Qt.PointingHandCursor)
             cb.setChecked(True)
             cb.toggled.connect(self._on_tick)
+            cb.name_clicked.connect(lambda k=key: self._go_to_section(k))
             n = QLabel("")
             n.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             n.setStyleSheet(f"color:{UI_MUTED};font-size:11px;background:transparent;border:none;")
@@ -378,6 +416,7 @@ class HolterEditPreviewPanel(QWidget):
         self._in_pdf = {}
         self._pages_of = {}
         self._current = 0
+        self._goto_key = ''
         self._failed = ''
         self._building = bool(session_dir)
         self._load_ticks()
@@ -398,6 +437,7 @@ class HolterEditPreviewPanel(QWidget):
         """The PREVIEW tab's build failed (no section ticked, ...)."""
         self._building = False
         self._failed = message or 'unknown error'
+        self._goto_key = ''
         self._pdf_path = ''
         self._pdf_stamp = None
         self._page_sizes = []
@@ -424,6 +464,8 @@ class HolterEditPreviewPanel(QWidget):
         stamp = (os.path.getsize(path), os.path.getmtime(path))
         if path == self._pdf_path and stamp == self._pdf_stamp:
             self._update_state()
+            if self._goto_key and self._labels:
+                self._land(self._goto_key)
             return
         try:
             doc = _pymupdf().open(path)
@@ -687,6 +729,8 @@ class HolterEditPreviewPanel(QWidget):
         th.finished.connect(lambda t=th: self._threads.remove(t) if t in self._threads else None)
         self._threads.append(th)
         th.start()
+        if self._goto_key:
+            self._land(self._goto_key)
 
     def _on_page(self, token, index, img, dpr):
         if token != self._token or index >= len(self._labels):
@@ -696,6 +740,68 @@ class HolterEditPreviewPanel(QWidget):
         lbl = self._labels[index]
         lbl.setText("")
         lbl.setPixmap(pm)
+
+    def _go_to_section(self, key: str):
+        """A section's name clicked in Print Options: its first page shown
+        (_land). Unticked: not in the report, a line says so. While the
+        report is being built again: kept, it lands once the new pages are
+        laid out (_render / set_pdf)."""
+        if not self._session_dir:
+            return
+        name = {k: n for k, n, _ in self._sections}.get(key, key)
+        if key not in self._ticked():
+            self._goto_key = ''
+            self._set_status(f"{name} is not ticked, so the report has no page for it: tick its box to add it.",
+                             UI_WARNING)
+            return
+        if self._building:
+            self._goto_key = key
+            self._set_status(f"{name}: shown once the report is updated…")
+            return
+        if not self._labels:
+            self._goto_key = ''
+            self._set_status("The report is not shown yet.", UI_WARNING)
+            return
+        self._land(key)
+
+    _LAND_WAIT_MS = 25
+    _LAND_TRIES = 40                    # ~1 s for new pages to be laid out
+
+    def _land(self, key: str, tries: int = 0) -> bool:
+        """Scroll the view so the section's first page is at its top (the
+        last pages: as far as the view goes) and make it the current page.
+        Right after _render the new pages are shown and placed over the
+        next turns of the event loop (their place 0, the scroll range that
+        of the old view): it looks again every _LAND_WAIT_MS until they are,
+        the section kept in _goto_key meanwhile (another name clicked or
+        another recording / a failed build drops it). False, with a line
+        saying why, when the report has no page for it."""
+        name = {k: n for k, n, _ in self._sections}.get(key, key)
+        idx = next((i for i, k in enumerate(self._page_keys) if k == key), None)
+        if idx is None or idx >= len(self._labels):
+            self._goto_key = ''
+            if key not in self._ticked():
+                self._set_status(f"{name} is not ticked, so the report has no page for it: tick its box to add it.",
+                                 UI_WARNING)
+            else:
+                self._set_status(f"The report has no page for {name}: this recording has nothing for it.",
+                                 UI_WARNING)
+            return False
+        lbl = self._labels[idx]
+        bar = self._scroll.verticalScrollBar()
+        target = max(0, lbl.y() - 12)
+        laid_out = (lbl.isVisible() and (idx == 0 or lbl.y() > 0)
+                    and self._desk.height() >= lbl.geometry().bottom()
+                    and bar.maximum() >= min(target, self._desk.height() - self._scroll.viewport().height()))
+        if not laid_out and tries < self._LAND_TRIES:
+            self._goto_key = key
+            QTimer.singleShot(self._LAND_WAIT_MS,
+                              lambda: self._goto_key == key and self._land(key, tries + 1))
+            return True
+        self._goto_key = ''
+        bar.setValue(target)
+        self._set_current(idx)          # after the scroll's own pick of the page at the middle
+        return True
 
     def _set_current(self, index: int):
         if index == self._current or not (0 <= index < len(self._page_sizes)):
