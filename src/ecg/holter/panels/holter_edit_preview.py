@@ -982,19 +982,34 @@ class HolterEditPreviewPanel(QWidget):
     def _paint_pages(self, printer, pages: list) -> int:
         """Draw `pages` (indexes) of the shown PDF on `printer`, one a sheet,
         each fitted to the sheet's printable area and centred, rendered at
-        the printer's resolution (up to _PRINT_DPI). Returns the pages drawn."""
+        the printer's resolution (up to _PRINT_DPI). Each sheet turned as its
+        page: a landscape page (a horizontal ECG strip,
+        report_strips.strip_flowables) on a landscape sheet (2026-12-18, E82;
+        was fitted, small, on an upright one). Returns the pages drawn."""
+        from PyQt5.QtGui import QPageLayout
+
+        def turn(i: int):
+            # before the painter starts / before each new page (Qt applies
+            # a page layout from the next page on)
+            w, h = self._page_sizes[i]
+            printer.setPageOrientation(QPageLayout.Landscape if w > h else QPageLayout.Portrait)
+
         dpi = max(72, min(int(printer.resolution()), self._PRINT_DPI))
         painter = QPainter()
+        if pages:
+            turn(pages[0])
         if not painter.begin(printer):
             raise RuntimeError("the printer could not be started")
         QApplication.setOverrideCursor(Qt.WaitCursor)
         doc = None
         try:
             doc = _pymupdf().open(self._pdf_path)
-            area = printer.pageRect()       # device pixels; the painter's 0, 0 is its top left
             for n, i in enumerate(pages):
-                if n and not printer.newPage():
-                    raise RuntimeError("the printer did not take the next page")
+                if n:
+                    turn(i)
+                    if not printer.newPage():
+                        raise RuntimeError("the printer did not take the next page")
+                area = printer.pageRect()   # device pixels; the painter's 0, 0 is its top left
                 pix = doc[i].get_pixmap(dpi=dpi, alpha=False)
                 img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
                 size = img.size().scaled(area.width(), area.height(), Qt.KeepAspectRatio)

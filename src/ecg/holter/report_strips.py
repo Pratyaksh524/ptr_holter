@@ -17,7 +17,10 @@ What a strip is (the user's decisions, 2026-12-11):
     strip: start and end in the recording's own (system) time, HH:MM:SS.
     A strip the doctor adds starts at the Add Event popup's "Strip start
     time" and lasts its "Print Len." (default 7 s, as an event in Full
-    Disclosure); it is not moved to centre on an event.
+    Disclosure); it is not moved to centre on an event. Print Len. is a
+    whole number of printed rows of the popup's "Print orientation"
+    (2026-12-18, E82): Vertical 7, 14, ... 70 s (rows of 7 s), Horizontal
+    10, 20, ... 100 s (rows of 10 s) -- ROW_SEC, print_lengths().
   * Default leads II + V1 + V5 (DEFAULT_STRIP_LEADS): II shows the P wave,
     V1 the P / flutter waves and the bundle branch pattern, V5 the ST
     segment. The popup's "3-CH" choice uses them.
@@ -84,8 +87,10 @@ PART 2 -- the auto strips, one per finding, where the report prints it:
 
 PART 3 -- what the ECG STRIPS pages print (strip_flowables):
   * "ECG STRIPS" title and an index: No., start - end (system time),
-    length, label, leads, Manual / Auto, note. The doctor's strips and the
-    auto strips not deleted (strips_for_report), in start-time order.
+    length, label, leads, Manual / Auto, note. The auto strips not deleted
+    first, then the doctor's strips (strips_for_report), each in start-time
+    order (2026-12-18, E82, the user: "phele auto strips fir manual marked
+    strips"; were all in start-time order).
   * Each strip: a header (label, start - end, length, leads, average HR,
     Manual / Auto, note) and the strip on ECG paper at true size -- 25 mm/s,
     each lead at its own gain from the Add Event popup (10 mm/mV unless
@@ -103,10 +108,21 @@ PART 3 -- what the ECG STRIPS pages print (strip_flowables):
         stretch boxed (CONTEXT_SEC), and the context's start / end time; its
         lead the popup's "Preview channel" ("Auto", or a lead the recording
         has not: the strip's first lead; 2026-12-17, E79).
-    A strip longer than 7 s is printed in equal pieces of at most 7 s one
-    under the other (25 mm/s does not fit more in the page width: 7 s =
-    175 mm); the context line is under the last piece. Lead names sit
-    inside the paper, top-left of each lead's row.
+    The strip is printed in rows one under the other, by the popup's
+    "Print orientation" (strip_orientation; 2026-12-18, E82, the user:
+    "horizontal me ussi according chapna chaiye report me strip"):
+      - Vertical: upright A4 pages, rows of at most 7 s (175 mm -- what the
+        page's width holds at 25 mm/s);
+      - Horizontal: landscape A4 pages, rows of at most 10 s (250 mm); with
+        6 or more leads the leads' rows are lower than on an upright page
+        (_row_height_mm), so a one-row strip still fits one page.
+    A strip longer than one row is cut in equal rows -- the popup's Print
+    Len. is whole rows (print_lengths), so these are full rows (70 s: 10 x
+    7 s); an auto strip of 8 s: 2 x 4 s. The context line, as wide as a
+    row, is under the last row. In the report a horizontal strip starts a
+    landscape page (the report's page template `landscape_template`) and the
+    next upright strip a new upright page. Lead names sit inside the paper,
+    top-left of each lead's row.
   * Signal: Full Disclosure's own display filtering
     (holter_widgets.display_filter_block: 50 Hz cleanup and notches,
     baseline wander removal bridged across the PVC beats, 0.5 Hz high-pass,
@@ -120,15 +136,15 @@ PART 3 -- what the ECG STRIPS pages print (strip_flowables):
     aVR <-> aVF; V1-V6 never change) -- and "Chest lead exchange" (the two
     chosen chest leads swapped); the strip's header line says which
     (lead_exchange_text; 2026-12-17, E78).
-  * Not used yet: the popup's Print orientation and Strip Display Type --
-    every strip is printed in this one layout. The strip's average HR in its
+  * Not used yet: the popup's Strip Display Type. The strip's average HR in its
     header is always worked out from its beats (the popup has no HR box
     since 2026-12-17, E81).
   * One strip on its own page(s), for the popup's "Export as pdf" /
     "Instant print" (strip_pdf; 2026-12-17, E80): its block as on these
     pages under an "ECG STRIP" title (no index), with the report's header
-    line (recording start date / time, patient name) and footer; its images
-    in a temporary folder.
+    line (recording start date / time, patient name) and footer; landscape
+    pages for a horizontal strip, and printed on landscape sheets
+    (_print_pdf; 2026-12-18, E82); its images in a temporary folder.
   * Images are written next to the recording as report_strip_<n>_<k>.png
     (the report's other charts are written there too; the PREVIEW tab's data
     key leaves .png files out). Old ones are removed first.
@@ -151,7 +167,11 @@ Who calls what:
   add_event_dialog.AddEventDialog    -> DEFAULT_STRIP_LEADS, load_dialog_defaults(),
                                         save_dialog_defaults()
   report_generator._generate_pdf_report (just before FULL DISCLOSURE)
-                                     -> strip_flowables()
+                                     -> strip_flowables(landscape_template='Landscape')
+                                        (its page templates:
+                                        _build_with_page1_frame)
+  panels.holter_edit_preview          prints a landscape page on a landscape sheet
+                                        (_paint_pages)
 """
 
 import copy
@@ -184,6 +204,13 @@ DEFAULT_STRIP_LEADS = ('II', 'V1', 'V5')
 # '' none. A swap with RL (the ground) is not here: it loses a lead's signal.
 LIMB_SWAPS = (('', 'None'), ('RA-LA', 'RA ⇄ LA'), ('LA-LL', 'LA ⇄ LL'), ('RA-LL', 'RA ⇄ LL'))
 DEFAULT_STRIP_SEC = 7
+# The popup's "Print orientation" (2026-12-18, E82, the user: vertical "7 14
+# 21 28 35 42 49 56 63 70 secs", horizontal "10 20 30 40 50 60 70 80 90
+# 100 secs"): the seconds of one printed row -- what the page's width holds
+# at 25 mm/s: upright A4 175 mm = 7 s, landscape A4 250 mm = 10 s -- and
+# the popup's Print Len. list, whole rows up to PRINT_ROWS (print_lengths)
+ROW_SEC = {'vertical': 7, 'horizontal': 10}
+PRINT_ROWS = 10
 CONTEXT_SEC = 60                    # the report's context line under each strip (PART 3)
 _DEFAULTS_SETTING = 'holter_strip_defaults'   # SettingsManager key: the popup's "Set as default"
 
@@ -192,6 +219,19 @@ STRIP_BOX_COLOR = '#2EA8FF'
 AUTO_TAG_COLOR = '#FFC14D'          # an auto strip's tag text ("AUTO ...")
 PREVIEW_SOURCE = 'preview'          # the open Add Event popup's strip (set_preview), not saved
 AUTO_CHECK_SEC = 1.5                # Full Disclosure looks for changed results at most this often
+
+
+def strip_orientation(strip: Optional[dict]) -> str:
+    """A strip's "Print orientation": 'horizontal', else 'vertical' (also
+    a strip saved without one)."""
+    return 'horizontal' if (strip or {}).get('orientation') == 'horizontal' else 'vertical'
+
+
+def print_lengths(orientation: str) -> List[int]:
+    """The popup's Print Len. list for an orientation: whole rows of
+    ROW_SEC, 1 to PRINT_ROWS of them (7, 14, ... 70 s / 10, 20, ... 100 s)."""
+    row = ROW_SEC.get(orientation, ROW_SEC['vertical'])
+    return [row * k for k in range(1, PRINT_ROWS + 1)]
 
 
 # ----------------------------------------------------------------------
@@ -697,9 +737,11 @@ def _st_extremes(path: str, session_dir: str) -> List[Tuple[str, dict]]:
 # PART 3  The report's ECG STRIPS pages
 # ======================================================================
 MM_PER_SEC = 25.0
-CHUNK_SEC = 7.0                     # one printed piece at most: 7 s x 25 mm/s = 175 mm
+# One printed row: ROW_SEC of its orientation (PART 1) -- 7 s x 25 mm/s =
+# 175 mm on an upright page, 10 s = 250 mm on a landscape one
+# (_row_width_mm); the context line is as wide. (CHUNK_SEC = 7 s and
+# PAPER_W_MM = 175 mm were the only row until 2026-12-18, E82.)
 LABEL_COL_MM = 0.0                  # lead names inside the paper (the page frame is 175.8 mm wide)
-PAPER_W_MM = 175.0                  # 7 s of paper; the context line is as wide
 HR_BAND_MM = 11.0                   # HR / RR / beat letter above the leads
 TIME_BAND_MM = 4.5                  # the seconds' system time under the leads
 EDGE_TIME_MM = 3.8                  # half a second's HH:MM:SS text
@@ -728,12 +770,22 @@ def _gain_mm_per_mv(text) -> float:
         return 10.0
 
 
-def _row_height_mm(n_leads: int) -> float:
+def _row_height_mm(n_leads: int, orientation: str = 'vertical') -> float:
     """Height of one lead's row: 22 mm (+-1.1 mV at 10 mm/mV) for up to 3
-    leads, less when more leads share the strip (12 leads: 12.5 mm)."""
+    leads, less when more leads share the strip (12 leads: 12.5 mm). On a
+    landscape page (a 177.8 mm tall frame, not 264.8 mm) the leads share at
+    most 120 mm (12 leads: 10 mm; 2026-12-18, E82), so a one-row strip with
+    its header, note and context line fits one page."""
     if n_leads <= 3:
         return 22.0
+    if orientation == 'horizontal':
+        return max(10.0, min(22.0, 120.0 / n_leads))
     return max(12.0, min(22.0, 150.0 / n_leads))
+
+
+def _row_width_mm(orientation: str) -> float:
+    """One printed row's paper: 175 mm (7 s) upright, 250 mm (10 s) landscape."""
+    return ROW_SEC.get(orientation, ROW_SEC['vertical']) * MM_PER_SEC
 
 
 def _read_mv(reader, t0: float, t1: float, mask_spans=None,
@@ -887,9 +939,11 @@ def _paper(ax, x0: float, x1: float, y0: float, y1: float):
 
 def _render_piece(path: str, p0: float, p1: float, leads: List[str], sig: Dict[str, np.ndarray],
                   sig_t0: float, fs: float, gains: Dict[str, str], beats: List[dict], clock,
-                  context: Optional[dict] = None) -> Tuple[float, float]:
-    """One printed piece [p0, p1] of a strip (all its leads, true size), with
-    the context line under it when `context` is given. Saves `path`;
+                  context: Optional[dict] = None, orientation: str = 'vertical') -> Tuple[float, float]:
+    """One printed piece (row) [p0, p1] of a strip (all its leads, true
+    size), with the context line under it when `context` is given. As wide
+    as a full row of `orientation` (_row_width_mm: 175 mm vertical, 250 mm
+    horizontal), the leads' rows as tall as _row_height_mm. Saves `path`;
     returns its (width, height) in mm."""
     import matplotlib
     matplotlib.use('Agg')
@@ -897,10 +951,11 @@ def _render_piece(path: str, p0: float, p1: float, leads: List[str], sig: Dict[s
     from matplotlib.patches import Rectangle
 
     n = max(1, len(leads))
-    rh = _row_height_mm(n)
+    rh = _row_height_mm(n, orientation)
     paper_w = (p1 - p0) * MM_PER_SEC
+    full_w = _row_width_mm(orientation)         # a full row; the context line as wide
     ctx_h = (CTX_GAP_MM + CTX_H_MM + TIME_BAND_MM) if context else 0.0
-    W = LABEL_COL_MM + PAPER_W_MM
+    W = LABEL_COL_MM + full_w
     H = ctx_h + TIME_BAND_MM + n * rh + HR_BAND_MM
     fig = plt.figure(figsize=(W / 25.4, H / 25.4), dpi=STRIP_DPI)
     ax = fig.add_axes([0, 0, 1, 1])
@@ -979,12 +1034,12 @@ def _render_piece(path: str, p0: float, p1: float, leads: List[str], sig: Dict[s
         c0, c1 = context['t0'], context['t1']
         cy0 = TIME_BAND_MM
         cy1 = cy0 + CTX_H_MM
-        ax.add_patch(Rectangle((L, cy0), PAPER_W_MM, CTX_H_MM, facecolor='none',
+        ax.add_patch(Rectangle((L, cy0), full_w, CTX_H_MM, facecolor='none',
                                edgecolor='#B0BEC5', linewidth=0.4, zorder=1))
         s0, s1 = max(c0, context['s0']), min(c1, context['s1'])
         if s1 > s0:
-            sx0 = L + (s0 - c0) / (c1 - c0) * PAPER_W_MM
-            sx1 = L + (s1 - c0) / (c1 - c0) * PAPER_W_MM
+            sx0 = L + (s0 - c0) / (c1 - c0) * full_w
+            sx1 = L + (s1 - c0) / (c1 - c0) * full_w
             ax.add_patch(Rectangle((sx0, cy0), sx1 - sx0, CTX_H_MM, facecolor='#2EA8FF', alpha=0.22,
                                    edgecolor='#2EA8FF', linewidth=0.6, zorder=1))
         cx = context['signal']
@@ -993,14 +1048,14 @@ def _render_piece(path: str, p0: float, p1: float, leads: List[str], sig: Dict[s
             scale = (0.8 * CTX_H_MM) / max(hi - lo, 0.2)
             mid = (cy0 + cy1) / 2.0 - ((hi + lo) / 2.0) * scale
             ct = c0 + np.arange(cx.size) / fs
-            ax.plot(L + (ct - c0) / (c1 - c0) * PAPER_W_MM, np.clip(mid + cx * scale, cy0, cy1),
+            ax.plot(L + (ct - c0) / (c1 - c0) * full_w, np.clip(mid + cx * scale, cy0, cy1),
                     color='black', linewidth=0.35, zorder=2)
         ax.text(L + 0.8, cy1 - 0.8, context['lead'], ha='left', va='top', fontsize=5, fontweight='bold',
                 zorder=4, bbox=dict(boxstyle='square,pad=0.15', facecolor='white', edgecolor='none', alpha=0.8))
         ax.text(L, cy0 - TIME_BAND_MM / 2.0, clock(c0), ha='left', va='center', fontsize=4.5, color='#37474F')
-        ax.text(L + PAPER_W_MM, cy0 - TIME_BAND_MM / 2.0, clock(c1), ha='right', va='center', fontsize=4.5,
+        ax.text(L + full_w, cy0 - TIME_BAND_MM / 2.0, clock(c1), ha='right', va='center', fontsize=4.5,
                 color='#37474F')
-        ax.text(L + PAPER_W_MM / 2.0, cy0 - TIME_BAND_MM / 2.0,
+        ax.text(L + full_w / 2.0, cy0 - TIME_BAND_MM / 2.0,
                 f"Context {int(round(c1 - c0))} s ({context['lead']})", ha='center', va='center',
                 fontsize=4.5, color='#607080')
 
@@ -1014,17 +1069,27 @@ def _render_piece(path: str, p0: float, p1: float, leads: List[str], sig: Dict[s
 # ----------------------------------------------------------------------
 def strip_flowables(session_dir: str, title_style, body_style, small_style,
                     accent, border, header_bg, text_colour,
-                    only: Optional[dict] = None, png_dir: Optional[str] = None) -> list:
+                    only: Optional[dict] = None, png_dir: Optional[str] = None,
+                    landscape_template: Optional[str] = None, portrait_template: str = 'Later') -> list:
     """The ECG STRIPS pages for report_generator (a PageBreak first), or []
     when the recording has no strips (the doctor's or auto). Styles and
     colours are the report's. `only`: just that strip, its block as on those
     pages under an "ECG STRIP" title, no PageBreak and no index (strip_pdf).
     `png_dir`: where the strip images go -- by default the recording folder,
-    whose old strip images are removed first."""
+    whose old strip images are removed first. `landscape_template` /
+    `portrait_template`: the caller's page templates for a horizontal /
+    vertical strip (2026-12-18, E82) -- a new page when the orientation
+    changes, every page of a horizontal strip landscape, the pages after the
+    strips upright. None: no page changes (strip_pdf: its page is already
+    the strip's)."""
     if only is not None:
         strips = [only]
     else:
-        strips = sorted(strips_for_report(session_dir), key=lambda s: float(s.get('start_sec', 0.0)))
+        # the auto strips first, then the doctor's, each in start-time order
+        # (2026-12-18, E82, the user: "phele auto strips fir manual marked
+        # strips"; were all in start-time order)
+        strips = sorted(strips_for_report(session_dir),
+                        key=lambda s: (0 if s.get('source') == 'auto' else 1, float(s.get('start_sec', 0.0))))
     ecgh = os.path.join(session_dir, 'recording.ecgh')
     if not strips or not os.path.exists(ecgh):
         return []
@@ -1032,8 +1097,8 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
     from xml.sax.saxutils import escape
     from reportlab.lib import colors
     from reportlab.lib.units import mm
-    from reportlab.platypus import (HRFlowable, Image, KeepTogether, PageBreak, Paragraph, Spacer,
-                                    Table, TableStyle)
+    from reportlab.platypus import (HRFlowable, Image, KeepTogether, NextPageTemplate, PageBreak, Paragraph,
+                                    Spacer, Table, TableStyle)
     from .file_format import ECGHFileReader
 
     if png_dir is None:
@@ -1083,6 +1148,7 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
             out += [index, Spacer(1, 4*mm)]
 
         # the strips
+        on_landscape = False            # the page now (the index's is upright)
         for i, s in enumerate(strips, 1):
             s0, s1 = float(s.get('start_sec', 0.0)), min(float(s.get('end_sec', 0.0)), dur)
             if s1 <= s0:
@@ -1118,8 +1184,12 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
             block = [Paragraph(head, body_style)]
             if s.get('note'):
                 block.append(Paragraph(f"Note: {escape(str(s['note']))}", small_style))
-            n_pieces = max(1, int(np.ceil((s1 - s0) / CHUNK_SEC - 1e-6)))
-            step = (s1 - s0) / n_pieces              # equal pieces: 15 s -> 3 x 5 s
+            # rows of the strip's orientation (E82): full rows for the
+            # popup's lengths (70 s vertical: 10 x 7 s, 100 s horizontal:
+            # 10 x 10 s), equal rows else (an auto strip of 8 s: 2 x 4 s)
+            orient = strip_orientation(s)
+            n_pieces = max(1, int(np.ceil((s1 - s0) / ROW_SEC[orient] - 1e-6)))
+            step = (s1 - s0) / n_pieces
             pieces = [(s0 + k * step, s0 + (k + 1) * step) for k in range(n_pieces)]
             images = []
             for k, (p0, p1) in enumerate(pieces):
@@ -1127,11 +1197,25 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
                 path = os.path.join(png_dir, f"{_PNG_PREFIX}{i}_{k}.png")
                 context = ({'t0': c0, 't1': c1, 's0': s0, 's1': s1, 'signal': ctx_sig, 'lead': ctx_lead}
                            if last else None)
-                w, h = _render_piece(path, p0, p1, leads, sig, r0, fs, gains, beats, clock, context)
+                w, h = _render_piece(path, p0, p1, leads, sig, r0, fs, gains, beats, clock, context, orient)
                 images.append(Image(path, width=w*mm, height=h*mm))
-            out.append(KeepTogether(block + images[:1] + [Spacer(1, 4*mm)]))
+            parts = [KeepTogether(block + images[:1] + [Spacer(1, 4*mm)])]
             for img in images[1:]:
-                out += [img, Spacer(1, 4*mm)]
+                parts += [img, Spacer(1, 4*mm)]
+            if landscape_template:
+                # a new page when the strip's orientation is not the page's
+                land = orient == 'horizontal'
+                if land != on_landscape:
+                    out += [NextPageTemplate(landscape_template if land else portrait_template), PageBreak()]
+                    on_landscape = land
+                if land:
+                    # every page the strip runs onto landscape too: the
+                    # report's doc (a SimpleDocTemplate) makes each new page
+                    # its 'Later' template unless told otherwise
+                    parts = [x for p in parts for x in (NextPageTemplate(landscape_template), p)]
+            out += parts
+        if on_landscape:
+            out.append(NextPageTemplate(portrait_template))     # the next section upright
         return out
     finally:
         reader.close()
@@ -1153,7 +1237,8 @@ def strip_pdf(session_dir: str, strip: dict, out_path: str):
     """One strip on its own A4 page(s), for the Add Event popup's "Export as
     pdf" / "Instant print" (2026-12-17, E80): its block exactly as on the
     report's ECG STRIPS page (strip_flowables(only=strip)) under an "ECG
-    STRIP" title, in the report's styles, with the report's header line
+    STRIP" title -- landscape pages for a horizontal strip (2026-12-18,
+    E82) -- in the report's styles, with the report's header line
     (recording start date / time, patient name:
     report_generator._page_chrome_recording_start /
     _page_chrome_patient_name) and footer. The strip images go to a
@@ -1162,7 +1247,7 @@ def strip_pdf(session_dir: str, strip: dict, out_path: str):
     import tempfile
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_CENTER
-    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.pagesizes import A4, landscape
     from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
     from reportlab.lib.units import mm
     from reportlab.platypus import SimpleDocTemplate
@@ -1185,7 +1270,8 @@ def strip_pdf(session_dir: str, strip: dict, out_path: str):
         reader.close()
     start_dt, _ = rg._page1_recording_times(session_dir, duration)
     name = rg._page1_patient_fields(_patient_info(session_dir))['Patient Name']
-    page_w, page_h = A4
+    pagesize = landscape(A4) if strip_orientation(strip) == 'horizontal' else A4
+    page_w, page_h = pagesize
 
     def chrome(canvas, _doc):
         # as the report's pages from page 2 on (report_generator._draw_page_chrome)
@@ -1210,7 +1296,7 @@ def strip_pdf(session_dir: str, strip: dict, out_path: str):
                                 only=strip, png_dir=tmp)
         if len(story) <= 2:             # the title and its line only
             raise ValueError("the strip is outside the recording, nothing to draw")
-        doc = SimpleDocTemplate(out_path, pagesize=A4, rightMargin=15*mm, leftMargin=15*mm,
+        doc = SimpleDocTemplate(out_path, pagesize=pagesize, rightMargin=15*mm, leftMargin=15*mm,
                                 topMargin=14*mm, bottomMargin=14*mm,
                                 title=f"ECG strip {strip.get('label', '')} "
                                       f"{strip.get('start_time', '')} - {strip.get('end_time', '')}")
@@ -1342,36 +1428,51 @@ def _print_pdf(parent, pdf_path: str, doc_name: str) -> Optional[str]:
     """The Windows print dialog (A4), then every page of `pdf_path` on its
     own sheet, fitted to the printable area and centred, rendered at the
     printer's resolution up to PRINT_DPI -- as EDIT PREVIEW prints the report
-    (holter_edit_preview._paint_pages). The printer's name; None when the
-    dialog was cancelled. Raises when printing fails."""
+    (holter_edit_preview._paint_pages). Each sheet turned as its page: a
+    horizontal strip's landscape pages on landscape sheets (2026-12-18, E82;
+    the dialog opens with the first page's). The printer's name; None when
+    the dialog was cancelled. Raises when printing fails."""
     from PyQt5.QtCore import QRect
-    from PyQt5.QtGui import QImage
+    from PyQt5.QtGui import QImage, QPageLayout
     from PyQt5.QtPrintSupport import QAbstractPrintDialog, QPrintDialog, QPrinter
     from PyQt5.QtWidgets import QApplication, QDialog
     try:
         import pymupdf
     except ImportError:
         import fitz as pymupdf
-    printer = QPrinter(QPrinter.HighResolution)
-    printer.setDocName(doc_name)
-    printer.setPageSize(QPrinter.A4)
-    dlg = QPrintDialog(printer, parent)
-    dlg.setWindowTitle("Print strip")
-    dlg.setOption(QAbstractPrintDialog.PrintPageRange, False)
-    if dlg.exec_() != QDialog.Accepted:
-        return None
-    dpi = max(72, min(int(printer.resolution()), PRINT_DPI))
     doc = pymupdf.open(pdf_path)
     painter = QPainter()
     try:
+        wide = [doc[n].rect.width > doc[n].rect.height for n in range(doc.page_count)]
+
+        def turn(n: int):
+            # before the painter starts / before each new page (Qt applies
+            # a page layout from the next page on)
+            printer.setPageOrientation(QPageLayout.Landscape if wide[n] else QPageLayout.Portrait)
+
+        printer = QPrinter(QPrinter.HighResolution)
+        printer.setDocName(doc_name)
+        printer.setPageSize(QPrinter.A4)
+        if wide:
+            turn(0)
+        dlg = QPrintDialog(printer, parent)
+        dlg.setWindowTitle("Print strip")
+        dlg.setOption(QAbstractPrintDialog.PrintPageRange, False)
+        if dlg.exec_() != QDialog.Accepted:
+            return None
+        dpi = max(72, min(int(printer.resolution()), PRINT_DPI))
+        if wide:
+            turn(0)
         if not painter.begin(printer):
             raise RuntimeError("the printer could not be started")
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            area = printer.pageRect()       # device pixels; the painter's 0, 0 is its top left
             for n in range(doc.page_count):
-                if n and not printer.newPage():
-                    raise RuntimeError("the printer did not take the next page")
+                if n:
+                    turn(n)
+                    if not printer.newPage():
+                        raise RuntimeError("the printer did not take the next page")
+                area = printer.pageRect()   # device pixels; the painter's 0, 0 is its top left
                 pix = doc[n].get_pixmap(dpi=dpi, alpha=False)
                 img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
                 size = img.size().scaled(area.width(), area.height(), Qt.KeepAspectRatio)

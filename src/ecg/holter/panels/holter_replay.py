@@ -522,8 +522,6 @@ class HolterReplayPanel(QWidget):
             "Magnifying Glass": 126,
             "Gain Settings": 110,
             "Paper speed:25mm/s": 144,
-            "Adjust strip position": 146,
-            "Strip Length:10s": 120,
         }
         tool_button_style = f"""
             QPushButton {{
@@ -550,7 +548,9 @@ class HolterReplayPanel(QWidget):
         tool_groups = [
             ("NAVIGATE", ["Patient information", "Full Disc.", "Goto Template"]),
             ("MEASURE", ["Measuring Ruler", "Parallel Ruler", "Magnifying Glass"]),
-            ("DISPLAY", ["Gain Settings", "Paper speed:25mm/s", "Strip Length:10s", "Adjust strip position"]),
+            # ("Strip Length:10s" and "Adjust strip position" removed
+            # 2026-12-18, E84, the user: "ye hata do buttons")
+            ("DISPLAY", ["Gain Settings", "Paper speed:25mm/s"]),
             # (EVENTS > "Add Event(space)" moved to the Full Disclosure
             # bottom bar, 2026-12-08, the user)
         ]
@@ -687,7 +687,7 @@ class HolterReplayPanel(QWidget):
             HolterToolHandlers.handle_paper_speed(self, btn)
             return
         
-        # Strip Length
+        # Strip Length (no button since 2026-12-18, E84; kept for any caller)
         elif "Strip Length" in tool_name:
             HolterToolHandlers.handle_strip_length(self, btn)
             return

@@ -5,10 +5,17 @@ Add Event Dialog for Holter ECG Analysis
 
 Allows users to add custom events with:
 - Strip start time selection
-- Print length (seconds)
+- Print length (seconds): whole printed rows of the Print orientation --
+  Vertical 7, 14, ... 70 s, Horizontal 10, 20, ... 100 s; turning the
+  orientation keeps the number of rows (7 <-> 10, 70 <-> 100)
+  (report_strips.ROW_SEC / print_lengths; 2026-12-18, E82; was 3, 5, 7,
+  10, 15, 30 s)
 - Strip label (event type)
 - Strip note
-- Print orientation (Vertical/Horizontal) -- saved, not used yet
+- Print orientation: Vertical = upright A4 pages, rows of 7 s; Horizontal
+  = landscape A4 pages, rows of 10 s -- the strip's report page, "Export
+  as pdf" and "Instant print" (report_strips.strip_flowables; 2026-12-18,
+  E82; was saved only)
 - Preview channel: the lead of the 1-minute context line under the strip on
   its report page ("Auto": the first print channel lead;
   report_strips.strip_flowables)
@@ -47,10 +54,11 @@ from PyQt5.QtGui import QFont
 # Report strips (report_strips.py): default leads II + V1 + V5 and the
 # "Set as default" settings.
 try:
-    from .report_strips import (DEFAULT_STRIP_LEADS, LIMB_SWAPS, limb_swap_of, load_dialog_defaults,
-                                save_dialog_defaults)
+    from .report_strips import (DEFAULT_STRIP_LEADS, DEFAULT_STRIP_SEC, LIMB_SWAPS, ROW_SEC, limb_swap_of,
+                                load_dialog_defaults, print_lengths, save_dialog_defaults)
 except ImportError:
-    from ecg.holter.report_strips import (DEFAULT_STRIP_LEADS, LIMB_SWAPS, limb_swap_of, load_dialog_defaults,
+    from ecg.holter.report_strips import (DEFAULT_STRIP_LEADS, DEFAULT_STRIP_SEC, LIMB_SWAPS, ROW_SEC,
+                                          limb_swap_of, load_dialog_defaults, print_lengths,
                                           save_dialog_defaults)
 
 try:
@@ -149,8 +157,10 @@ class AddEventDialog(QDialog):
         len_lbl = QLabel("Print Len.(Sec.)")
         len_lbl.setStyleSheet("color:#E5E7EB;font-size:12px;font-weight:700;background:transparent;")
         self.len_combo = QComboBox()
-        self.len_combo.addItems(["3", "5", "7", "10", "15", "30"])
-        self.len_combo.setCurrentText("7")
+        # whole printed rows of the Print orientation below: Vertical 7-70 s
+        # (filled again by _fill_lengths when it turns; 2026-12-18, E82)
+        self.len_combo.addItems([str(s) for s in print_lengths('vertical')])
+        self.len_combo.setCurrentText(str(DEFAULT_STRIP_SEC))
         len_group.addWidget(len_lbl)
         len_group.addWidget(self.len_combo)
         row1.addLayout(len_group, 1)
@@ -201,6 +211,9 @@ class AddEventDialog(QDialog):
         self.radio_vertical = QRadioButton("Vertical")
         self.radio_horizontal = QRadioButton("Horizontal")
         self.radio_vertical.setChecked(True)
+        # how the strip is printed (report_strips.strip_flowables; E82)
+        self.radio_vertical.setToolTip("Upright A4 page, rows of 7 s.\nPrint Len.: 7 to 70 s.")
+        self.radio_horizontal.setToolTip("Landscape A4 page, rows of 10 s.\nPrint Len.: 10 to 100 s.")
         orient_layout.addWidget(self.radio_vertical)
         orient_layout.addWidget(self.radio_horizontal)
         row4.addWidget(orient_group)
@@ -377,6 +390,9 @@ class AddEventDialog(QDialog):
         self.btn_next.clicked.connect(lambda _=False: self._step_start(+1))
         self.time_edit.dateTimeChanged.connect(self._emit_strip_changed)
         self.len_combo.currentTextChanged.connect(self._emit_strip_changed)
+        # Print orientation: the Print Len. list of its rows (E82); one
+        # toggled signal per change (the two radios are exclusive)
+        self.radio_horizontal.toggled.connect(self._on_orientation_changed)
         
         self.radio_1ch.toggled.connect(self._on_channel_mode_changed)
         self.radio_3ch.toggled.connect(self._on_channel_mode_changed)
@@ -605,6 +621,40 @@ class AddEventDialog(QDialog):
     def _emit_strip_changed(self, *_):
         self.strip_changed.emit(self._collect_event_data())
 
+    def _orientation(self) -> str:
+        return 'horizontal' if self.radio_horizontal.isChecked() else 'vertical'
+
+    def _fill_lengths(self, orientation: str, length: int):
+        """The Print Len. list of `orientation` (report_strips.print_lengths:
+        whole rows), `length` chosen -- added in its place when it is not one
+        of them (a strip saved before 2026-12-18, E82, e.g. 3, 5, 10, 15 or
+        30 s on Vertical; an auto strip, e.g. 8 s). No strip_changed for the
+        refill."""
+        lengths = print_lengths(orientation)
+        if int(length) not in lengths:
+            lengths = sorted(lengths + [int(length)])
+        self.len_combo.blockSignals(True)
+        self.len_combo.clear()
+        self.len_combo.addItems([str(s) for s in lengths])
+        self.len_combo.setCurrentText(str(int(length)))
+        self.len_combo.blockSignals(False)
+
+    def _on_orientation_changed(self, *_):
+        """Vertical <-> Horizontal clicked: the Print Len. list of the new
+        orientation, as many rows as before (7 s <-> 10 s, 14 <-> 20, ...
+        70 <-> 100; a length of no whole rows: the nearest, 1 to
+        PRINT_ROWS rows), then strip_changed (Full Disclosure's dashed box
+        takes the new length)."""
+        new = self._orientation()
+        old = 'vertical' if new == 'horizontal' else 'horizontal'
+        try:
+            length = int(self.len_combo.currentText())
+        except ValueError:
+            length = ROW_SEC[old]
+        rows = max(1, min(len(print_lengths(new)), int(round(length / float(ROW_SEC[old])))))
+        self._fill_lengths(new, rows * ROW_SEC[new])
+        self._emit_strip_changed()
+
     def strip_data(self) -> dict:
         """The popup's data as "Add Event" would send it (the strip it shows)."""
         return self._collect_event_data()
@@ -662,18 +712,25 @@ class AddEventDialog(QDialog):
     def _apply_settings(self, d: dict):
         """Fill the popup from saved values (the "Set as default" ones, or a
         strip's own when it is edited): Print Len., orientation, preview
-        channel, display type, channel mode, leads and gains."""
+        channel, display type, channel mode, leads and gains. The
+        orientation first, then its Print Len. list with the length
+        (_fill_lengths; E82) -- the length as saved, not turned."""
         if not d:
             return
-        if d.get('print_length_sec'):
-            text = str(int(d['print_length_sec']))
-            if self.len_combo.findText(text) < 0:
-                self.len_combo.addItem(text)
-            self.len_combo.setCurrentText(text)
-        if d.get('orientation') == 'horizontal':
-            self.radio_horizontal.setChecked(True)
-        elif d.get('orientation') == 'vertical':
-            self.radio_vertical.setChecked(True)
+        if d.get('orientation') in ('horizontal', 'vertical'):
+            self.radio_horizontal.blockSignals(True)       # not _on_orientation_changed
+            (self.radio_horizontal if d['orientation'] == 'horizontal' else self.radio_vertical).setChecked(True)
+            self.radio_horizontal.blockSignals(False)
+        try:
+            length = int(d.get('print_length_sec') or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length <= 0:
+            try:
+                length = int(self.len_combo.currentText())
+            except ValueError:
+                length = DEFAULT_STRIP_SEC
+        self._fill_lengths(self._orientation(), length)
         if d.get('preview_channel') and self.preview_combo.findText(d['preview_channel']) >= 0:
             self.preview_combo.setCurrentText(d['preview_channel'])
         if d.get('display_type') and self.display_combo.findText(d['display_type']) >= 0:
@@ -728,7 +785,7 @@ class AddEventDialog(QDialog):
             'print_length_sec': int(self.len_combo.currentText()),
             'label': self.label_combo.currentText(),
             'note': self.note_edit.text().strip(),
-            'orientation': 'vertical' if self.radio_vertical.isChecked() else 'horizontal',
+            'orientation': self._orientation(),
             'preview_channel': self.preview_combo.currentText(),
             'display_type': self.display_combo.currentText(),
             'channel_mode': '1-CH' if self.radio_1ch.isChecked() else ('3-CH' if self.radio_3ch.isChecked() else 'Custom'),
