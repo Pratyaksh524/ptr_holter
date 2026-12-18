@@ -58,6 +58,26 @@ except ImportError:
                                                apply_edits_to_segments, edited_segments_for, load_edits,
                                                save_edits, set_label)
 
+# The artifact colour: grey, the auto Artifact segment's (#A0A0A0,
+# auto_segment_arrthymia_detection), for the manual Artifact (X) marking
+# (MANUAL_LABEL_COLORS) and the automatic per-lead electrode artifact /
+# mains wiggle colouring and its "A" on lead I (2026-12-18, E86, the user:
+# "artifact vale color ko grey hi kr do same as auto segment marking ka
+# grey color"); was orange #F4A460. holter_widgets.AUTO_ARTIFACT_COLOR
+# (read when the strips are painted) is set here and not in holter_widgets:
+# that file is part of the Full Disclosure beats cache's code fingerprint,
+# and any change there marks every recording "Not analyzed". Only Full
+# Disclosure puts artifact marks on the strips (apply_lead_artifact_marks,
+# apply_artifact_wiggle_from_recording), so this covers every place they
+# are drawn.
+ARTIFACT_COLOR = "#A0A0A0"
+try:
+    from .panels import holter_widgets as _holter_widgets
+except ImportError:
+    from ecg.holter.panels import holter_widgets as _holter_widgets
+_holter_widgets.AUTO_ARTIFACT_COLOR = ARTIFACT_COLOR
+AUTO_ARTIFACT_COLOR = ARTIFACT_COLOR
+
 try:
     from utils.settings_manager import SettingsManager
 except ImportError:
@@ -1086,7 +1106,8 @@ MANUAL_SEGMENT_LABELS = {
 # 2026-12-17 (the user: "Conduction vale ka color blue vala rakh do ...
 # kyuki orange humne ab artifact k liye rakha hai" -- Parallel; the same
 # day for Segment: "usme bhi color conduction ka blue vala and artifact ka
-# orange"); was orange #FFA500, next to the artifact orange.
+# orange"); was orange #FFA500, next to the artifact orange. Artifact (X)
+# is grey since 2026-12-18 (E86, ARTIFACT_COLOR).
 MANUAL_LABEL_COLORS = {
     "S": "#00FFFF",      # Supraventricular - Cyan
     "P": "#FF00FF",      # Premature - Magenta
@@ -1094,7 +1115,7 @@ MANUAL_LABEL_COLORS = {
     "C": "#0000FF",      # Conduction - Blue
     "T": "#9932CC",      # TV Paced - Dark Orchid (Purple)
     "A": "#FFFF00",      # ACLS - Yellow
-    "X": AUTO_ARTIFACT_COLOR,      # Artifact (X) - the automatic artifact marking's orange
+    "X": AUTO_ARTIFACT_COLOR,      # Artifact (X) - grey, the auto Artifact's (ARTIFACT_COLOR, E86)
 }
 
 # The Artifact (X) marking, right under ACLS in the Parallel single /
@@ -1102,8 +1123,8 @@ MANUAL_LABEL_COLORS = {
 # the Segment menu (_show_segment_context_menu, and the manual segment
 # label's arrow menu, _show_relabel_menu; the same day, the user: "segment
 # me bhi daal do ye option"). Its letter X takes the colour of the
-# automatic artifact marking (AUTO_ARTIFACT_COLOR, the orange of the "A"
-# and of the per-lead marks).
+# automatic artifact marking (AUTO_ARTIFACT_COLOR, the grey of the "A"
+# and of the per-lead marks since 2026-12-18, E86; was orange).
 MANUAL_ARTIFACT_LABEL = "Artifact (X)"
 
 # The colour of a Parallel single / multiple beat marking, by its letter:
