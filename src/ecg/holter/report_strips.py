@@ -98,7 +98,12 @@ PART 3 -- what the ECG STRIPS pages print (strip_flowables):
       - above each beat its HR (bpm) and RR (ms) and, for a beat that is
         not normal, its letter (V, S, P) -- the PVC / PAC detector's beats
         with the doctor's beat labels (ectopic_beats_detector +
-        beat_label_edits), as the rest of the report; the numbers and the
+        beat_label_edits), as the rest of the report; the HR / RR the
+        detector's, and for an unreadable 'Q' beat (no RR of its own to
+        trust) the one the Full Disclosure screen shows for it (its own
+        beats, report_generator._full_disclosure_beat_times; 2026-12-18,
+        E85: a strip in 50 Hz hum, all 'Q', showed no numbers and "Avg HR
+        --" where Full Disclosure showed them all); the numbers and the
         "HR" / "ms" row names bold black 6 pt (BEAT_TEXT_PT), the image at
         STRIP_DPI; a beat at the
         piece's edge has its numbers moved inside the paper, or left out
@@ -903,15 +908,65 @@ def _lead_exchange(sig: Dict[str, np.ndarray], strip: dict) -> Dict[str, np.ndar
 
 
 def _beats(session_dir: str, ecgh: str) -> List[dict]:
-    """The PVC / PAC detector's beats with the doctor's labels; [] when not
+    """The PVC / PAC detector's beats with the doctor's labels, each with
+    the Full Disclosure screen's RR for it (_with_fd_rr); [] when not
     computed (the report computes them before this page)."""
     try:
         from .ectopic_beats_detector import get_cached_ectopic_beats
         from .beat_label_edits import apply_beat_edits
-        return apply_beat_edits(get_cached_ectopic_beats(ecgh), session_dir) or []
+        beats = apply_beat_edits(get_cached_ectopic_beats(ecgh), session_dir) or []
     except Exception as e:
         print(f"[ECG Strips] Beats unavailable: {e}")
         return []
+    return _with_fd_rr(beats, session_dir)
+
+
+FD_MATCH_SEC = 0.08     # a detector beat this near a Full Disclosure beat is that beat
+
+
+def _with_fd_rr(beats: List[dict], session_dir: str) -> List[dict]:
+    """`beats` (copies) with 'fd_rr_ms': the RR the Full Disclosure screen
+    prints for the beat -- from the Full Disclosure beat within FD_MATCH_SEC
+    of it back to the one before (report_generator.
+    _full_disclosure_beat_times, the beats Full Disclosure draws its HR / RR
+    from; saved next to the recording, worked out once when not). No
+    'fd_rr_ms' when Full Disclosure has no beat there (or its beats cannot
+    be read). The strip prints it for 'Q' beats only (_beat_rr).
+    2026-12-18, E85 (the user: "FD me aata hai toh vahi se utha lo naa
+    values"): 2026-12-14_11-13-55 (start 11:13:55), PVC strip 11:14:03 -
+    11:14:10 in 50 Hz hum: all 9 detector beats 'Q', so no numbers and
+    "Avg HR --", where Full Disclosure showed 716 ... 822 ms on the same
+    beats (8-10 ms apart)."""
+    import bisect
+    try:
+        from .report_generator import _full_disclosure_beat_times
+        fd = _full_disclosure_beat_times(session_dir) or []
+    except Exception as e:
+        print(f"[ECG Strips] Full Disclosure beats unavailable: {e}")
+        fd = []
+    out = [dict(b) for b in beats]
+    if len(fd) < 2:
+        return out
+    for b in out:
+        t = float(b.get('timestamp', -1.0))
+        k = bisect.bisect_left(fd, t)
+        near = [j for j in (k - 1, k) if 0 <= j < len(fd)]
+        j = min(near, key=lambda j: abs(fd[j] - t))
+        if abs(fd[j] - t) <= FD_MATCH_SEC and j > 0:
+            b['fd_rr_ms'] = (fd[j] - fd[j - 1]) * 1000.0
+    return out
+
+
+def _beat_rr(b: dict) -> Optional[float]:
+    """The RR (ms) a strip prints for beat `b`: the detector's; for an
+    unreadable 'Q' beat (printed nothing before E85) Full Disclosure's
+    ('fd_rr_ms', _with_fd_rr), none when Full Disclosure has no beat there.
+    Not Full Disclosure's for every beat: on 2026-12-14_11-13-55 that
+    changed 1,385 readable beats' numbers by more than 20 ms, some to its
+    beats on noise (11:17:44, 848 -> 274 ms)."""
+    if b.get('label') != 'Q':
+        return float(b['rr_ms']) if b.get('rr_ms') else None
+    return float(b['fd_rr_ms']) if b.get('fd_rr_ms') else None
 
 
 def _beats_between(beats: List[dict], t0: float, t1: float) -> List[dict]:
@@ -919,8 +974,9 @@ def _beats_between(beats: List[dict], t0: float, t1: float) -> List[dict]:
 
 
 def _mean_hr(beats: List[dict]) -> Optional[int]:
-    rr = [float(b['rr_ms']) for b in beats
-          if b.get('rr_ms') and b.get('label') != 'Q' and 200.0 <= float(b['rr_ms']) <= 3000.0]
+    """The strip header's Avg HR: from the RRs the strip prints (_beat_rr),
+    200 - 3000 ms; None ("--") when it prints none."""
+    rr = [r for r in (_beat_rr(b) for b in beats) if r is not None and 200.0 <= r <= 3000.0]
     return int(round(60000.0 / float(np.mean(rr)))) if rr else None
 
 
@@ -992,10 +1048,10 @@ def _render_piece(path: str, p0: float, p1: float, leads: List[str], sig: Dict[s
     marks = []          # [beat x, numbers x, half their width, (HR, RR) or None, label]
     for b in piece_beats:
         x = L + (float(b['timestamp']) - p0) * MM_PER_SEC
-        rr = b.get('rr_ms')
+        rr = _beat_rr(b)            # a 'Q' beat: Full Disclosure's (E85)
         label = str(b.get('label') or '')
-        texts = ((f"{int(60000.0 / float(rr))}", f"{int(round(float(rr)))}")
-                 if rr and label != 'Q' else None)
+        texts = ((f"{int(60000.0 / rr)}", f"{int(round(rr))}")
+                 if rr else None)
         half = DIGIT_MM * max(len(t) for t in texts) / 2.0 if texts else 0.0
         marks.append([x, min(max(x, L + half), L + paper_w - half), half, texts, label])
     for k, (x, tx, half, texts, label) in enumerate(marks):
