@@ -2166,6 +2166,7 @@ class HolterMainWindow(QDialog):
         # Utilities (right of HRV): QT Dispersion (page to come) / Sleep Apnea side buttons
         self._utilities_panel = HolterUtilitiesPanel()
         self._utilities_panel.set_session(self.session_dir, (self._summary or {}).get('duration_sec', 0))
+        self._utilities_panel.formula_changed.connect(self._qtc_formula_changed)
         self._tabs.addTab(self._utilities_panel, _make_icon("UTILITIES"), "UTILITIES")
 
         # Record settings
@@ -2972,11 +2973,12 @@ class HolterMainWindow(QDialog):
             done = pyqtSignal(str)
             error = pyqtSignal(str)
 
-            def __init__(self, session_dir, patient_info, summary):
+            def __init__(self, session_dir, patient_info, summary, qtc_formula):
                 super().__init__()
                 self.session_dir = session_dir
                 self.patient_info = patient_info
                 self.summary = summary
+                self.qtc_formula = qtc_formula
 
             def run(self):
                 try:
@@ -2985,6 +2987,7 @@ class HolterMainWindow(QDialog):
                         session_dir=self.session_dir,
                         patient_info=self.patient_info,
                         summary=self.summary,
+                        qtc_formula=self.qtc_formula,
                     ))
                 except Exception as e:
                     import traceback
@@ -2996,12 +2999,21 @@ class HolterMainWindow(QDialog):
             if panel is not None:
                 panel.preview_failed("No recording is open.")
             return
-        worker = PreviewWorker(self.session_dir, self.patient_info, self._summary)
+        qtc_formula = self._utilities_panel.selected_qtc_formula() if hasattr(self, '_utilities_panel') else 'Bazett'
+        worker = PreviewWorker(self.session_dir, self.patient_info, self._summary, qtc_formula)
         worker.done.connect(panel.show_preview)
         worker.error.connect(panel.preview_failed)
         worker.finished.connect(worker.deleteLater)
         self._preview_worker = worker
         worker.start()
+
+    def _qtc_formula_changed(self, _formula: str):
+        """Rebuild the currently shown report when QTc formula changes."""
+        panel = getattr(self, '_insight_panel', None)
+        if panel is not None and self.session_dir:
+            # Formula is a report input, even when recording data and report
+            # section selections have not changed.
+            panel.refresh(force=True)
 
     def _edit_preview_wants_pdf(self, force: bool = False):
         """EDIT PREVIEW shows the PREVIEW tab's PDF: PREVIEW builds it again
@@ -3090,11 +3102,12 @@ class HolterMainWindow(QDialog):
             finished = pyqtSignal(str)
             error = pyqtSignal(str)
             
-            def __init__(self, session_dir, patient_info, summary):
+            def __init__(self, session_dir, patient_info, summary, qtc_formula):
                 super().__init__()
                 self.session_dir = session_dir
                 self.patient_info = patient_info
                 self.summary = summary
+                self.qtc_formula = qtc_formula
                 
             def run(self):
                 try:
@@ -3103,6 +3116,7 @@ class HolterMainWindow(QDialog):
                         session_dir=self.session_dir,
                         patient_info=self.patient_info,
                         summary=self.summary,
+                        qtc_formula=self.qtc_formula,
                     )
                     self.finished.emit(path)
                 except Exception as e:
@@ -3110,7 +3124,8 @@ class HolterMainWindow(QDialog):
                     traceback.print_exc()
                     self.error.emit(str(e))
                     
-        self._report_worker = ReportWorker(self.session_dir, self.patient_info, self._summary)
+        qtc_formula = self._utilities_panel.selected_qtc_formula() if hasattr(self, '_utilities_panel') else 'Bazett'
+        self._report_worker = ReportWorker(self.session_dir, self.patient_info, self._summary, qtc_formula)
         
         def on_finished(path):
             progress.close()

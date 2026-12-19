@@ -285,7 +285,8 @@ def _load_t_episodes(session_dir: str) -> List[Dict[str, object]]:
 def generate_holter_report(session_dir: str,
                             patient_info: dict,
                             summary: dict,
-                            settings_manager=None) -> str:
+                            settings_manager=None,
+                            qtc_formula='Bazett') -> str:
     """
     Main entry point. Generates holter_report.pdf in session_dir, with the
     sections ticked in EDIT PREVIEW (load_report_sections; ValueError when
@@ -320,7 +321,7 @@ def generate_holter_report(session_dir: str,
     try:
         with _PDF_BUILD_LOCK:
             return _generate_pdf_report(session_dir, patient_info, summary,
-                                         output_path, settings_manager)
+                                         output_path, settings_manager, qtc_formula)
     except Exception as e:
         print(f"[HolterReport] PDF generation error: {e}")
         traceback.print_exc()
@@ -339,7 +340,8 @@ _PDF_BUILD_LOCK = _threading.Lock()
 def generate_holter_report_preview(session_dir: str,
                                    patient_info: dict,
                                    summary: dict,
-                                   settings_manager=None) -> str:
+                                   settings_manager=None,
+                                   qtc_formula='Bazett') -> str:
     """The same PDF as generate_holter_report, written to the system temp
     folder instead of session_dir -- for the PREVIEW tab, so looking at the
     report never saves one. Older previews of this recording are removed.
@@ -357,7 +359,7 @@ def generate_holter_report_preview(session_dir: str,
     output_path = os.path.join(out_dir, f'{stem}_preview_{time.time_ns()}.pdf')
     with _PDF_BUILD_LOCK:
         return _generate_pdf_report(session_dir, patient_info, summary,
-                                    output_path, settings_manager)
+                                    output_path, settings_manager, qtc_formula)
 
 
 # -- The report pages the user picks (EDIT PREVIEW tab, 2026-12-15) -----------
@@ -2039,7 +2041,8 @@ def _page_chrome_patient_name(canvas, name: str, x_center: float, x_left: float,
     canvas.drawString(x + cap_w, y, value)
 
 
-def _generate_pdf_report(session_dir, patient_info, summary, output_path, settings_manager):
+def _generate_pdf_report(session_dir, patient_info, summary, output_path, settings_manager,
+                         qtc_formula='Bazett'):
     # The sections ticked in EDIT PREVIEW (REPORT_SECTIONS): the story is
     # cut where each one starts (_section) and only those are built
     # (_report_sections_story); the QT, Sleep Apnea, ECG Strips and Full
@@ -3959,7 +3962,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             from .pqrst_measure import NO_QT_RHYTHMS
             from .auto_segment_edits import rhythm_spans
             _qt_all = rhythm_frames(_qt_result.get('frames') or [], rhythm_spans(session_dir, NO_QT_RHYTHMS))
-            _qt_frames = [(f, frame_values(f, None, 'Bazett')) for f in _qt_all]
+            _qt_frames = [(f, frame_values(f, None, qtc_formula)) for f in _qt_all]
             _qt_frames = [(f, v) for f, v in _qt_frames if v is not None]
 
             def _qt_when(_sec):
@@ -3972,9 +3975,9 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
 
             for _key, _label, _spec, _title in (
                     ('qt', 'QT', QT_HIST, 'QT (Leads: Average)'),
-                    ('qtc', 'QTc', QT_HIST, 'QTc (Leads: Average, Bazett)'),
+                    ('qtc', 'QTc', QT_HIST, f'QTc (Leads: Average, {qtc_formula})'),
                     ('qtd', 'QTd', QTD_HIST, 'QTd'),
-                    ('qtcd', 'QTcd', QTD_HIST, 'QTcd (Bazett)')):
+                    ('qtcd', 'QTcd', QTD_HIST, f'QTcd ({qtc_formula})')):
                 _vals = [(float(v[_key]), float(f[0])) for f, v in _qt_frames if v.get(_key) is not None]
                 if _vals:
                     _x = [v for v, _t in _vals]

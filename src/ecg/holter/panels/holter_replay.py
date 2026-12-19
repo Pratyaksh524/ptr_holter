@@ -13,8 +13,8 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
-from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QThread, QTimer, Qt, QObject, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QPixmap
+from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QRegularExpression, QThread, QTimer, Qt, QObject, pyqtSignal
+from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegularExpressionValidator
 from PyQt5.QtWidgets import (
     QApplication, QAbstractItemView, QButtonGroup, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
@@ -969,6 +969,9 @@ class HolterReplayPanel(QWidget):
         inp = QLineEdit()
         inp.setPlaceholderText("e.g.  01:23:45  or  83")
         inp.setClearButtonEnabled(True)
+        inp.setValidator(QRegularExpressionValidator(
+            QRegularExpression(r"(?:[0-9]+|[0-9]{1,2}:[0-5][0-9]:[0-5][0-9])"), inp
+        ))
         v_layout.addWidget(inp)
 
         btn_row = QHBoxLayout()
@@ -995,16 +998,13 @@ class HolterReplayPanel(QWidget):
             return
         sec = 0.0
         try:
-            if ":" in t:
-                parts = [int(p) for p in t.split(":")]
-                if len(parts) == 3:
-                    sec = parts[0] * 3600 + parts[1] * 60 + parts[2]
-                elif len(parts) == 2:
-                    sec = parts[0] * 60 + parts[1]
-                else:
-                    sec = float(t)
+            if re.fullmatch(r"[0-9]{1,2}:[0-5][0-9]:[0-5][0-9]", t):
+                hours, minutes, seconds = (int(part) for part in t.split(":"))
+                sec = hours * 3600 + minutes * 60 + seconds
+            elif re.fullmatch(r"[0-9]+", t):
+                sec = int(t)
             else:
-                sec = float(t)
+                raise ValueError("Unsupported time format")
         except Exception:
             warn = QDialog(self)
             warn.setWindowTitle("Invalid Time")

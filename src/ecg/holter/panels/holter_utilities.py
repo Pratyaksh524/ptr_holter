@@ -1952,6 +1952,8 @@ def _beat_letter(cls: str) -> str:
 # the tab
 # ---------------------------------------------------------------------------
 class HolterUtilitiesPanel(QWidget):
+    formula_changed = pyqtSignal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setStyleSheet(f"background:{UI_BG};")
@@ -1961,6 +1963,7 @@ class HolterUtilitiesPanel(QWidget):
         root.addWidget(self._build_nav())
         self._pages = QStackedWidget()
         self._qtd = _QtDispersionPage()
+        self._qtd._formula_combo.currentTextChanged.connect(self.formula_changed.emit)
         self._pages.addWidget(self._qtd)
         self._apnea = _SleepApneaPage()
         self._pages.addWidget(self._apnea)
@@ -1970,6 +1973,10 @@ class HolterUtilitiesPanel(QWidget):
         """The opened recording (HolterMainWindow._refresh_ui)."""
         self._qtd.set_session(session_dir, duration_sec)
         self._apnea.set_session(session_dir, duration_sec)
+
+    def selected_qtc_formula(self) -> str:
+        """Formula selected by the doctor for the QT report."""
+        return self._qtd._formula_combo.currentText() or 'Bazett'
 
     def _build_nav(self) -> QFrame:
         """The QT Dispersion / Sleep Apnea side buttons, as the HRV tab's

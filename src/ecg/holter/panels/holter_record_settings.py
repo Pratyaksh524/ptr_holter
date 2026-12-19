@@ -374,22 +374,6 @@ class HolterRecordSettingsPanel(QWidget):
 
         bottom_bar.addStretch(1)
 
-        self._btn_ok = QPushButton("OK")
-        self._btn_ok.setStyleSheet(_style_active_btn())
-        self._btn_ok.setCursor(Qt.PointingHandCursor)
-        self._btn_ok.setFixedWidth(90)
-        self._btn_ok.setFixedHeight(34)
-        self._btn_ok.clicked.connect(self._on_ok_clicked)
-        bottom_bar.addWidget(self._btn_ok)
-
-        self._btn_cancel = QPushButton("Cancel")
-        self._btn_cancel.setStyleSheet(_style_btn())
-        self._btn_cancel.setCursor(Qt.PointingHandCursor)
-        self._btn_cancel.setFixedWidth(90)
-        self._btn_cancel.setFixedHeight(34)
-        self._btn_cancel.clicked.connect(self._on_cancel_clicked)
-        bottom_bar.addWidget(self._btn_cancel)
-
         self._btn_apply = QPushButton("Apply")
         self._btn_apply.setStyleSheet(_style_active_btn())
         self._btn_apply.setCursor(Qt.PointingHandCursor)
