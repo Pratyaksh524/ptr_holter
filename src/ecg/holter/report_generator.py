@@ -391,6 +391,8 @@ REPORT_SECTIONS = (
     ('qt_report', 'QT Report',
      'QT / QTc / QTd / QTcd histograms and the hourly table (when QT dispersion was measured)'),
     ('sleep_apnea', 'Sleep Apnea Report', 'Sleep apnea screening (when the recording is analysed)'),
+    ('hr_trend', 'Heart Rate Trend', 'Full-recording heart-rate trend and rhythm event lanes'),
+    ('hrt', 'Heart Rate Turbulence Report', 'PVC-triggered heart-rate turbulence: RR tachogram, TO and TS'),
     ('strips', 'ECG Strips', 'Strips added in Full Disclosure and the auto strips'),
     ('full_disclosure', 'Full Disclosure', 'Every minute of the recording, 30 minutes per page'),
 )
@@ -4170,6 +4172,125 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     except Exception as _sa_e:
         print(f"[HolterReport] SLEEP APNEA REPORT page skipped: {_sa_e}")
 
+    #    HEART RATE TREND REPORT: the Utilities > HR Trend page, after
+    #    Sleep Apnea, with the full-recording rate and rhythm lanes.
+    try:
+        from .hr_trend import calculate_hr_trend
+        _hr_trend = calculate_hr_trend(session_dir) if 'hr_trend' in _sections_on else None
+        if _hr_trend is not None:
+            _section('hr_trend')
+            story.append(PageBreak())
+            story.append(Paragraph("HEART RATE TREND", title_style))
+            story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=2*mm))
+            story.append(Spacer(1, 2*mm))
+            _hr_fmt = lambda value: '--' if value is None else f"{float(value):.0f} bpm"
+            _hr_summary = Table([
+                ['Min HR', 'Max HR', 'Avg HR', 'Bradycardia Episode Count', 'Tachycardia Episode Count'],
+                [_hr_fmt(_hr_trend.get('min_hr')), _hr_fmt(_hr_trend.get('max_hr')), _hr_fmt(_hr_trend.get('avg_hr')),
+                 f"{_hr_trend.get('brady_count', 0)} ({float(_hr_trend.get('brady_percent', 0.0)):.2f}%)",
+                 f"{_hr_trend.get('tachy_count', 0)} ({float(_hr_trend.get('tachy_percent', 0.0)):.2f}%)"],
+            ], colWidths=[30*mm, 30*mm, 30*mm, 48*mm, 48*mm])
+            _hr_summary.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), GRAY), ('TEXTCOLOR', (0, 0), (-1, 0), DARK),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'), ('FONTNAME', (0, 1), (-1, 1), 'Helvetica-Bold'),
+                ('FONTSIZE', (0, 0), (-1, -1), 7.5), ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('GRID', (0, 0), (-1, -1), 0.4, BORDER), ('PADDING', (0, 0), (-1, -1), 3),
+            ]))
+            story.append(_hr_summary)
+            story.append(Spacer(1, 2*mm))
+            story.append(_HrTrendReportChart(_hr_trend))
+            story.append(Spacer(1, 2*mm))
+            _hr_events = [['Lane', 'Start time', 'End time', 'Detected label']]
+            for _event in _hr_trend.get('events', []):
+                _hr_events.append([_event['lane'], _format_system_time(session_dir, _event['start']),
+                                   _format_system_time(session_dir, _event['end']), _event['label']])
+            if len(_hr_events) == 1:
+                _hr_events.append(['--', '--', '--', 'No rhythm events detected'])
+            _hr_event_table = Table(_hr_events, colWidths=[38*mm, 38*mm, 38*mm, 61*mm], repeatRows=1)
+            _hr_event_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), GRAY), ('TEXTCOLOR', (0, 0), (-1, 0), DARK),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'), ('GRID', (0, 0), (-1, -1), 0.4, BORDER),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, GRAY]), ('FONTSIZE', (0, 0), (-1, -1), 7.2),
+                ('ALIGN', (0, 0), (-1, -1), 'CENTER'), ('PADDING', (0, 0), (-1, -1), 3),
+            ]))
+            story.append(_hr_event_table)
+            story.append(Spacer(1, 2*mm))
+            story.append(Paragraph(
+                "Heart-rate values are derived from readable RR intervals. Rhythm event lanes use the analysed 12-lead rhythm classification; "
+                "the page is for clinical review and does not replace physician interpretation.", small_style))
+    except Exception as _hr_e:
+        print(f"[HolterReport] HEART RATE TREND page skipped: {_hr_e}")
+
+    #    HEART RATE TURBULENCE REPORT: legacy block retained for old cached
+    #    section files; the current EDIT PREVIEW section is HR Trend.
+    #    UTILITIES > HRT, placed after the Sleep Apnea page.
+    try:
+        from .hrt_analysis import hrt_from_session
+        _hrt = hrt_from_session(session_dir) if 'hrt' in _sections_on else None
+        if _hrt is not None:
+            _section('hrt')
+            story.append(PageBreak())
+            story.append(Paragraph("HEART RATE TURBULENCE (HRT)", title_style))
+            story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=2*mm))
+            story.append(Spacer(1, 2*mm))
+            story.append(Paragraph(
+                "HRT is calculated from isolated premature ventricular beats and the sinus RR intervals around them. "
+                "The beat stream is the analysed 12-lead classification, including doctor-edited labels.", body_style))
+            story.append(Spacer(1, 2*mm))
+            story.append(_HrtReportChart(_hrt.get('tachogram'), _hrt.get('tachogram_min'), _hrt.get('tachogram_max')))
+            story.append(Spacer(1, 3*mm))
+            _to = '--' if _hrt.get('to') is None else f"{float(_hrt['to']):.2f}%"
+            _ts = '--' if _hrt.get('ts') is None else f"{float(_hrt['ts']):.2f} ms/RR"
+            _hrt_rows = [
+                ['HRT Result', 'Value', 'Reference'],
+                ['Turbulence Onset (TO)', _to, '< 0%'],
+                ['Turbulence Slope (TS)', _ts, '> 2.5 ms/RR'],
+                ['Eligible PVC events', str(_hrt.get('eligible_pvcs', 0)), '>= 5 for reliability'],
+                ['Total PVC candidates', str(_hrt.get('total_pvcs', 0)), '--'],
+                ['Status', str(_hrt.get('classification', 'Not reliable')), 'Physician review'],
+            ]
+            _hrt_table = Table(_hrt_rows, colWidths=[70*mm, 45*mm, 60*mm])
+            _hrt_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), GRAY),
+                ('TEXTCOLOR', (0, 0), (-1, 0), DARK),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('FONTNAME', (1, 1), (1, -1), 'Helvetica-Bold'),
+                ('GRID', (0, 0), (-1, -1), 0.4, BORDER),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, GRAY]),
+                ('FONTSIZE', (0, 0), (-1, -1), 8),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('PADDING', (0, 0), (-1, -1), 4),
+            ]))
+            story.append(_hrt_table)
+            if _hrt.get('events'):
+                story.append(Spacer(1, 3*mm))
+                _event_rows = [['Index', 'Start time', 'TO (%)', 'Event TS (ms/RR)', 'Coupling (ms)', 'Pause (ms)']]
+                for _i, _event in enumerate(_hrt['events'], 1):
+                    _event_rows.append([
+                        str(_i), _format_system_time(session_dir, float(_event['timestamp'])),
+                        f"{float(_event['to']):.2f}",
+                        '--' if _event.get('ts') is None else f"{float(_event['ts']):.2f}",
+                        f"{float(_event['coupling_ms']):.0f}", f"{float(_event['pause_ms']):.0f}",
+                    ])
+                _event_table = Table(_event_rows, colWidths=[15*mm, 35*mm, 25*mm, 35*mm, 30*mm, 25*mm], repeatRows=1)
+                _event_table.setStyle(TableStyle([
+                    ('BACKGROUND', (0, 0), (-1, 0), GRAY),
+                    ('TEXTCOLOR', (0, 0), (-1, 0), DARK),
+                    ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                    ('GRID', (0, 0), (-1, -1), 0.35, BORDER),
+                    ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, GRAY]),
+                    ('FONTSIZE', (0, 0), (-1, -1), 7),
+                    ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                    ('PADDING', (0, 0), (-1, -1), 3),
+                ]))
+                story.append(_event_table)
+            story.append(Spacer(1, 3*mm))
+            story.append(Paragraph(
+                "Reference: TO < 0% and TS > 2.5 ms/RR. HRT is not reliable when fewer than five eligible PVCs are available. "
+                "This is an autonomic response measure and is not a standalone diagnosis.", small_style))
+    except Exception as _hrt_e:
+        print(f"[HolterReport] HRT REPORT page skipped: {_hrt_e}")
+
     #    ECG STRIPS (2026-12-11, the user): the strips added in Full Disclosure
     #    (Add Event) and the auto strips (Max / Min HR, pause, V / SV runs, AF,
     #    ST) on the pages just above Full Disclosure -- report_strips.py
@@ -6231,6 +6352,135 @@ class _QtHistRow(_Flowable):
                 c.drawString(bx + 8.0, y, line)
                 y -= step_y
         c.restoreState()
+
+
+# ---------------------------------------------------------------------------
+# HEART RATE TREND REPORT page
+# ---------------------------------------------------------------------------
+class _HrTrendReportChart(_Flowable):
+    def __init__(self, result):
+        super().__init__()
+        self.width, self.height = 180 * 72.0 / 25.4, 105 * 72.0 / 25.4
+        self.result = result or {}
+
+    def wrap(self, avail_w, avail_h):
+        return self.width, self.height
+
+    def draw(self):
+        from reportlab.lib import colors
+        c = self.canv
+        x0, x1 = 42.0, self.width - 8.0
+        top, bottom = self.height - 12.0, 18.0
+        chart_top, chart_bottom = top - 4.0, bottom + 22.0
+        c.setFont('Helvetica-Bold', 8)
+        c.setFillColor(colors.black)
+        c.drawString(x0, top + 1.0, 'Heart Rate Trend')
+        c.setStrokeColor(colors.HexColor('#C9D3DC'))
+        c.rect(x0, chart_bottom, x1 - x0, chart_top - chart_bottom, stroke=1, fill=0)
+        for bpm in (50, 100, 150, 200, 250):
+            y = chart_bottom + bpm / 250.0 * (chart_top - chart_bottom)
+            c.setDash(2, 2)
+            c.line(x0, y, x1, y)
+            c.setDash()
+            c.setFont('Helvetica', 6.5)
+            c.drawRightString(x0 - 4, y - 2, str(bpm))
+        minute = self.result.get('minute') or {}
+        t = np.asarray(minute.get('t', []), dtype=float)
+        mean = np.asarray(minute.get('mean', []), dtype=float)
+        lo = np.asarray(minute.get('lo', []), dtype=float)
+        hi = np.asarray(minute.get('hi', []), dtype=float)
+        duration = max(1.0, float(self.result.get('duration_sec', 0.0) or 0.0))
+        def px(sec): return x0 + np.clip(float(sec) / duration, 0.0, 1.0) * (x1 - x0)
+        def py(bpm): return chart_bottom + np.clip(float(bpm) / 250.0, 0.0, 1.0) * (chart_top - chart_bottom)
+        if t.size:
+            c.setStrokeColor(colors.HexColor('#9AA4AE'))
+            c.setLineWidth(0.5)
+            for tt, low, high in zip(t, lo, hi):
+                c.line(px(tt), py(low), px(tt), py(high))
+            c.setStrokeColor(colors.HexColor('#111111'))
+            c.setLineWidth(1.1)
+            last = None
+            for tt, value in zip(t, mean):
+                point = (px(tt), py(value))
+                if last is not None:
+                    c.line(last[0], last[1], point[0], point[1])
+                last = point
+        lane_names = ('AFib / Flutter', 'Other SVT', 'Pause', 'AV Block', 'VT')
+        lane_y = chart_bottom - 8.0
+        c.setFont('Helvetica', 6.2)
+        for lane_index, name in enumerate(lane_names):
+            y = lane_y - lane_index * 8.0
+            c.setFillColor(colors.HexColor('#555555'))
+            c.drawString(2, y - 2, name)
+            for event in self.result.get('events', []):
+                if event.get('lane') != name:
+                    continue
+                c.setFillColor(colors.HexColor('#4CAF50' if name == 'Other SVT' else '#D81B60'))
+                c.rect(px(event['start']), y - 3, max(2.0, px(event['end']) - px(event['start'])), 3.0, stroke=0, fill=1)
+        c.setFillColor(colors.black)
+        c.setFont('Helvetica', 6.5)
+        for sec, label in ((0.0, 'Start'), (duration, 'End')):
+            c.drawCentredString(px(sec), bottom, label)
+
+
+class _HrtReportChart(_Flowable):
+    def __init__(self, values, minimum=None, maximum=None):
+        super().__init__()
+        self.width, self.height = 180 * 72.0 / 25.4, 70 * 72.0 / 25.4
+        self.values = np.asarray(values if values is not None else [], dtype=float)
+        self.minimum = np.asarray(minimum if minimum is not None else self.values, dtype=float)
+        self.maximum = np.asarray(maximum if maximum is not None else self.values, dtype=float)
+
+    def wrap(self, avail_w, avail_h):
+        return self.width, self.height
+
+    def draw(self):
+        from reportlab.lib import colors
+        c = self.canv
+        x0, x1, y0, y1 = 38.0, self.width - 8.0, 18.0, self.height - 12.0
+        finite = np.isfinite(self.values) if self.values.size else np.zeros(0, dtype=bool)
+        c.setStrokeColor(colors.HexColor('#C9D3DC'))
+        c.rect(x0, y0, x1 - x0, y1 - y0, stroke=1, fill=0)
+        for i in range(5):
+            y = y0 + i * (y1 - y0) / 4.0
+            c.setDash(2, 2)
+            c.line(x0, y, x1, y)
+            c.setDash()
+        if finite.any():
+            vals = np.concatenate((self.minimum[np.isfinite(self.minimum)],
+                                   self.maximum[np.isfinite(self.maximum)]))
+            lo, hi = min(0.0, float(np.min(vals)) - 40.0), max(1000.0, float(np.max(vals)) + 40.0)
+            def px(i): return x0 + i / max(1, len(self.values) - 1) * (x1 - x0)
+            def py(v): return y0 + (float(v) - lo) / max(1.0, hi - lo) * (y1 - y0)
+            def draw_line(values, color, width, dots=False):
+                c.setStrokeColor(colors.HexColor(color))
+                c.setFillColor(colors.HexColor(color))
+                c.setLineWidth(width)
+                last = None
+                for i, v in enumerate(values):
+                    if not np.isfinite(v):
+                        last = None
+                        continue
+                    point = (px(i), py(v))
+                    if last is not None:
+                        c.line(last[0], last[1], point[0], point[1])
+                    if dots:
+                        c.circle(point[0], point[1], 1.8, stroke=0, fill=1)
+                    last = point
+            draw_line(self.minimum, '#607080', 0.7)
+            draw_line(self.maximum, '#607080', 0.7)
+            draw_line(self.values, '#1565C0', 1.5, True)
+            c.setFillColor(colors.black)
+            c.setFont('Helvetica', 6.5)
+            for i in range(len(self.values)):
+                c.drawCentredString(px(i), y0 - 9, str(i - 3))
+        else:
+            c.setFillColor(colors.HexColor('#607080'))
+            c.setFont('Helvetica', 8)
+            c.drawCentredString((x0 + x1) / 2.0, (y0 + y1) / 2.0, 'No eligible isolated PVC sequence')
+        c.setFillColor(colors.black)
+        c.setFont('Helvetica-Bold', 8)
+        c.drawString(x0, self.height - 5, 'RR Tendency (min / mean / max, ms)')
 
 
 # ---------------------------------------------------------------------------
