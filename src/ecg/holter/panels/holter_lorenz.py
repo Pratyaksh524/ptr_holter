@@ -664,7 +664,7 @@ class HolterLorenzPanel(QWidget):
         s_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
         s_btn.setPopupMode(QToolButton.MenuButtonPopup)
         s_btn.setCheckable(True)
-        s_btn.setFixedHeight(28)
+        s_btn.setFixedSize(72, 28)
         s_btn.setToolTip("Supraventricular beats: SVE/PAC or atrial escape")
         s_menu = QMenu(s_btn)
         s_menu.setStyleSheet(f"QMenu{{background:{UI_PANEL};color:{UI_TEXT};border:1px solid {UI_BORDER};}}"
@@ -674,7 +674,6 @@ class HolterLorenzPanel(QWidget):
         s_act.triggered.connect(lambda _=False: self._set_lorenz_filter("S"))
         se_act.triggered.connect(lambda _=False: self._set_lorenz_filter("AE"))
         s_btn.setMenu(s_menu)
-        s_btn.clicked.connect(lambda _=False: self._set_lorenz_filter("S"))
         s_btn.setStyleSheet(_style_filter_btn(active=False).replace("QPushButton", "QToolButton"))
         self._filter_btns["S"] = s_btn
         _i = len(self._filter_btns) - 1
@@ -688,7 +687,7 @@ class HolterLorenzPanel(QWidget):
         v_btn.setPopupMode(QToolButton.MenuButtonPopup)
         v_btn.setCheckable(True)
         v_btn.setChecked(False)
-        v_btn.setFixedHeight(28)
+        v_btn.setFixedSize(72, 28)
         v_btn.setToolTip("Ventricular beats: VE/PVC or Escape")
         v_menu = QMenu(v_btn)
         v_menu.setStyleSheet(f"QMenu{{background:{UI_PANEL};color:{UI_TEXT};border:1px solid {UI_BORDER};}}"
@@ -698,7 +697,6 @@ class HolterLorenzPanel(QWidget):
         v_act.triggered.connect(lambda _=False: self._set_lorenz_filter("V"))
         e_act.triggered.connect(lambda _=False: self._set_lorenz_filter("VE"))
         v_btn.setMenu(v_menu)
-        v_btn.clicked.connect(lambda _=False: self._set_lorenz_filter("V"))
         v_btn.setStyleSheet(_style_filter_btn(active=False).replace("QPushButton", "QToolButton"))
         self._filter_btns["V"] = v_btn
         _i = len(self._filter_btns) - 1

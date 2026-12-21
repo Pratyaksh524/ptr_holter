@@ -271,7 +271,7 @@ class HolterReplayPanel(QWidget):
         s_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
         s_btn.setPopupMode(QToolButton.MenuButtonPopup)
         s_btn.setCheckable(True)
-        s_btn.setFixedHeight(28)
+        s_btn.setFixedSize(72, 28)
         s_btn.setCursor(Qt.PointingHandCursor)
         s_btn.setToolTip("Supraventricular beats: SVE/PAC or atrial escape")
         s_menu = QMenu(s_btn)
@@ -282,7 +282,6 @@ class HolterReplayPanel(QWidget):
         s_act.triggered.connect(lambda _=False: self._set_lorenz_class_filter("S"))
         se_act.triggered.connect(lambda _=False: self._set_lorenz_class_filter("AE"))
         s_btn.setMenu(s_menu)
-        s_btn.clicked.connect(lambda _=False: self._set_lorenz_class_filter("S"))
         s_btn.setStyleSheet(_class_filter_style(False, _CLASS_COLORS.get("S", "#FFFFFF")).replace("QPushButton", "QToolButton"))
         self._lorenz_class_btns["S"] = s_btn
         lorenz_filter_row.addWidget(s_btn)
@@ -293,7 +292,7 @@ class HolterReplayPanel(QWidget):
         v_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
         v_btn.setPopupMode(QToolButton.MenuButtonPopup)
         v_btn.setCheckable(True)
-        v_btn.setFixedHeight(28)
+        v_btn.setFixedSize(72, 28)
         v_btn.setCursor(Qt.PointingHandCursor)
         v_btn.setToolTip("Ventricular beats: VE/PVC or Escape")
         v_menu = QMenu(v_btn)
@@ -304,7 +303,6 @@ class HolterReplayPanel(QWidget):
         v_act.triggered.connect(lambda _=False: self._set_lorenz_class_filter("V"))
         e_act.triggered.connect(lambda _=False: self._set_lorenz_class_filter("VE"))
         v_btn.setMenu(v_menu)
-        v_btn.clicked.connect(lambda _=False: self._set_lorenz_class_filter("V"))
         v_btn.setStyleSheet(_class_filter_style(False, _CLASS_COLORS.get("V", "#FFFFFF")).replace("QPushButton", "QToolButton"))
         self._lorenz_class_btns["V"] = v_btn
         lorenz_filter_row.addWidget(v_btn)

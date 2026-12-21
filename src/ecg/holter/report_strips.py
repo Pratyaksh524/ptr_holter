@@ -412,7 +412,8 @@ SAME_EVENT_SEC = 1.0        # a deleted auto strip: the same kind within this of
 
 # The order the kinds are listed in (and their strips made in).
 AUTO_KINDS = ('max_hr', 'min_hr', 'longest_rr', 'longest_v_run', 'fastest_v_run',
-              'longest_sv_run', 'fastest_sv_run', 'af', 'st_elevation', 'st_depression')
+              'longest_sv_run', 'fastest_sv_run', 'sinus_brady', 'sinus_tachy',
+              'af', 'st_elevation', 'st_depression')
 
 # The saved results the auto strips come from: a change to one of these
 # files (a re-analysis, a beat relabelled, a segment edited / deleted, the
@@ -548,6 +549,14 @@ def _work_out(session_dir: str, path: str) -> List[dict]:
         for kinds, title, (n, bpm, t0) in pairs:
             found.append((kinds, f"{title} {n} beats, {bpm:.0f} bpm", t0,
                           (n - 1) * 60.0 / bpm if bpm > 0 else 0.0, bpm, []))
+
+    sinus_rates = _longest_sinus_rate_episodes(session_dir)
+    for kind, episode in sinus_rates.items():
+        if episode is None:
+            continue
+        a0, a1, label = episode
+        found.append(([kind], f"{label} episode ({_dur_text(a1 - a0)})",
+                      a0, max(0.0, a1 - a0), None, []))
 
     af = _longest_af(session_dir)
     if af is not None:
@@ -707,6 +716,35 @@ def _longest_af(session_dir: str) -> Optional[Tuple[float, float, str]]:
         a1 = float(e.get('end_sec', 0.0) or 0.0)
         if best is None or (a1 - a0) > (best[1] - best[0]):
             best = (a0, a1, str(e.get('label', '')))
+    return best
+
+
+def _longest_sinus_rate_episodes(session_dir: str) -> Dict[str, Optional[Tuple[float, float, str]]]:
+    """Return the longest confirmed Sinus Bradycardia and Sinus Tachycardia
+    episodes from the saved segment-marking results.
+
+    This deliberately does not infer an episode from an isolated low/high HR
+    beat: the segment logic must have produced the sinus rhythm label.  Use
+    rhythm_spans(), whose segment results are independent of the Full
+    Disclosure "Auto Arrhythmia Detection" display button; deleted segments
+    and doctor label edits are still respected.
+    """
+    wanted = {
+        'Sinus Bradycardia': 'sinus_brady',
+        'Sinus Tachycardia': 'sinus_tachy',
+    }
+    best: Dict[str, Optional[Tuple[float, float, str]]] = {
+        kind: None for kind in wanted.values()
+    }
+    from .auto_segment_edits import rhythm_spans
+    for label, kind in wanted.items():
+        for a0, a1, segment_label in rhythm_spans(session_dir, (label,)):
+            a0, a1 = float(a0), float(a1)
+            if a1 <= a0:
+                continue
+            candidate = (a0, a1, str(segment_label or label))
+            if best[kind] is None or (a1 - a0) > (best[kind][1] - best[kind][0]):
+                best[kind] = candidate
     return best
 
 
@@ -1175,10 +1213,10 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
 
         beats = _beats(session_dir, ecgh)
         if only is not None:            # one strip on its own (strip_pdf)
-            out = [Paragraph("ECG STRIP", title_style),
+            out = [Paragraph("SELECTED EVENTS", title_style),
                    HRFlowable(width="100%", thickness=2, color=accent, spaceAfter=2*mm)]
         else:
-            out = [PageBreak(), Paragraph("ECG STRIPS", title_style),
+            out = [PageBreak(), Paragraph("SELECTED EVENTS", title_style),
                    HRFlowable(width="100%", thickness=2, color=accent, spaceAfter=2*mm)]
 
             # the index

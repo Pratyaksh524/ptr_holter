@@ -393,7 +393,7 @@ REPORT_SECTIONS = (
     ('sleep_apnea', 'Sleep Apnea Report', 'Sleep apnea screening (when the recording is analysed)'),
     ('hr_trend', 'Heart Rate Trend', 'Full-recording heart-rate trend and rhythm event lanes'),
     ('hrt', 'Heart Rate Turbulence Report', 'PVC-triggered heart-rate turbulence: RR tachogram, TO and TS'),
-    ('strips', 'ECG Strips', 'Strips added in Full Disclosure and the auto strips'),
+    ('strips', 'Selected Events', 'Strips added in Full Disclosure and the auto strips'),
     ('full_disclosure', 'Full Disclosure', 'Every minute of the recording, 30 minutes per page'),
 )
 # In the recording folder: {"off": [keys]} -- the sections NOT ticked, so a
@@ -414,7 +414,13 @@ def load_report_sections(session_dir: str) -> set:
         return every
     if not isinstance(off, list):
         return every
-    return every - {str(k) for k in off}
+    selected = every - {str(k) for k in off}
+    # An all-off file can be left behind by the Edit Preview "all" checkbox
+    # (or by an older/stale page-selection file).  A report with zero pages
+    # cannot be previewed or generated, so recover to the normal default:
+    # every report page selected.  This also keeps the Edit Preview state and
+    # the generator from disagreeing after a recording is reopened.
+    return selected or every
 
 
 def save_report_sections(session_dir: str, keys) -> None:
@@ -3318,7 +3324,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         ]
 
     _st_summary_data = [
-        ['Channel', 'ST Depression', '', '', '', 'ST Elevation', '', '', ''],
+        ['Lead', 'ST Depression', '', '', '', 'ST Elevation', '', '', ''],
         ['', 'Episodes', 'Duration', 'Max (mV)', 'Start Time',
          'Episodes', 'Duration', 'Max (mV)', 'Start Time'],
         [_st_channel] + _st_group_summary(_st_dep, False) + _st_group_summary(_st_elev, True),
@@ -3350,7 +3356,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     _ST_DEP_KIND_SHORT = {'Reciprocal': 'Reciprocal',
                           'Reciprocal (posterior)': 'Recip. posterior',
                           'Additional depression': 'Add. depression'}
-    _st_event_rows = [['Index', 'Channel', 'Type', 'mV', 'At', 'Duration', 'ST slope']]
+    _st_event_rows = [['Index', 'Lead', 'Type', 'mV', 'At', 'Duration', 'ST slope']]
     _st_idx = 0
     for _event in _st_episodes:
         _span = (f"{_format_system_time(session_dir, float(_event['start_sec']))} - "
@@ -3403,7 +3409,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     story.append(Paragraph("T wave", h2_style))
     _t_cell_style = ParagraphStyle('TWaveCell', parent=styles['Normal'], fontSize=7, leading=8.5,
                                    alignment=TA_CENTER)
-    _t_rows = [['Index', 'Channel', 'Type', 'Max (mV)', 'At', 'Duration', 'T wave']]
+    _t_rows = [['Index', 'Lead', 'Type', 'Max (mV)', 'At', 'Duration', 'T wave']]
     _T_MAX_ROWS = 4
     for _i, _ep in enumerate(_t_episodes[:_T_MAX_ROWS], start=1):
         _t_leads = sorted(_ep.get('st_lead_mm') or {},
@@ -4622,8 +4628,8 @@ def _hrv_period_span(t0: float, a: float, b: float) -> str:
     start without a start time."""
     from datetime import datetime as _dt
     if t0 > 0:
-        return (f"{_dt.fromtimestamp(t0 + a).strftime('%d-%m-%Y %H:%M')}~"
-                f"{_dt.fromtimestamp(t0 + b).strftime('%d-%m-%Y %H:%M')}")
+        return (f"{_dt.fromtimestamp(t0 + a).strftime('%d-%m-%Y %H:%M:%S')}~"
+                f"{_dt.fromtimestamp(t0 + b).strftime('%d-%m-%Y %H:%M:%S')}")
     return f"{_grid_hms_static(a)}~{_grid_hms_static(b)}"
 
 
