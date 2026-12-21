@@ -44,6 +44,7 @@ LABELS = OrderedDict([
     ('N', 'Normal'),
     ('S', 'SVE (PAC)'),
     ('V', 'VE (PVC)'),
+    ('E', 'Escape beat'),
     ('Q', 'Unreadable (Q)'),
 ])
 
@@ -52,6 +53,8 @@ _SAME_SEC = 0.02     # a saved change finds its beat by time within this (beats 
 # keys only a PVC has (ectopic_beats_detector.mark_r_on_t) / only a paced beat
 _V_ONLY_KEYS = ('r_on_t', 'r_on_t_index', 'r_on_t_coupling_ms', 'r_on_t_qt_ms')
 _P_ONLY_KEYS = ('pace',)
+_ESCAPE_KEYS = ('escape_type', 'escape_pause_ms', 'escape_qrs_ms',
+                'escape_p_present', 'escape_confidence')
 
 
 def _path(session_dir: str) -> str:
@@ -71,8 +74,11 @@ def load_edits(session_dir: Optional[str]) -> List[Dict[str, Any]]:
     out = []
     for e in data if isinstance(data, list) else []:
         try:
-            out.append({'t': float(e['t']), 'original_label': str(e['original_label']),
-                        'label': str(e['label'])})
+            row = {'t': float(e['t']), 'original_label': str(e['original_label']),
+                   'label': str(e['label'])}
+            if e.get('escape_type') in ('atrial', 'junctional', 'ventricular'):
+                row['escape_type'] = e['escape_type']
+            out.append(row)
         except (KeyError, TypeError, ValueError):
             continue
     return out
@@ -149,6 +155,16 @@ def apply_beat_edits(beats, session_dir: Optional[str]):
                 if e['label'] != 'P':
                     for key in _P_ONLY_KEYS:
                         new.pop(key, None)
+                if e['label'] == 'E':
+                    # E is the doctor's explicit escape-beat mark.  The
+                    # V/S dropdown supplies the subtype; old E edits without
+                    # that field remain ventricular for backward compatibility.
+                    new['escape_type'] = (e.get('escape_type') or
+                                          new.get('escape_type') or 'ventricular')
+                    new['escape_confidence'] = 'manual'
+                else:
+                    for key in _ESCAPE_KEYS:
+                        new.pop(key, None)
                 out[k] = new
                 break
             j += 1
@@ -162,15 +178,21 @@ def edited_cached_beats(path: Optional[str]):
     return apply_beat_edits(get_cached_ectopic_beats(path), _session_dir_of(path))
 
 
-def set_beat_label(session_dir: str, t: float, original_label: str, new_label: str) -> bool:
+def set_beat_label(session_dir: str, t: float, original_label: str, new_label: str,
+                   escape_type: Optional[str] = None) -> bool:
     """Give the detector's beat at `t` (its own label `original_label`) the
     label `new_label` and save it; back to the detector's own label removes
     the change. False when the file could not be written."""
     if new_label not in LABELS and new_label != original_label:
         raise ValueError(f"not a beat label: {new_label!r}")
+    if escape_type not in (None, 'atrial', 'junctional', 'ventricular'):
+        raise ValueError(f"not an escape subtype: {escape_type!r}")
     t = float(t)
     edits = [e for e in load_edits(session_dir)
              if not (abs(e['t'] - t) <= _SAME_SEC and e['original_label'] == original_label)]
-    if new_label != original_label:
-        edits.append({'t': t, 'original_label': str(original_label), 'label': str(new_label)})
+    if new_label != original_label or new_label == 'E':
+        edit = {'t': t, 'original_label': str(original_label), 'label': str(new_label)}
+        if new_label == 'E' and escape_type:
+            edit['escape_type'] = escape_type
+        edits.append(edit)
     return save_edits(session_dir, edits)

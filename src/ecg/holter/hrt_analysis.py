@@ -32,7 +32,8 @@ def _rr(value) -> Optional[float]:
 
 
 def _is_n(beat: dict) -> bool:
-    return str(beat.get('label', '')).strip().upper() in {'N', 'NORMAL', 'SINUS'} and not beat.get('is_artifact')
+    return (str(beat.get('label', '')).strip().upper() in {'N', 'NORMAL', 'SINUS'}
+            and not beat.get('is_artifact') and not beat.get('escape_type'))
 
 
 def _regression_slope(values: np.ndarray) -> float:

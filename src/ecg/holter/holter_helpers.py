@@ -151,6 +151,14 @@ def _normalize_beat_class(label) -> str:
     raw = str(label or "").strip().upper()
     if not raw:
         return "Other"
+    if raw in {"VE", "VENTRICULAR ESCAPE"}:
+        return "VE"
+    if raw in {"AE", "ATRIAL ESCAPE"}:
+        return "AE"
+    if raw in {"JE", "JUNCTIONAL ESCAPE"}:
+        return "JE"
+    if raw in {"E", "ESCAPE", "ESCAPE BEAT"} or "ESCAPE" in raw:
+        return "E"
     if raw in {"N", "NORMAL", "SINUS"}:
         return "N"
     if raw.startswith("S") or "SV" in raw or "PAC" in raw:

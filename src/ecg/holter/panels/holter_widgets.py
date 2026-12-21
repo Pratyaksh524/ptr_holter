@@ -236,8 +236,8 @@ AUTO_ARTIFACT_COLOR = "#F4A460"
 # Mode paper (pink, red grid) the darker pair, so the red does not merge
 # with the grid. Not used by any segment band or other marking colour.
 ECTOPIC_MARK_COLORS = {
-    'dark': {'V': '#FF1744', 'S': '#2979FF'},
-    'graph': {'V': '#B71C1C', 'S': '#1565C0'},
+    'dark': {'V': '#FF1744', 'S': '#2979FF', 'VE': '#FF1744', 'AE': '#00B8D4', 'JE': '#FF9100'},
+    'graph': {'V': '#B71C1C', 'S': '#1565C0', 'VE': '#B71C1C', 'AE': '#008FA3', 'JE': '#C56F00'},
 }
 # y (px from the lead I strip's top) of the "V" / "S" letter and its time.
 ECTOPIC_LABEL_BASELINE = 28
@@ -2009,6 +2009,10 @@ class LorenzCanvas(QWidget):
             "N":     QColor(0, 210, 21, 255),
             "S":     QColor(255, 51, 51, 255),
             "V":     QColor(255, 153, 0, 255),
+            "E":     QColor(255, 102, 204, 255),
+            "VE":    QColor(255, 102, 204, 255),
+            "AE":    QColor(255, 102, 204, 255),
+            "JE":    QColor(255, 102, 204, 255),
             "P":     QColor(0, 229, 255, 255),
             "AF":    QColor(255, 215, 0, 255),
             "X":     QColor(136, 136, 136, 255),
@@ -2105,7 +2109,10 @@ class LorenzCanvas(QWidget):
 
         color_map = {
             "N": QColor(0, 210, 21, 220), "S": QColor(255, 51, 51, 220),
-            "V": QColor(255, 153, 0, 220), "P": QColor(0, 229, 255, 220),
+            "V": QColor(255, 153, 0, 220), "E": QColor(255, 102, 204, 220),
+            "VE": QColor(255, 102, 204, 220), "AE": QColor(255, 102, 204, 220),
+            "JE": QColor(255, 102, 204, 220),
+            "P": QColor(0, 229, 255, 220),
             "AF": QColor(255, 215, 0, 220), "X": QColor(136, 136, 136, 220),
             "U": QColor(200, 120, 255, 220),
             # its own colour: as green as N, "Other" read as normal beats

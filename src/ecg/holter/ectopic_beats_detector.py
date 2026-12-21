@@ -389,6 +389,14 @@ def detect_ectopic_beats(reader, segments: Optional[List[Dict[str, Any]]] = None
         mark_r_on_t(reader, beats)
     except Exception as e:
         print(f"[Ectopic beats] R-on-T not judged: {e}")
+    # Escape beats are a separate clinical annotation.  Do not turn them into
+    # PVC/PAC labels: existing Lorenz, Template, Overview and Replay consumers
+    # continue to receive the same N/S/V/P/Q labels.
+    try:
+        from .escape_detection import classify_escape_beats
+        beats = classify_escape_beats(reader, beats, segments)
+    except Exception as e:
+        print(f"[Ectopic beats] escape classification not available: {e}")
     if path:
         _save_entry(path, beats, _spans_signature(segments))
     return beats

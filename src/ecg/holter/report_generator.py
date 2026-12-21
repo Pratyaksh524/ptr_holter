@@ -1052,13 +1052,20 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
     # were in Total as N too).
     from .lorenz_beats import beat_classes
     classes = beat_classes(beats, segments)
+    try:
+        from .escape_detection import summarize_escape_beats
+        escape = summarize_escape_beats(beats)
+    except Exception as e:
+        print(f"[HolterReport] escape summary unavailable: {e}")
+        escape = {}
     out: Dict[str, Any] = {
         'start_time': start_time, 'duration_sec': duration,
-        'total_beats': sum(1 for c in classes if c in ('N', 'V', 'S', 'AF', 'P')),
+        'total_beats': sum(1 for c in classes if c in ('N', 'V', 'S', 'VE', 'AE', 'JE', 'AF', 'P')),
         've_total': sum(1 for c in classes if c == 'V'),
         'sve_total': sum(1 for c in classes if c == 'S'),
         'x_total': sum(1 for c in classes if c == 'X'),
         'u_total': sum(1 for c in classes if c == 'U'),
+        'escape': escape,
         'hr': None, 'sinus_max': None, 'sinus_min': None,
     }
 
@@ -2256,6 +2263,12 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         except Exception as _e:
             print(f"[HolterReport] ectopic beats unavailable, live labels used: {_e}")
         _grid_beats.sort(key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
+        try:
+            from .escape_detection import summarize_escape_beats
+            _escape_summary = summarize_escape_beats(_ectopic_raw if _grid_beats_from_detector else _grid_beats)
+        except Exception as _escape_e:
+            print(f"[HolterReport] escape detection summary unavailable: {_escape_e}")
+            _escape_summary = {}
         if _grid_beats_from_detector:
             # As OVERVIEW / REPLAY count (recording_stats;
             # lorenz_beats.beat_classes): every beat of a VT segment is a
@@ -2456,7 +2469,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             return f"{h:02d}:{m:02d}:{s:02d}"
 
         def _grid_wallclock(sec):
-            """MM-DD HH:MM:SS using the recording's real start time, same
+            """DD-MM HH:MM:SS using the recording's real start time, same
             source _format_system_time reads; falls back to elapsed
             HH:MM:SS if the index file isn't available."""
             try:
@@ -2465,7 +2478,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                     with open(idx_path, 'r') as f:
                         start_time = json.load(f).get('start_time')
                     if start_time:
-                        return datetime.fromtimestamp(float(start_time) + sec).strftime('%m-%d %H:%M:%S')
+                        return datetime.fromtimestamp(float(start_time) + sec).strftime('%d-%m %H:%M:%S')
             except Exception:
                 pass
             return _grid_hms(sec)
@@ -2682,6 +2695,8 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             # to page 2 (2026-11-04 16:05:39, 2-line arrhythmia list)
             ("Bigeminy / Trigeminy", f"{_ve_patterns['bigeminy']} / {_ve_patterns['trigeminy']}"),
             ("PVC run", str(_ve_patterns['run'])),
+            ("Ventricular escape", str(_escape_summary.get('ventricular_escape', 0))),
+            ("Ventricular escape rhythm", str(_escape_summary.get('ventricular_escape_rhythm', 0))),
             # the clinical longest VT run (3+ V beats > 100 bpm), not the
             # longest of the 5+ "PVC run"s above -- _longest_run
             ("Longest V run", _longest_run_text(_longest_ve)),
@@ -2696,6 +2711,11 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             ("Triplet / Quadruplet", f"{_sve_patterns['triplet']} / {_sve_patterns['quadruplet']}"),
             ("Bigeminy / Trigeminy", f"{_sve_patterns['bigeminy']} / {_sve_patterns['trigeminy']}"),   # as the VE box
             ("PAC run", str(_sve_patterns['run'])),
+            ("Atrial escape", str(_escape_summary.get('atrial_escape', 0))),
+            ("Atrial escape rhythm", str(_escape_summary.get('atrial_escape_rhythm', 0))),
+            ("Junctional premature", str(_escape_summary.get('junctional_premature', 0))),
+            ("Junctional escape", str(_escape_summary.get('junctional_escape', 0))),
+            ("Junctional escape rhythm", str(_escape_summary.get('junctional_escape_rhythm', 0))),
             ("Longest SV run", _longest_run_text(_longest_sve)),     # 3+ S beats > 100 bpm
             ("Total SVE", str(_sve_total)),
         ])
@@ -4602,8 +4622,8 @@ def _hrv_period_span(t0: float, a: float, b: float) -> str:
     start without a start time."""
     from datetime import datetime as _dt
     if t0 > 0:
-        return (f"{_dt.fromtimestamp(t0 + a).strftime('%m-%d %H:%M')}~"
-                f"{_dt.fromtimestamp(t0 + b).strftime('%m-%d %H:%M')}")
+        return (f"{_dt.fromtimestamp(t0 + a).strftime('%d-%m-%Y %H:%M')}~"
+                f"{_dt.fromtimestamp(t0 + b).strftime('%d-%m-%Y %H:%M')}")
     return f"{_grid_hms_static(a)}~{_grid_hms_static(b)}"
 
 
@@ -5764,6 +5784,7 @@ def _findings_facts(L: dict, session_dir: str, summary: dict, duration_text: str
             f[key] = dict(p, total=int(L.get(total, 0) or 0))
     if 've' in f:
         f['ve']['r_on_t'] = len(L.get('_r_on_t_beats') or [])
+    f['escape'] = dict(L.get('_escape_summary') or {})
     # V / SV runs: LONGEST_RUN_MIN_BEATS+ beats faster than
     # LONGEST_RUN_MIN_BPM -- the boxes' Longest V / SV run, and the fastest
     # one as the ECG STRIPS' auto strips find it (_longest_and_fastest)
@@ -5952,6 +5973,24 @@ def _findings_sentences(f: dict) -> List[str]:
         if key == 've' and int(e.get('r_on_t', 0) or 0):
             n = int(e['r_on_t'])
             out.append(f"{b(f'{n:,}')} R-on-T PVC{'s' if n != 1 else ''} {'were' if n != 1 else 'was'} seen.")
+
+    esc = f.get('escape') or {}
+    escape_lines = (
+        ('ventricular_escape', 'ventricular escape beat', 'ventricular escape rhythm'),
+        ('atrial_escape', 'atrial escape beat', 'atrial escape rhythm'),
+        ('junctional_escape', 'junctional escape beat', 'junctional escape rhythm'),
+    )
+    for key, beat_name, rhythm_name in escape_lines:
+        n = int(esc.get(key, 0) or 0)
+        r = int(esc.get(key + '_rhythm', 0) or 0)
+        if n:
+            text = f"{b(f'{n:,}')} {beat_name}{'s' if n != 1 else ''}"
+            if r:
+                text += f", including {b(f'{r:,}')} {rhythm_name}{'s' if r != 1 else ''}"
+            out.append(text + " were observed.")
+    jp = int(esc.get('junctional_premature', 0) or 0)
+    if jp:
+        out.append(f"{b(f'{jp:,}')} junctional premature beat{'s' if jp != 1 else ''} were observed.")
 
     p = f.get('paced')
     if p:

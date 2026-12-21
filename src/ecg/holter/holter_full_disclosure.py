@@ -5778,7 +5778,8 @@ class HolterFullDisclosureDialog(QDialog):
         ectopic detector's V beats, QRS + T (same spans as the red marks),
         or [] while it has not run."""
         try:
-            return [(a, b) for a, b, t, code in (self._ectopic_mark_spans() or []) if code == 'V']
+            return [(a, b) for a, b, t, code in (self._ectopic_mark_spans() or [])
+                    if code in ('V', 'VE')]
         except Exception:
             return []
 
@@ -5832,7 +5833,10 @@ class HolterFullDisclosureDialog(QDialog):
             spans = []
             for k, b in enumerate(beats):
                 code = b.get('label')
-                if code not in ('V', 'S'):
+                escape_type = str(b.get('escape_type') or '').lower()
+                if escape_type in ('ventricular', 'atrial', 'junctional'):
+                    code = {'ventricular': 'VE', 'atrial': 'AE', 'junctional': 'JE'}[escape_type]
+                elif code not in ('V', 'S'):
                     continue
                 t = float(b['timestamp'])
                 half = (float(b['qrs_ms']) if b.get('qrs_ms') else 100.0) / 2000.0

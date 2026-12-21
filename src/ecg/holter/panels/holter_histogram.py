@@ -2193,6 +2193,20 @@ class HolterHistogramPanel(QWidget):
         head.setEnabled(False)
         menu.addSeparator()
         for lab, name in LABELS.items():
+            if lab == 'E':
+                continue
+            if lab in ('S', 'V'):
+                group_name = "S    Supraventricular" if lab == 'S' else "V    Ventricular"
+                escape_name = "AE    Atrial escape" if lab == 'S' else "VE    Ventricular escape"
+                escape_type = 'atrial' if lab == 'S' else 'ventricular'
+                group_menu = menu.addMenu(group_name)
+                group_menu.setStyleSheet(menu.styleSheet())
+                normal_name = 'SVE (PAC)' if lab == 'S' else 'VE (PVC)'
+                normal = group_menu.addAction(f"{lab}    {normal_name}")
+                normal.triggered.connect(lambda _c=False, new=lab: self._relabel_beat(j, new))
+                sub = group_menu.addAction(escape_name)
+                sub.triggered.connect(lambda _c=False, typ=escape_type: self._relabel_beat(j, 'E', typ))
+                continue
             act = menu.addAction(f"{lab}    {name}" + ("   ✓" if lab == cur else ""))
             act.triggered.connect(lambda _c=False, new=lab: self._relabel_beat(j, new))
         if orig != cur:
@@ -2201,7 +2215,7 @@ class HolterHistogramPanel(QWidget):
             back.triggered.connect(lambda _c=False: self._relabel_beat(j, orig))
         menu.exec_(global_pos)
 
-    def _relabel_beat(self, j: int, new_label: str):
+    def _relabel_beat(self, j: int, new_label: str, escape_type: str = None):
         """Give detector beat j the label `new_label` (its own label: the
         change taken back), saved with the recording (beat_label_edits);
         the histogram, the tiles and the HRV tiles drawn again with it (the
@@ -2211,12 +2225,14 @@ class HolterHistogramPanel(QWidget):
             return
         beat = self._rr_beats[j]
         cur = str(beat.get('label', 'N'))
-        if new_label == cur:
+        if (new_label == cur and
+                (new_label != 'E' or not escape_type or
+                 beat.get('escape_type') == escape_type)):
             return
         orig = str(beat.get('original_label', cur)) if beat.get('edited') else cur
         t = float(beat.get('timestamp', 0.0) or 0.0)
         from ..beat_label_edits import set_beat_label
-        if not set_beat_label(self._session_dir, t, orig, new_label):
+        if not set_beat_label(self._session_dir, t, orig, new_label, escape_type=escape_type):
             from .holter_hrv import themed_message_box
             themed_message_box(self, QMessageBox.Warning, "Beat label",
                                "The new label could not be saved in the recording folder.")
