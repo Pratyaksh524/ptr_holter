@@ -390,7 +390,6 @@ REPORT_SECTIONS = (
      'HRV table, ECG interval statistics, QRS axis and R-on-T PVC'),
     ('qt_report', 'QT Report',
      'QT / QTc / QTd / QTcd histograms and the hourly table (when QT dispersion was measured)'),
-    ('sleep_apnea', 'Sleep Apnea Report', 'Sleep apnea screening (when the recording is analysed)'),
     ('hr_trend', 'Heart Rate Trend', 'Full-recording heart-rate trend and rhythm event lanes'),
     ('hrt', 'Heart Rate Turbulence Report', 'PVC-triggered heart-rate turbulence: RR tachogram, TO and TS'),
     ('strips', 'Selected Events', 'Strips added in Full Disclosure and the auto strips'),
@@ -2060,7 +2059,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                          qtc_formula='Bazett'):
     # The sections ticked in EDIT PREVIEW (REPORT_SECTIONS): the story is
     # cut where each one starts (_section) and only those are built
-    # (_report_sections_story); the QT, Sleep Apnea, ECG Strips and Full
+    # (_report_sections_story); the QT, ECG Strips and Full
     # Disclosure pages are not even worked out when unticked
     _sections_on = load_report_sections(session_dir)
     if not _sections_on:
@@ -4081,6 +4080,10 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     except Exception as _qt_e:
         print(f"[HolterReport] QT REPORT page skipped: {_qt_e}")
 
+    # TODO: Re-enable the Sleep Apnea report when the Utilities page is
+    # brought back. The original implementation is retained below as a
+    # commented reference and is intentionally inactive for current reports.
+    '''
     #    SLEEP APNEA REPORT (2026-12-08, the user: after the QT REPORT, laid
     #    out as a clinical Holter's sleep apnea page): the UTILITIES > Sleep
     #    Apnea page's screening as that page shows it
@@ -4197,9 +4200,10 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             story.append(_sa_concl_t)
     except Exception as _sa_e:
         print(f"[HolterReport] SLEEP APNEA REPORT page skipped: {_sa_e}")
+    '''
 
-    #    HEART RATE TREND REPORT: the Utilities > HR Trend page, after
-    #    Sleep Apnea, with the full-recording rate and rhythm lanes.
+    #    HEART RATE TREND REPORT: the Utilities > HR Trend page, with the
+    #    full-recording rate and rhythm lanes.
     try:
         from .hr_trend import calculate_hr_trend
         _hr_trend = calculate_hr_trend(session_dir) if 'hr_trend' in _sections_on else None

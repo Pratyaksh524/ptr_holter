@@ -99,7 +99,6 @@ from .holter_lorenz import RRTrendCanvas
 # where the button shows it (the title is also the button's tooltip)
 _TOOLS = (
     ("QT\nDispersion", 'QTD', "QT Dispersion"),
-    ("Sleep\nApnea", 'APNEA', "Sleep Apnea"),
     ("HR\nTrend", 'HR', "Heart Rate Trend"),
     ("HRT", 'HRT', "Heart Rate Turbulence"),
 )
@@ -2291,8 +2290,6 @@ class HolterUtilitiesPanel(QWidget):
         self._qtd = _QtDispersionPage()
         self._qtd._formula_combo.currentTextChanged.connect(self.formula_changed.emit)
         self._pages.addWidget(self._qtd)
-        self._apnea = _SleepApneaPage()
-        self._pages.addWidget(self._apnea)
         self._hr_trend = _HrTrendPage()
         self._pages.addWidget(self._hr_trend)
         self._hrt = _HrtPage()
@@ -2302,7 +2299,6 @@ class HolterUtilitiesPanel(QWidget):
     def set_session(self, session_dir: str, duration_sec: float):
         """The opened recording (HolterMainWindow._refresh_ui)."""
         self._qtd.set_session(session_dir, duration_sec)
-        self._apnea.set_session(session_dir, duration_sec)
         self._hr_trend.set_session(session_dir, duration_sec)
         self._hrt.set_session(session_dir, duration_sec)
 
@@ -2311,7 +2307,7 @@ class HolterUtilitiesPanel(QWidget):
         return self._qtd._formula_combo.currentText() or 'Bazett'
 
     def _build_nav(self) -> QFrame:
-        """The QT Dispersion / Sleep Apnea side buttons, as the HRV tab's
+        """The QT Dispersion / HR Trend / HRT side buttons, as the HRV tab's
         HRV-TD / HRV-FD."""
         nav = QFrame()
         nav.setObjectName("utilitiesNav")
@@ -2347,6 +2343,6 @@ class HolterUtilitiesPanel(QWidget):
         return nav
 
     def _show_tool(self, i: int):
-        """QT Dispersion / Sleep Apnea / Heart Rate Trend / HRT."""
+        """QT Dispersion / Heart Rate Trend / HRT."""
         self._pages.setCurrentIndex(i)
         self._btns[i].setChecked(True)
