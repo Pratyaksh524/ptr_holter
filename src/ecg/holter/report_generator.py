@@ -34,12 +34,12 @@ def _r_on_t_strip_png(session_dir: str, t_sec: float) -> Optional[str]:
     """A 10 s Lead II strip with the R-on-T PVC at t_sec in its middle,
     marked, on ECG paper (0.2 s / 0.5 mV big squares, 0.04 s / 0.1 mV small;
     mV at the recorder's own scale, ischemia_detection._SCREEN_ADC_PER_MV),
-    0.5-40 Hz; saved as r_on_t_strip.png next to the recording. The x axis
-    is the system time. None when it can't be drawn."""
+    using the same Full Disclosure display filter as the report's ECG strips;
+    saved as r_on_t_strip.png next to the recording. The x axis is the system
+    time. None when it can't be drawn."""
     try:
         from .file_format import ECGHFileReader
-        from .ischemia_detection import _SCREEN_ADC_PER_MV
-        from scipy.signal import butter, filtfilt
+        from .report_strips import _read_mv
         import matplotlib
         matplotlib.use('Agg')
         import matplotlib.pyplot as plt
@@ -49,14 +49,14 @@ def _r_on_t_strip_png(session_dir: str, t_sec: float) -> Optional[str]:
             names = list(reader.lead_names)
             t0 = max(0.0, t_sec - 5.0)
             t1 = min(float(reader.duration_sec), t0 + 10.0)
-            data = reader.read_range(t0, t1)
+            sig, fs = _read_mv(reader, t0, t1)
         finally:
             reader.close()
-        if data is None or 'II' not in names or data.shape[1] < int(2 * fs):
+        if 'II' not in names or not sig or sig.get('II') is None:
             return None
-        x = np.asarray(data[names.index('II')], dtype=float)
-        b, a = butter(2, [0.5 / (fs / 2.0), 40.0 / (fs / 2.0)], btype='band')
-        mv = filtfilt(b, a, x - float(np.median(x))) / _SCREEN_ADC_PER_MV
+        mv = np.asarray(sig['II'], dtype=float)
+        if mv.size < int(2 * fs):
+            return None
         tt = t0 + np.arange(mv.size) / fs
         lo = min(-1.0, float(np.floor(np.percentile(mv, 0.5) * 2) / 2) - 0.5)
         hi = max(1.5, float(np.ceil(np.percentile(mv, 99.5) * 2) / 2) + 0.5)
@@ -4360,6 +4360,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         
         try:
             from .replay_engine import HolterReplayEngine
+            from .panels.holter_widgets import display_filter_block
             import matplotlib
             matplotlib.use('Agg')
             import matplotlib.pyplot as plt
@@ -4370,6 +4371,33 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             chunk_sec = 60.0 # 1 minute per row
             rows_per_page = 30 # 30 minutes per page
             fs = engine.fs if hasattr(engine, 'fs') else 250
+
+            def _full_disclosure_report_lead(start_sec, end_sec):
+                """Lead II for the report's Full Disclosure page through
+                the same display filter used by the live Full Disclosure
+                strips.  Keep the read to one lead: the page itself prints
+                Lead II only, although the recording contains all leads."""
+                names = list(getattr(engine._reader, 'lead_names', []) or [])
+                if 'II' not in names:
+                    return np.zeros(0, dtype=float), float(getattr(engine._reader, 'fs', fs) or fs), end_sec
+                fd_fs = float(getattr(engine._reader, 'fs', fs) or fs)
+                actual_end = min(float(end_sec), float(engine.duration_sec))
+                a0 = max(0.0, float(start_sec) - 2.0)
+                a1 = min(float(engine.duration_sec), actual_end + 2.0)
+                raw = engine._reader.read_range(a0, a1)
+                if raw is None or raw.ndim != 2 or raw.shape[0] <= names.index('II'):
+                    return np.zeros(0, dtype=float), fd_fs, actual_end
+                x = np.asarray(raw[names.index('II')], dtype=float)
+                if x.size < int(fd_fs):
+                    return np.zeros(0, dtype=float), fd_fs, actual_end
+                level = float(np.median(x))
+                filtered = display_filter_block(
+                    x - level, fd_fs, a0, baseline_on=True,
+                    mask_spans_sec=None
+                )[0] + level
+                i0 = max(0, int(round((float(start_sec) - a0) * fd_fs)))
+                n = max(0, int(round((actual_end - float(start_sec)) * fd_fs)))
+                return filtered[i0:min(i0 + n, filtered.size)], fd_fs, actual_end
             
             # --- Load manually marked QRS beats (saved by Full Disclosure dialog) ---
             manual_beats = []  # list of {timestamp, label, color}
@@ -4469,16 +4497,17 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                     chunk_i = start_chunk + r
                     start_t = chunk_i * chunk_sec
                     end_t = start_t + chunk_sec
-                    engine._current_sec = start_t + (chunk_sec/2)
                     # Full Disclosure renders Lead II only. Reading one lead
-                    # avoids decoding all 12 channels for every minute while
-                    # keeping the report output unchanged.
-                    ch2_data = engine.get_lead_data(1, window_sec=chunk_sec)
+                    # avoids decoding/processing all 12 channels for every
+                    # minute. Use the same display filtering as the live
+                    # Full Disclosure strip so the report does not print raw
+                    # mains/noise bands.
+                    ch2_data, fd_fs, actual_end = _full_disclosure_report_lead(start_t, end_t)
                     
                     if ch2_data is None or ch2_data.size == 0:
                         continue
 
-                    x_time = np.linspace(start_t, end_t, len(ch2_data))
+                    x_time = np.linspace(start_t, actual_end, len(ch2_data))
                     
                     ax = axes[r]
                     # A thin dark grey trace, as Holter full disclosure pages
