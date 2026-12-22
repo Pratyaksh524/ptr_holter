@@ -69,9 +69,9 @@ PART 2 -- the auto strips, one per finding, where the report prints it:
   * The event sits EVENT_AT_SEC (2 s) after the strip's start. The strip is
     7 s (DEFAULT_STRIP_SEC), longer when the finding itself is longer (the 5
     beats of a slow Min HR, a long pause, a run) so it ends AFTER_SEC after
-    it -- at most MAX_AUTO_SEC (14 s: two printed lines); a longer run shows
-    its first 14 s. At the recording's end the strip is moved back so it
-    keeps its length.
+    it. A longer auto strip is printed in continuous rows; it is not cut to
+    an arbitrary maximum. At the recording's end the strip is moved back so
+    it keeps its length when possible.
   * Leads II + V1 + V5; an ST strip adds the lead with the episode's largest
     ST change when it is not one of them.
   * Worked out again from the saved results every time (the report, Full
@@ -121,10 +121,11 @@ PART 3 -- what the ECG STRIPS pages print (strip_flowables):
       - Horizontal: landscape A4 pages, rows of at most 10 s (250 mm); with
         6 or more leads the leads' rows are lower than on an upright page
         (_row_height_mm), so a one-row strip still fits one page.
-    A strip longer than one row is cut in equal rows -- the popup's Print
-    Len. is whole rows (print_lengths), so these are full rows (70 s: 10 x
-    7 s); an auto strip of 8 s: 2 x 4 s. The context line, as wide as a
-    row, is under the last row. In the report a horizontal strip starts a
+    A strip longer than one row is cut into continuous rows of the selected
+    orientation (7 s vertical, 10 s horizontal); only the final row may be
+    shorter. The popup's Print Len. is whole rows (print_lengths), so these
+    are full rows for normal manual strips (70 s: 10 x 7 s). The context
+    line, as wide as a row, is under the last row. In the report a horizontal strip starts a
     landscape page (the report's page template `landscape_template`) and the
     next upright strip a new upright page. Lead names sit inside the paper,
     top-left of each lead's row.
@@ -407,7 +408,6 @@ def save_dialog_defaults(data: dict) -> bool:
 # ======================================================================
 EVENT_AT_SEC = 2.0          # the event this far into its strip
 AFTER_SEC = 1.0             # a longer finding: the strip ends this far after it
-MAX_AUTO_SEC = 14           # longest auto strip (two printed lines of 7 s)
 SAME_EVENT_SEC = 1.0        # a deleted auto strip: the same kind within this of its event
 
 # The order the kinds are listed in (and their strips made in).
@@ -576,8 +576,8 @@ def _strip(kinds: List[str], label: str, event_sec: float, span_sec: float, hr_v
     """One auto strip in make_strip()'s shape (PART 1), plus 'auto_kinds'
     and 'event_sec'."""
     event_sec = float(event_sec or 0.0)
-    length = float(min(MAX_AUTO_SEC, max(DEFAULT_STRIP_SEC,
-                                         math.ceil(EVENT_AT_SEC + max(0.0, span_sec) + AFTER_SEC))))
+    length = float(max(DEFAULT_STRIP_SEC,
+                       math.ceil(EVENT_AT_SEC + max(0.0, span_sec) + AFTER_SEC)))
     start = max(0.0, event_sec - EVENT_AT_SEC)
     if start + length > duration:
         start = max(0.0, duration - length)       # at the end: moved back, same length
@@ -1278,13 +1278,15 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
             block = [Paragraph(head, body_style)]
             if s.get('note'):
                 block.append(Paragraph(f"Note: {escape(str(s['note']))}", small_style))
-            # rows of the strip's orientation (E82): full rows for the
-            # popup's lengths (70 s vertical: 10 x 7 s, 100 s horizontal:
-            # 10 x 10 s), equal rows else (an auto strip of 8 s: 2 x 4 s)
+            # rows of the strip's orientation (E82): fixed-width continuous
+            # rows (7 s vertical, 10 s horizontal); only the final row may
+            # be shorter. Manual lengths are already whole row multiples,
+            # while auto strips can end with a remainder.
             orient = strip_orientation(s)
-            n_pieces = max(1, int(np.ceil((s1 - s0) / ROW_SEC[orient] - 1e-6)))
-            step = (s1 - s0) / n_pieces
-            pieces = [(s0 + k * step, s0 + (k + 1) * step) for k in range(n_pieces)]
+            row_sec = float(ROW_SEC[orient])
+            n_pieces = max(1, int(np.ceil((s1 - s0) / row_sec - 1e-9)))
+            pieces = [(s0 + k * row_sec, min(s1, s0 + (k + 1) * row_sec))
+                      for k in range(n_pieces)]
             images = []
             for k, (p0, p1) in enumerate(pieces):
                 last = k == len(pieces) - 1
