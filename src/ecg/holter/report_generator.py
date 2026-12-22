@@ -1210,31 +1210,38 @@ def _build_timeline_events(session_dir: str,
         e_t = float(seg.get('end_sec', seg.get('end_timestamp', s_t)) or s_t)
         lbl = str(seg.get('label', 'Event'))
 
-        # A bundle branch block is a QRS-shape finding that runs alongside
-        # the rhythm (e.g. Sinus Bradycardia with Complete Right Bundle
-        # Branch Block), so it overlaps an auto rhythm segment by design.
-        # It is only held back by a manual segment, and is not added to
-        # active_segments_ranges, so the rhythm rows and the Normal Sinus
-        # Rhythm return markers below are exactly as without it.
-        if 'bundle branch block' in lbl.lower():
+        # Bundle branch block and the auto Artifact are parallel layers, not
+        # mutually-exclusive rhythms.  FD draws them alongside the rhythm:
+        # an Artifact layer can coexist with VT/AF/AV block/SVT, and a bundle
+        # branch block can coexist with sinus rhythm.  Keep bundle-branch
+        # rows, while Artifact remains a non-blocking quality layer without
+        # its own Event Timeline rows; neither range belongs in
+        # active_segments_ranges, so Artifact cannot hide rhythm segments.
+        lbl_lower = lbl.lower().strip()
+        is_layer_segment = (
+            'bundle branch block' in lbl_lower
+            or lbl_lower in {'artifact', 'artifact (x)'}
+        )
+        if is_layer_segment:
             if any(ms < e_t and s_t < me for ms, me in manual_segment_ranges):
                 continue
-            bundle_branch_block_ranges.append((s_t, e_t))
-            timeline_events.append({
-                'timestamp': s_t,
-                'sort_ts': s_t,
-                'label': f"Auto segment marked ({lbl})",
-                'event_type': lbl,
-                'source': 'Auto (Edited)' if seg.get('edited') else 'Auto'
-            })
-            if e_t > s_t + 0.1:
+            if 'bundle branch block' in lbl_lower:
+                bundle_branch_block_ranges.append((s_t, e_t))
                 timeline_events.append({
-                    'timestamp': e_t,
-                    'sort_ts': e_t,
-                    'label': f"Auto segment marked end ({lbl})",
+                    'timestamp': s_t,
+                    'sort_ts': s_t,
+                    'label': f"Auto segment marked ({lbl})",
                     'event_type': lbl,
                     'source': 'Auto (Edited)' if seg.get('edited') else 'Auto'
                 })
+                if e_t > s_t + 0.1:
+                    timeline_events.append({
+                        'timestamp': e_t,
+                        'sort_ts': e_t,
+                        'label': f"Auto segment marked end ({lbl})",
+                        'event_type': lbl,
+                        'source': 'Auto (Edited)' if seg.get('edited') else 'Auto'
+                    })
             continue
 
         # Check if inside manual segment (or a previously-processed auto
@@ -2275,17 +2282,21 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             print(f"[HolterReport] escape detection summary unavailable: {_escape_e}")
             _escape_summary = {}
         if _grid_beats_from_detector:
-            # As OVERVIEW / REPLAY count (recording_stats;
-            # lorenz_beats.beat_classes): every beat of a VT segment is a
-            # ventricular beat, of an SVT segment a supraventricular one; a
-            # beat under an Artifact label (X), an unreadable / Unidentified
-            # one (U) or a VFib wave is counted in none of the totals ('Q'
-            # here) -- so the VE / SVE totals, runs, the total beats and the
-            # hourly table all agree with them. The detector's own labels
-            # (and Full Disclosure) are unchanged; only this list is relabelled.
+            # Report count policy: the detector's confidently labelled V/S
+            # beats are retained even when an auto Artifact layer overlaps
+            # them.  Full Disclosure already shows those detector markings,
+            # and the VE/SVE hourly table must use the same beat source.  A
+            # normal beat under Artifact is still excluded, as are Q beats,
+            # Unidentified beats and VFib waves.  This keeps the Artifact
+            # quality layer separate from a detector-confirmed ectopic beat.
             from .lorenz_beats import beat_classes
             for _b, _c in zip(_grid_beats, beat_classes(_grid_beats, _grid_segments)):
-                if _c in ('V', 'S') and _b.get('label') in ('N', 'S', 'V'):
+                _raw_label = str(_b.get('label', '') or '')
+                if _raw_label in ('V', 'S') and _c == 'X':
+                    # Artifact is a parallel quality layer.  Do not erase a
+                    # V/S label that the ectopic detector itself produced.
+                    _b['label'] = _raw_label
+                elif _c in ('V', 'S') and _raw_label in ('N', 'S', 'V'):
                     _b['label'] = _c
                 elif _c in ('X', 'U', 'Other') and _b.get('label') != 'P':
                     _b['label'] = 'Q'
@@ -3663,12 +3674,11 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     arrhy_cell_center = ParagraphStyle('ArrhyCellCenter', parent=styles['Normal'],
                                        fontSize=8.5, leading=11, textColor=DARK, alignment=TA_CENTER)
 
-    # No Artifact / Unidentified row (_NOT_ARRHYTHMIA_LABELS, as page 1's
-    # "Arrhythmias detected" list); when they are all there is, the "No
-    # significant arrhythmias" line below. The EVENT TIMELINE (2B) still
-    # lists them.
+    # Artifact is a reportable signal-quality episode in this table, with its
+    # episode count and occurrence times.  Unidentified remains excluded.
+    # Artifact is intentionally not part of the Event Timeline (2B).
     arrhy_table_counts = {k: v for k, v in filtered_arrhy_counts.items()
-                          if str(k).strip().lower() not in _NOT_ARRHYTHMIA_LABELS}
+                          if str(k).strip().lower() != 'unidentified'}
 
     if arrhy_table_counts:
         arrhy_data = [[
