@@ -525,7 +525,13 @@ def measure_beats(reader, start_sec: float, end_sec: float) -> List[Dict[str, An
             continue
         prev_rr = (r - beats[k - 1]) * 1000.0 / fs if k > 0 else None
         next_rr = (beats[k + 1] - r) * 1000.0 / fs if k + 1 < len(beats) else None
-        beat = {'t': t, 'rr_ms': prev_rr, 'pr_ms': None, 'qrs_ms': None, 'qt_ms': None, 'p_present': False}
+        beat = {
+            't': t, 'rr_ms': prev_rr, 'pr_ms': None, 'qrs_ms': None,
+            'qt_ms': None, 'p_present': False,
+            'p_polarity': None, 'p_inverted_inferior_leads': 0,
+            'p_retrograde': False,
+            'p_morphology': None,
+        }
         m = None
         bounds = _global_qrs(leads, _quiet_qrs_leads(leads, qrs_idx, r, prev_rr, fs), r, fs)
 
@@ -554,6 +560,33 @@ def measure_beats(reader, start_sec: float, end_sec: float) -> List[Dict[str, An
         if bounds is not None:
             onset, offset = bounds
             beat['qrs_ms'] = (offset - onset) * 1000.0 / fs
+            if beat['p_present'] and m and m.get('p_peak') is not None:
+                p_idx = int(m['p_peak'])
+                base_lo = max(0, onset - int(0.020 * fs))
+                base_hi = max(base_lo + 1, onset - int(0.004 * fs))
+                if base_hi <= data.shape[1] and base_hi > base_lo:
+                    deltas = []
+                    for lead_name in ('II', 'III', 'aVF'):
+                        if lead_name not in lead_names or not (0 <= p_idx < leads.shape[1]):
+                            continue
+                        li = lead_names.index(lead_name)
+                        baseline = float(np.median(leads[li, base_lo:base_hi]))
+                        deltas.append(float(leads[li, p_idx]) - baseline)
+                    negative = sum(delta < 0.0 for delta in deltas)
+                    positive = sum(delta > 0.0 for delta in deltas)
+                    all_deltas = []
+                    for li in range(leads.shape[0]):
+                        baseline = float(np.median(leads[li, base_lo:base_hi]))
+                        all_deltas.append(float(leads[li, p_idx]) - baseline)
+                    scale = max((abs(v) for v in all_deltas), default=0.0)
+                    if scale > 1e-9:
+                        beat['p_morphology'] = [round(v / scale, 4) for v in all_deltas]
+                    beat['p_inverted_inferior_leads'] = int(negative)
+                    if negative >= 2:
+                        beat['p_polarity'] = 'inverted'
+                        beat['p_retrograde'] = bool(beat.get('pr_ms') is not None and beat['pr_ms'] < 120.0)
+                    elif positive >= 2:
+                        beat['p_polarity'] = 'upright'
             if next_rr is not None:
                 ends = [e for e in (_t_end(t_leads[i], onset, offset, r, next_rr, fs) for i in t_idx) if e is not None]
                 if ends:

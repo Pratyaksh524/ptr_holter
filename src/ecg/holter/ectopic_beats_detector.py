@@ -661,8 +661,11 @@ def pattern_beats(beats: Optional[List[Dict[str, Any]]], metrics_list=None) -> L
              'rr_ms': b.get('rr_ms'), 'fixed_label': True,
              **({'pace': b['pace']} if b.get('pace') else {}),
              **({'r_on_t': True} if b.get('r_on_t') else {}),
+             **({'junctional_premature': True} if b.get('junctional_premature') else {}),
+             **({'junctional_confidence': b['junctional_confidence']} if b.get('junctional_confidence') else {}),
              **({'escape_type': b['escape_type']} if b.get('escape_type') in
-                ('atrial', 'junctional', 'ventricular') else {})}
+                ('atrial', 'junctional', 'ventricular') else {}),
+             **({'escape_p_retrograde': True} if b.get('escape_p_retrograde') else {})}
             for b in beats or []]
 
 

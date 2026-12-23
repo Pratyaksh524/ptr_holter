@@ -50,6 +50,29 @@ def _p_measure(reader, t: float) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _p_shape_distance(candidate: Optional[Dict[str, Any]], reference: Optional[Dict[str, Any]]) -> Optional[float]:
+    """Distance between scale-normalised multi-lead P signatures."""
+    a = candidate.get('p_morphology') if candidate else None
+    b = reference.get('p_morphology') if reference else None
+    if not isinstance(a, list) or not isinstance(b, list) or len(a) != len(b) or not a:
+        return None
+    return sum((float(x) - float(y)) ** 2 for x, y in zip(a, b)) / len(a)
+
+
+def _sinus_p_reference(reader, beats, candidate_index: int, cache):
+    """Find a nearby non-ectopic beat to use as the sinus P template."""
+    for distance in range(1, 5):
+        for j in (candidate_index - distance, candidate_index + distance):
+            if j < 0 or j >= len(beats) or str(beats[j].get('label', 'N')) != 'N':
+                continue
+            if j not in cache:
+                cache[j] = _p_measure(reader, float(beats[j].get('timestamp', 0.0) or 0.0))
+            row = cache[j]
+            if row and row.get('p_present') and row.get('p_morphology'):
+                return row
+    return None
+
+
 def classify_escape_beats(reader, beats: List[Dict[str, Any]],
                           segments=None) -> List[Dict[str, Any]]:
     """Annotate readable delayed beats with ``escape_type``.
@@ -63,6 +86,7 @@ def classify_escape_beats(reader, beats: List[Dict[str, Any]],
     times = _times(beats)
     intervals = [(times[i] - times[i - 1]) * 1000.0 for i in range(1, len(times))]
     out = [dict(b) for b in beats]
+    p_cache = {}
     blocked = {'Q', 'P', 'V', 'S'}
     for i in range(1, len(out) - 1):
         b = out[i]
@@ -70,6 +94,8 @@ def classify_escape_beats(reader, beats: List[Dict[str, Any]],
         baseline = _local_baseline(intervals, i - 1)
         if not baseline:
             continue
+        p = None
+        retrograde = False
         # A narrow, early beat without a measurable P is a junctional
         # premature candidate.  It remains S/N for the legacy consumers; the
         # report gets a separate clinical count.
@@ -77,10 +103,20 @@ def classify_escape_beats(reader, beats: List[Dict[str, Any]],
                 float(b.get('qrs_ms') or 999.0) < WIDE_QRS_MS and
                 prev_rr < baseline * PREMATURE_RATIO):
             p = _p_measure(reader, times[i])
-            if p is not None and not p.get('p_present'):
+            retrograde = bool(p and p.get('p_retrograde'))
+            if p is not None and (not p.get('p_present') or retrograde):
                 b['junctional_premature'] = True
                 b['junctional_confidence'] = 'moderate'
-        if str(b.get('label', 'N')) in blocked:
+                b['junctional_p_retrograde'] = retrograde
+        # An S label remains a PAC only when an upright preceding P is
+        # actually measurable.  If P is absent/retrograde, let the junctional
+        # escape decision below classify the beat instead of blocking it.
+        if str(b.get('label', 'N')) == 'S' and p is None and prev_rr >= max(MIN_ESCAPE_PAUSE_MS, baseline * ESCAPE_RATIO):
+            p = _p_measure(reader, times[i])
+            retrograde = bool(p and p.get('p_retrograde'))
+        if str(b.get('label', 'N')) in blocked and not (
+                str(b.get('label', 'N')) == 'S' and p is not None and
+                (not p.get('p_present') or retrograde)):
             continue
         if prev_rr < max(MIN_ESCAPE_PAUSE_MS, baseline * ESCAPE_RATIO):
             continue
@@ -96,12 +132,20 @@ def classify_escape_beats(reader, beats: List[Dict[str, Any]],
         qrs = b.get('qrs_ms')
         if qrs is None:
             continue
-        p = _p_measure(reader, times[i])
+        if p is None:
+            p = _p_measure(reader, times[i])
         p_present = bool(p and p.get('p_present'))
         qrs_ms = float(qrs)
         if qrs_ms >= WIDE_QRS_MS:
             kind = 'ventricular'
-        elif p_present:
+        elif p_present and not bool(p and p.get('p_retrograde')):
+            reference = _sinus_p_reference(reader, out, i, p_cache)
+            distance = _p_shape_distance(p, reference)
+            morphology_different = distance is not None and distance > 0.08
+            b['escape_p_shape_distance'] = round(distance, 4) if distance is not None else None
+            b['escape_p_morphology_different'] = morphology_different
+            if not morphology_different:
+                continue
             kind = 'atrial'
         else:
             kind = 'junctional'
@@ -109,6 +153,7 @@ def classify_escape_beats(reader, beats: List[Dict[str, Any]],
         b['escape_pause_ms'] = round(prev_rr, 1)
         b['escape_qrs_ms'] = round(qrs_ms, 1)
         b['escape_p_present'] = p_present
+        b['escape_p_retrograde'] = bool(p and p.get('p_retrograde'))
         b['escape_confidence'] = 'moderate' if p is not None else 'low'
     return out
 

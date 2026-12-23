@@ -5836,6 +5836,8 @@ class HolterFullDisclosureDialog(QDialog):
                 escape_type = str(b.get('escape_type') or '').lower()
                 if escape_type in ('ventricular', 'atrial', 'junctional'):
                     code = {'ventricular': 'VE', 'atrial': 'AE', 'junctional': 'JE'}[escape_type]
+                elif b.get('junctional_premature'):
+                    code = 'JE'
                 elif code not in ('V', 'S'):
                     continue
                 t = float(b['timestamp'])
@@ -5928,6 +5930,29 @@ class HolterFullDisclosureDialog(QDialog):
             from .holter_summary_calc import get_template_beats_for_badges
             self._ectopic_badges = get_template_beats_for_badges(
                 pattern_beats(beats, getattr(self._engine, '_metrics', None)), [])
+            junctional_premature_times = {
+                round(float(b.get('timestamp', 0.0) or 0.0), 3)
+                for b in beats if b.get('junctional_premature')
+            }
+            self._ectopic_badges = [
+                b for b in self._ectopic_badges
+                if not (b.get('code') == 'S' and
+                        round(float(b.get('timestamp', 0.0) or 0.0), 3) in junctional_premature_times)
+            ]
+            for beat in beats:
+                escape_type = str(beat.get('escape_type') or '').lower()
+                if escape_type not in ('atrial', 'ventricular', 'junctional') and not beat.get('junctional_premature'):
+                    continue
+                t = float(beat.get('timestamp', 0.0) or 0.0)
+                if beat.get('junctional_premature'):
+                    code, name = 'JE', 'Junctional premature'
+                else:
+                    code = {'atrial': 'AE', 'ventricular': 'VE', 'junctional': 'JE'}[escape_type]
+                    name = {'atrial': 'Atrial escape', 'ventricular': 'Ventricular escape',
+                            'junctional': 'Junctional escape'}[escape_type]
+                self._ectopic_badges.append({'timestamp': t, 'code': code, 'name': name,
+                                             'color': '#FF9100' if code == 'JE' else '#FF66CC'})
+            self._ectopic_badges.sort(key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
             self._ectopic_badges_path = path
         return [b for b in self._ectopic_badges if start_sec <= float(b.get('timestamp', 0.0)) <= end_sec]
 
@@ -6156,7 +6181,7 @@ class HolterFullDisclosureDialog(QDialog):
                 badges = get_template_beats_for_badges(window_beats, [])
             at_second = sorted(
                 (b for b in badges or []
-                 if b.get('code') in ('V', 'S', 'AF', 'P')
+                 if b.get('code') in ('V', 'S', 'AF', 'P', 'VE', 'AE', 'JE')
                  and second_start <= float(b.get('timestamp', 0.0) or 0.0) < second_end),
                 key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
             # Paced beats: where the heart is being paced the label names

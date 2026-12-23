@@ -2597,13 +2597,19 @@ class HolterMainWindow(QDialog):
             # reload when it is done) -- the live labels until then.
             ectopic = self._ectopic_pattern_beats()
             badges = get_template_beats_for_badges(ectopic if ectopic is not None else all_beats, [])
+            junctional_premature_times = {
+                round(float(b.get('timestamp', 0.0) or 0.0), 3)
+                for b in (ectopic or []) if b.get('junctional_premature')
+            }
             for b in badges:
                 badge_name = b.get('name', '').strip()
                 if not badge_name:
                     continue
                 # Only the PVC / PAC events (single, couplet, run, bigeminy ...)
                 # and paced beats -- no other beat badge
-                if b.get('code') in ('V', 'S', 'P'):
+                if (b.get('code') in ('V', 'S', 'P') and not
+                        (b.get('code') == 'S' and
+                         round(float(b.get('timestamp', 0.0) or 0.0), 3) in junctional_premature_times)):
                     events.append({
                         'timestamp': float(b.get('timestamp', 0.0) or 0.0),
                         'label': badge_name,
@@ -2618,16 +2624,22 @@ class HolterMainWindow(QDialog):
             # changing the existing Overview/Replay/Template classifications.
             for beat in ectopic or []:
                 escape_type = str(beat.get('escape_type', '')).lower()
-                if escape_type not in ('atrial', 'ventricular'):
+                if escape_type not in ('atrial', 'ventricular', 'junctional') and not beat.get('junctional_premature'):
                     continue
                 t = float(beat.get('timestamp', 0.0) or 0.0)
-                name = 'Atrial Escape' if escape_type == 'atrial' else 'Ventricular Escape'
+                if beat.get('junctional_premature'):
+                    name, event_code = 'Junctional Premature', 'JE'
+                else:
+                    name = {'atrial': 'Atrial Escape', 'ventricular': 'Ventricular Escape',
+                            'junctional': 'Junctional Escape'}[escape_type]
+                    event_code = {'atrial': 'AE', 'ventricular': 'VE', 'junctional': 'JE'}[escape_type]
                 events.append({
                     'timestamp': t,
                     'label': name,
                     'source': 'analysis',
                     'confidence': 1.0,
-                    'beat_id': f'{escape_type}_escape_{t:.3f}',
+                    'beat_id': f'{event_code}_{t:.3f}',
+                    'event_code': event_code,
                     'template_label': name,
                     'time_str': _sec_to_hms(t),
                 })
