@@ -3016,10 +3016,6 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     story.append(Paragraph("HOLTER STATISTICS OVERVIEW", title_style))
     story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=3*mm))
 
-    overview_chart_path = _generate_hourly_hr_chart(session_dir, summary.get('hourly_hr', {}))
-    if overview_chart_path and os.path.exists(overview_chart_path):
-        story.append(Image(overview_chart_path, width=170*mm, height=44*mm))
-
     _snapshot_ve = locals().get('_ve_patterns', {'single': 0, 'couplet': 0, 'run': 0})
     _snapshot_sve = locals().get('_sve_patterns', {'single': 0, 'couplet': 0, 'run': 0})
     _snapshot_ve_total = int(locals().get('_ve_total', 0) or 0)
@@ -3085,8 +3081,6 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         ('PADDING', (0, 0), (-1, -1), 4),
         ('SPAN', (1, 3), (9, 3)),
     ]))
-    story.append(overview_table)
-
     # Detailed hourly statistics sheet. This mirrors the reference Holter
     # statistic layout: HR min/average/max plus VE/SVE breakdown and pauses.
     # Every hour's row comes from _new_hour_row, with every key the table
@@ -3184,6 +3178,50 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         for _pause_s, _pause_rr in _report_pause_list:
             _row = _hourly_stats.setdefault(int(_pause_s // 3600), _new_hour_row())
             _row['pauses'] += 1
+
+    # Graphical overview: all values are supplied by the existing Holter
+    # analysis pipeline.  This module only draws the reference-style figure;
+    # it does not create a second detector or a second HRV calculation.
+    try:
+        from .clinical_impressions import build_statistics_overview
+        from .hr_trend import calculate_hr_trend
+        from .panels.holter_hrv import hrv_tendency
+        from .lorenz_beats import lorenz_points
+
+        _overview_hr_trend = calculate_hr_trend(session_dir)
+        _overview_nn = None
+        _overview_hrv_trend = None
+        _overview_nn_periods = _nn_hrv_periods(session_dir)
+        if _overview_nn_periods is not None:
+            _overview_nn, _overview_t0, _overview_dur, _overview_periods = _overview_nn_periods
+            _overview_hrv_trend = hrv_tendency(_overview_nn, _overview_dur)
+
+        _overview_cells = _page1_events_cells(
+            session_dir,
+            beats=_grid_beats if locals().get('_grid_beats_from_detector') else [],
+            raw_beats=_ectopic_raw,
+            hr=_report_hr,
+            longest_rr=(_longest_rr_ms, _longest_rr_t),
+            longest_v=_longest_ve,
+            wallclock=_grid_wallclock,
+        )
+        _overview_points = lorenz_points(session_dir)
+        _overview_path = build_statistics_overview(
+            session_dir=session_dir,
+            hr_trend=_overview_hr_trend,
+            hrv_trend=_overview_hrv_trend,
+            hourly_stats=_hourly_stats,
+            event_cells=_overview_cells,
+            nn=_overview_nn,
+            lorenz_points=_overview_points,
+        )
+        if _overview_path and os.path.exists(_overview_path):
+            story.append(Image(_overview_path, width=180*mm, height=100*mm))
+    except Exception as _overview_e:
+        print(f"[HolterReport] Graphical statistics overview skipped: {_overview_e}")
+
+    # Keep the existing numerical overview table unchanged below the graph.
+    story.append(overview_table)
 
     _detail_rows = [[
         'Hourly\ntime', 'Beats',
