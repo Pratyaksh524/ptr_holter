@@ -372,12 +372,11 @@ def generate_holter_report_preview(session_dir: str,
 # (REPORT_SECTIONS_FILE) and both the PREVIEW and Generate Report / PRINT
 # build only the ticked sections (_generate_pdf_report).
 REPORT_SECTIONS = (
-    # before the Summary Page (the user, 2026-12-16): _findings_page_flowables
-    ('findings', 'Comprehensive ECG Summary',
-     "First page: the findings in words, from the Summary Page's numbers, and the doctor's "
-     "conclusion (typed below in EDIT PREVIEW)"),
     ('summary', 'Summary Page',
      'Recording summary, significant ECG events, clinical impression, sign-off'),
+    ('findings', 'Comprehensive ECG Summary',
+     "Findings in words from the Summary Page's numbers, and the doctor's "
+     "conclusion (typed below in EDIT PREVIEW)"),
     ('statistics', 'Holter Statistics Overview',
      'Hourly heart rate chart, VE / SVE overview and the hourly table'),
     ('st', 'ST Analysis', 'ST / T trends, ST event list, T wave and the ST / T conclusion'),
@@ -2981,11 +2980,8 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     # left over goes to the sign-off's signing row (up to 18 mm).
     story[_page1_body_start:] = [_page1_body_fit(story[_page1_body_start:], grow_last=(_sign_off, 18*mm))]
 
-    # The COMPREHENSIVE ECG SUMMARY page, before page 1 (the user,
-    # 2026-12-16, with a standard Holter's first page: "mujhe ek
-    # Comprehensive ecg summary page chaiye, comphrehensive holter ecg
-    # summary page se phele jisme ye findings ki summary aaye ... or niche
-    # conclusion aaye jo doctor likh sake"): page 1's heading box and
+    # The COMPREHENSIVE ECG SUMMARY page, after the Summary Page (the user,
+    # 2026-12-23): page 1's heading box and
     # patient details, the FINDINGS in words (_findings_sentences) from the
     # numbers worked out above for page 1 -- so the two pages never differ
     # -- and the doctor's Conclusion box (typed in EDIT PREVIEW,
@@ -3005,8 +3001,9 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         _findings_page = _findings_page_flowables(
             session_dir, patient_info, summary, _findings, load_report_conclusion(session_dir),
             h1_style, body_style, navy=NAVY, orange=ORANGE, dark=DARK, gray=GRAY, border=BORDER)
-        story[0:0] = _findings_page + [PageBreak(nextTemplate='First')]
-        _section_starts[:] = [('findings', 0), ('summary', len(_findings_page))]
+        story.append(PageBreak(nextTemplate='First'))
+        _section_starts.append(('findings', len(story)))
+        story.extend(_findings_page)
 
     # Start the detailed statistics and numerical summary on page 2 while
     # keeping the confirmation/signature block attached to page 1.
@@ -3967,6 +3964,32 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             if _ront_png:
                 story.append(Spacer(1, 2*mm))
                 story.append(Image(_ront_png, width=180*mm, height=46*mm))
+
+            # List every detector-marked R-on-T beat below the representative
+            # strip.  The rows come directly from the same R-on-T PVC beat
+            # records used for the count and the displayed strip; no separate
+            # event-detection logic is introduced for the report.
+            _ront_rows = [['Occurring Time', 'Beat']]
+            for _beat in sorted(_r_on_t_beats,
+                                key=lambda b: float(b.get('timestamp', 0.0) or 0.0)):
+                _ront_rows.append([
+                    _format_system_time(session_dir, float(_beat.get('timestamp', 0.0) or 0.0)),
+                    'R-on-T PVC',
+                ])
+            _ront_table = Table(_ront_rows, colWidths=[75*mm, 100*mm], repeatRows=1)
+            _ront_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), TEAL),
+                ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('FONTSIZE', (0, 0), (-1, -1), 8),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, LIGHT]),
+                ('GRID', (0, 0), (-1, -1), 0.5, BORDER),
+                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('PADDING', (0, 0), (-1, -1), 4),
+            ]))
+            story.append(Spacer(1, 3*mm))
+            story.append(_ront_table)
         except Exception as _ront_e:
             print(f"[HolterReport] R-on-T section skipped: {_ront_e}")
 

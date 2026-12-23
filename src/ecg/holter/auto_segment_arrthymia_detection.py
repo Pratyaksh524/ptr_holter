@@ -2167,6 +2167,147 @@ def _detect_arrhythmias_uncached(
         n_deciding = n_fib + votes.count('sinus')
         return n_deciding >= _BEAT_MIN_DECIDING and n_fib > 0.5 * n_deciding
 
+    def _regular_wide_run_is_paced_like(window_signals, r_peaks, fs_, qrs_metrics=None):
+        """Reject AFib for a sustained, regular, monomorphic broad rhythm.
+
+        Some simulator recordings contain paced-like wide complexes without a
+        visible pacing spike.  The spike-based paced-window gate therefore
+        cannot protect those windows.  A true AF ventricular response should
+        remain irregular; a long, regular wide run is handled here as an
+        organized ventricular rhythm instead.  This helper is deliberately
+        used only after the AF classifier has already voted for AFib.
+        """
+        peaks = [int(p) for p in r_peaks]
+        if len(peaks) < 6:
+            return False
+
+        signals = np.asarray(window_signals, dtype=float)
+        if signals.ndim == 1:
+            signals = signals[None, :]
+        measured_by_lead = [
+            [measure_beat(signals[row], p, fs_) for p in peaks]
+            for row in range(signals.shape[0])
+        ]
+        qrs_values_by_beat = []
+        for i in range(len(peaks)):
+            lead_qrs = [
+                float(beat['qrs_ms'])
+                for lead in measured_by_lead
+                for beat in [lead[i]]
+                if beat is not None and beat.get('qrs_ms') is not None
+            ]
+            # Median over leads prevents one low-amplitude lead from hiding
+            # a wide paced complex.  The whole-record Lead-II metric remains
+            # a fallback for workers where only partial metrics exist.
+            qrs_ms = float(np.median(lead_qrs)) if lead_qrs else None
+            if qrs_ms is None and qrs_metrics is not None and i < len(qrs_metrics):
+                metric = qrs_metrics[i]
+                qrs_ms = metric.get('qrs_ms') if metric is not None else None
+            qrs_values_by_beat.append(qrs_ms)
+        # The measurement can under-estimate a paced complex when its broad
+        # terminal portion is split by a second R-peak.  In this AF-only veto,
+        # 90 ms is the lower bound for a consistently broad/under-resolved
+        # complex; the repeated morphology and rate tests below are required
+        # as well.
+        wide = [bool(qrs_ms is not None and float(qrs_ms) >= 90.0)
+                for qrs_ms in qrs_values_by_beat]
+
+        # Find a contiguous run of wide beats.  A transition into pacing can
+        # contain a few narrow native beats; those must not dilute the stable
+        # wide run that follows them.
+        runs = []
+        run_start = None
+        for i, is_wide in enumerate(wide + [False]):
+            if is_wide and run_start is None:
+                run_start = i
+            elif not is_wide and run_start is not None:
+                runs.append((run_start, i - 1))
+                run_start = None
+
+        for start, end in runs:
+            run_peaks = np.asarray(peaks[start:end + 1], dtype=float)
+            if run_peaks.size < 5:
+                continue
+            run_rr = np.diff(run_peaks) * 1000.0 / float(fs_)
+            if run_rr.size < 4 or np.any(run_rr <= 0.0):
+                continue
+            rr_median = float(np.median(run_rr))
+            if rr_median <= 0.0:
+                continue
+            # Do not use this safeguard for a fast organized ventricular run;
+            # VT has its own classifier and this guard is only for the
+            # paced/junctional-rate false-AFib case.
+            rate = 60000.0 / rr_median
+            if rate > 120.0:
+                continue
+            rr_tol = max(30.0, 0.10 * rr_median)
+            rr_share = float(np.mean(np.abs(run_rr - rr_median) <= rr_tol))
+            if rr_share < 0.80:
+                continue
+
+            qrs_values = np.asarray([
+                float(qrs_values_by_beat[i])
+                for i in range(start, end + 1)
+                if qrs_values_by_beat[i] is not None
+            ], dtype=float)
+            if qrs_values.size < 5 or float(np.median(qrs_values)) < 90.0:
+                continue
+            if float(np.std(qrs_values)) > 30.0:
+                continue
+            return True
+        return False
+
+    def _repeated_short_long_cycle_is_organized(r_peaks, fs_):
+        """Detect repeated double-picks of one organized paced complex.
+
+        On some synthetic paced strips Pan-Tompkins sees the broad complex's
+        onset and main deflection as two peaks.  The resulting RR sequence is
+        short-long-short-long, while each short+long pair repeats the same
+        ventricular cycle.  That is organized ventricular activity, not AF.
+        """
+        peaks = np.asarray(r_peaks, dtype=float)
+        if peaks.size < 8:
+            return False
+        rr = np.diff(peaks) * 1000.0 / float(fs_)
+        if rr.size < 7:
+            return False
+        short = (rr >= 80.0) & (rr <= 200.0)
+        long = (rr >= 450.0) & (rr <= 1000.0)
+        pair_ok = short[:-1] & long[1:]
+        for start in range(pair_ok.size):
+            sums = []
+            i = start
+            while i < pair_ok.size and pair_ok[i]:
+                cycle_ms = float(rr[i] + rr[i + 1])
+                if sums:
+                    med_so_far = float(np.median(sums))
+                    if abs(cycle_ms - med_so_far) > max(40.0, 0.08 * med_so_far):
+                        break
+                sums.append(cycle_ms)
+                i += 2
+            if len(sums) < 3:
+                continue
+            med = float(np.median(sums))
+            if med > 0.0 and float(np.max(np.abs(np.asarray(sums) - med))) <= max(40.0, 0.08 * med):
+                return True
+        return False
+
+    _all_peak_seconds_for_metrics = np.asarray(all_r_peaks, dtype=float)
+
+    def _metrics_for_window_peaks(local_peaks, pad_start_, fs_):
+        """Map window-local peaks back to the existing whole-record metrics."""
+        if _all_peak_seconds_for_metrics.size == 0:
+            return [None] * len(local_peaks)
+        out = []
+        for p in local_peaks:
+            peak_sec = float(pad_start_) + float(p) / float(fs_)
+            k = int(np.argmin(np.abs(_all_peak_seconds_for_metrics - peak_sec)))
+            if abs(float(_all_peak_seconds_for_metrics[k]) - peak_sec) <= 0.10:
+                out.append(rate_beat_metrics[k])
+            else:
+                out.append(None)
+        return out
+
     # AFib's RR intervals are random: no interval repeats the one a few beats
     # before it. A window whose RR series repeats as a cycle (every RR within
     # _RR_CYCLE_TOL of the RR _RR_CYCLE_MAX_LAG or fewer beats earlier, on
@@ -3898,6 +4039,23 @@ def _detect_arrhythmias_uncached(
                                     if _rr_regular_without_ectopics(_dom, core_r_peaks, fs) \
                                             and not _dominant_beats_fibrillatory(_dom, padded_array, core_r_peaks, fs):
                                         atrial_label = None
+                                if atrial_label == 'Atrial Fibrillation' \
+                                        and _repeated_short_long_cycle_is_organized(core_r_peaks, fs):
+                                    atrial_label = None
+                                # A simulator may provide paced-like wide
+                                # complexes without a detectable pacing spike.
+                                # In that case the paced-window gate above is
+                                # false, but a sustained regular wide run is
+                                # still incompatible with an AF ventricular
+                                # response.  Keep this veto AF-only; no other
+                                # rhythm or artifact rule is changed.
+                                if atrial_label == 'Atrial Fibrillation' \
+                                        and _regular_wide_run_is_paced_like(
+                                            padded_array,
+                                            core_r_peaks,
+                                            fs,
+                                            _metrics_for_window_peaks(core_r_peaks, pad_start, fs)):
+                                    atrial_label = None
                                 # Flutter waves must be locked to the QRS on most
                                 # leads (_flutter_waves_locked), not artifact.
                                 if atrial_label == 'Atrial Flutter' \
@@ -8538,57 +8696,9 @@ def _detect_arrhythmias_uncached(
     except Exception as e:
         print(f"[Auto Arrhythmia Detect] Rhythm overlap guard error: {e}")
 
-    # VFib-specific artifact veto.  Mains/motion artifact is intentionally
-    # kept as a parallel Artifact layer for review, but a confirmed 50/60 Hz
-    # artifact must not also be reported as Ventricular Fibrillation.  This is
-    # deliberately limited to VFib; all other rhythm labels are unchanged.
-    try:
-        _vfib_artifact_spans = []
-        for _artifact in final_segments:
-            if _artifact.get('label') != 'Artifact':
-                continue
-            _artifact_kind = str(_artifact.get('artifact_kind', '')).strip().lower()
-            if _artifact_kind not in {'50 hz', '60 hz'}:
-                continue
-            _a0 = float(_artifact['start_sec'])
-            _a1 = float(_artifact['end_sec'])
-            if _a1 > _a0:
-                _vfib_artifact_spans.append((_a0, _a1))
-
-        if _vfib_artifact_spans:
-            _vfib_vetoed = []
-            for _segment in final_segments:
-                if _segment.get('label') != 'Ventricular Fibrillation':
-                    _vfib_vetoed.append(_segment)
-                    continue
-
-                _pieces = [(float(_segment['start_sec']), float(_segment['end_sec']))]
-                for _a0, _a1 in _vfib_artifact_spans:
-                    _remaining = []
-                    for _p0, _p1 in _pieces:
-                        if _a1 <= _p0 or _a0 >= _p1:
-                            _remaining.append((_p0, _p1))
-                            continue
-                        if _p0 < _a0:
-                            _remaining.append((_p0, min(_a0, _p1)))
-                        if _a1 < _p1:
-                            _remaining.append((max(_a1, _p0), _p1))
-                    _pieces = _remaining
-                    if not _pieces:
-                        break
-
-                for _p0, _p1 in _pieces:
-                    if _p1 - _p0 < _RHYTHM_OVERLAP_MIN_SEC:
-                        continue
-                    _piece = dict(_segment)
-                    _piece['start_sec'] = _p0
-                    _piece['end_sec'] = _p1
-                    _piece['start_time_str'], _piece['end_time_str'] = make_time_strs(_p0, _p1)
-                    _vfib_vetoed.append(_piece)
-
-            final_segments = sorted(_vfib_vetoed, key=lambda x: x['start_sec'])
-    except Exception as e:
-        print(f"[Auto Arrhythmia Detect] VFib artifact veto error: {e}")
+    # Artifact remains a parallel signal-quality layer.  It must not veto,
+    # split, or suppress any already-confirmed arrhythmia segment, including
+    # VFib.  Each arrhythmia rule makes its own waveform decision.
 
     # Internal VFib-only rescue marker is not part of the saved segment schema.
     for _segment in final_segments:
@@ -9507,8 +9617,13 @@ def _sinus_rate_segments(reader, fs, best_lead_idx, conduction_lead_idx, total_d
     in_brady = False
     brady_start_idx = None
 
-    # RRs around a PVC: as for the fast run above (_rr_bridged_over_ectopics).
-    _brady_run_rr = _rr_bridged_over_ectopics(brady_rr_ms, brady_beat_metrics, min)
+    # Sinus Bradycardia must use the actual consecutive ventricular RR series.
+    # Do not bridge a PVC's short coupling interval and following pause here:
+    # that can turn a mixed PVC/Q pattern (for example 652 ms + 848 ms) into
+    # an artificial 1500 ms sinus RR and incorrectly label the whole mixed
+    # rhythm as pure Sinus Bradycardia.  The Tachycardia bridge above remains
+    # unchanged; this guard is intentionally limited to the brady rule.
+    _brady_run_rr = brady_rr_ms
     for i, rr in enumerate(_brady_run_rr):
         next_rr = _brady_run_rr[i + 1] if i + 1 < len(_brady_run_rr) else None
         is_slow = (
