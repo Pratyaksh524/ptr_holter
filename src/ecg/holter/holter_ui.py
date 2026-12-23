@@ -2611,6 +2611,26 @@ class HolterMainWindow(QDialog):
                         'confidence': 1.0,
                         'time_str': _sec_to_hms(float(b.get('timestamp', 0.0) or 0.0)),
                     })
+
+            # Escape beats are deliberately separate from PVC/PAC badges.
+            # They retain the detector beat time and are added only to the
+            # PAC/PVC event lists so a doctor can review them there without
+            # changing the existing Overview/Replay/Template classifications.
+            for beat in ectopic or []:
+                escape_type = str(beat.get('escape_type', '')).lower()
+                if escape_type not in ('atrial', 'ventricular'):
+                    continue
+                t = float(beat.get('timestamp', 0.0) or 0.0)
+                name = 'Atrial Escape' if escape_type == 'atrial' else 'Ventricular Escape'
+                events.append({
+                    'timestamp': t,
+                    'label': name,
+                    'source': 'analysis',
+                    'confidence': 1.0,
+                    'beat_id': f'{escape_type}_escape_{t:.3f}',
+                    'template_label': name,
+                    'time_str': _sec_to_hms(t),
+                })
         except Exception as e:
             print(f"[HolterUI] Error generating badge events: {e}")
 
