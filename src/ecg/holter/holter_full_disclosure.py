@@ -42,7 +42,8 @@ try:
                         TOOL_RULER, TOOL_CALIPER, TOOL_MAGNIFY, TOOL_SELECT)
     from .holter_ui import ECGStripCanvas, MagnifierOverlay
     from .panels.holter_widgets import (apply_artifact_wiggle_from_recording, apply_lead_artifact_marks,
-                                        LeadArtifactMarks, StableBeatTimes, display_filter_block)
+                                        LeadArtifactMarks, StableBeatTimes, display_filter_block,
+                                        AUTO_ARTIFACT_COLOR)
     from .auto_segment_edits import (LABEL_GROUPS, LABEL_COLORS, apply_auto_segments_with_edits,
                                      apply_edits_to_segments, edited_segments_for, load_edits,
                                      save_edits, set_label)
@@ -51,10 +52,31 @@ except ImportError:
                                    TOOL_RULER, TOOL_CALIPER, TOOL_MAGNIFY, TOOL_SELECT)
     from ecg.holter.holter_ui import ECGStripCanvas, MagnifierOverlay
     from ecg.holter.panels.holter_widgets import (apply_artifact_wiggle_from_recording, apply_lead_artifact_marks,
-                                                  LeadArtifactMarks, StableBeatTimes, display_filter_block)
+                                                  LeadArtifactMarks, StableBeatTimes, display_filter_block,
+                                                  AUTO_ARTIFACT_COLOR)
     from ecg.holter.auto_segment_edits import (LABEL_GROUPS, LABEL_COLORS, apply_auto_segments_with_edits,
                                                apply_edits_to_segments, edited_segments_for, load_edits,
                                                save_edits, set_label)
+
+# The artifact colour: grey, the auto Artifact segment's (#A0A0A0,
+# auto_segment_arrthymia_detection), for the manual Artifact (X) marking
+# (MANUAL_LABEL_COLORS) and the automatic per-lead electrode artifact /
+# mains wiggle colouring and its "A" on lead I (2026-12-18, E86, the user:
+# "artifact vale color ko grey hi kr do same as auto segment marking ka
+# grey color"); was orange #F4A460. holter_widgets.AUTO_ARTIFACT_COLOR
+# (read when the strips are painted) is set here and not in holter_widgets:
+# that file is part of the Full Disclosure beats cache's code fingerprint,
+# and any change there marks every recording "Not analyzed". Only Full
+# Disclosure puts artifact marks on the strips (apply_lead_artifact_marks,
+# apply_artifact_wiggle_from_recording), so this covers every place they
+# are drawn.
+ARTIFACT_COLOR = "#A0A0A0"
+try:
+    from .panels import holter_widgets as _holter_widgets
+except ImportError:
+    from ecg.holter.panels import holter_widgets as _holter_widgets
+_holter_widgets.AUTO_ARTIFACT_COLOR = ARTIFACT_COLOR
+AUTO_ARTIFACT_COLOR = ARTIFACT_COLOR
 
 try:
     from utils.settings_manager import SettingsManager
@@ -1001,9 +1023,10 @@ class LeadOverviewStrip(QWidget):
 
 # The labels a doctor can give a manually marked segment, grouped as the
 # right-click menu shows them (_show_segment_context_menu) and as the
-# label's own arrow menu lists them (_show_relabel_menu). The stored label
-# is "<sub label>(<first letter of the group>)", e.g. "2nd Deg AV Block
-# T2(C)"; the letter picks the colour (MANUAL_LABEL_COLORS).
+# label's own arrow menu lists them (_show_relabel_menu), Artifact (X)
+# (MANUAL_ARTIFACT_LABEL) under them. The stored label is "<sub
+# label>(<first letter of the group>)", e.g. "2nd Deg AV Block T2(C)";
+# the letter picks the colour (MANUAL_LABEL_COLORS).
 MANUAL_SEGMENT_LABELS = {
     "Supraventricular": [
         "Atrial Fibrillation 1",
@@ -1075,14 +1098,42 @@ MANUAL_SEGMENT_LABELS = {
         "Torsade de Pointe"
     ]
 }
+# The colour of a manual marking, by the letter of its group (the "C" of
+# "1st Deg AV Block(C)"): a Segment's (the segment menu, the label's arrow
+# menu, the manual_segments.json load in __init__) and, with the legacy
+# Normal N, a Parallel single / multiple beat marking's
+# (PARALLEL_LABEL_COLORS). Conduction is the blue Artifact had before
+# 2026-12-17 (the user: "Conduction vale ka color blue vala rakh do ...
+# kyuki orange humne ab artifact k liye rakha hai" -- Parallel; the same
+# day for Segment: "usme bhi color conduction ka blue vala and artifact ka
+# orange"); was orange #FFA500, next to the artifact orange. Artifact (X)
+# is grey since 2026-12-18 (E86, ARTIFACT_COLOR).
 MANUAL_LABEL_COLORS = {
     "S": "#00FFFF",      # Supraventricular - Cyan
     "P": "#FF00FF",      # Premature - Magenta
     "V": "#FF3333",      # Ventricular - Red
-    "C": "#FFA500",      # Conduction - Orange
+    "C": "#0000FF",      # Conduction - Blue
     "T": "#9932CC",      # TV Paced - Dark Orchid (Purple)
     "A": "#FFFF00",      # ACLS - Yellow
+    "X": AUTO_ARTIFACT_COLOR,      # Artifact (X) - grey, the auto Artifact's (ARTIFACT_COLOR, E86)
 }
+
+# The Artifact (X) marking, right under ACLS in the Parallel single /
+# multiple beat menu (_show_beat_context_menu; 2026-12-17, the user) and in
+# the Segment menu (_show_segment_context_menu, and the manual segment
+# label's arrow menu, _show_relabel_menu; the same day, the user: "segment
+# me bhi daal do ye option"). Its letter X takes the colour of the
+# automatic artifact marking (AUTO_ARTIFACT_COLOR, the grey of the "A"
+# and of the per-lead marks since 2026-12-18, E86; was orange).
+MANUAL_ARTIFACT_LABEL = "Artifact (X)"
+
+# The colour of a Parallel single / multiple beat marking, by its letter:
+# the one map for marking, saving, drawing and restoring (_label_beat,
+# _save_manual_beats, _update_canvases, the manual_beats.json load in
+# __init__) and for the report's Full Disclosure pages
+# (report_generator). The Segment colours and the legacy Normal N.
+PARALLEL_LABEL_COLORS = dict(MANUAL_LABEL_COLORS,
+                             N="#00FF00")      # Normal - Green (legacy)
 
 
 class SegmentOverlay(QWidget):
@@ -1457,6 +1508,18 @@ class HolterFullDisclosureDialog(QDialog):
                 import json
                 with open(manual_beats_path, 'r') as f:
                     m_beats = json.load(f)
+                # A Parallel marking's colour is its letter's
+                # (PARALLEL_LABEL_COLORS); the colour saved with it is a
+                # copy, so one saved before a colour change takes the new
+                # one here -- a Conduction marking saved orange (#FFA500)
+                # before 2026-12-17 comes back blue. Both restores below
+                # (engine beats, _pending_manual_beats) read these, and the
+                # next save writes it to the file.
+                import re
+                for mb in m_beats:
+                    letter = re.search(r'\(([A-Z])\)$', str(mb.get('label', '')))
+                    if letter and letter.group(1) in PARALLEL_LABEL_COLORS:
+                        mb['color'] = PARALLEL_LABEL_COLORS[letter.group(1)]
                 if hasattr(self._engine, '_metrics') and self._engine._metrics:
                     for mb in m_beats:
                         ts = float(mb.get('timestamp', 0.0))
@@ -1511,6 +1574,20 @@ class HolterFullDisclosureDialog(QDialog):
             if os.path.exists(manual_segments_path):
                 with open(manual_segments_path, 'r') as f:
                     segments_data = json.load(f)
+                # A segment's colour is its letter's (MANUAL_LABEL_COLORS),
+                # as a Parallel marking's is above; the colour saved with it
+                # is a copy, so one saved before a colour change takes the
+                # new one here -- a Conduction segment saved orange
+                # (#FFA500) before 2026-12-17 comes back blue. Only this
+                # dialog reads a segment's colour; the file keeps the old
+                # copy until a save that writes the whole list
+                # (_persist_segment_annotations: a label change, Undo).
+                import re
+                for seg in segments_data:
+                    letter = (re.search(r'\(([A-Z])\)$', str(seg.get('label', '')))
+                              if isinstance(seg, dict) else None)
+                    if letter and letter.group(1) in MANUAL_LABEL_COLORS:
+                        seg['color'] = MANUAL_LABEL_COLORS[letter.group(1)]
                 self._segment_annotations = segments_data
                 print(f"[Full Disclosure] Loaded {len(segments_data)} segment annotations on startup.")
                 print(f"[Full Disclosure] Segment data: {segments_data}")
@@ -3547,7 +3624,8 @@ class HolterFullDisclosureDialog(QDialog):
         """)
 
         # Labels and colours: MANUAL_SEGMENT_LABELS / MANUAL_LABEL_COLORS
-        # (module level; the label's arrow menu uses the same).
+        # (module level; the label's arrow menu uses the same), and
+        # Artifact (X) under them.
         arrhythmia_structure = MANUAL_SEGMENT_LABELS
         main_label_colors = MANUAL_LABEL_COLORS
 
@@ -3567,6 +3645,20 @@ class HolterFullDisclosureDialog(QDialog):
                 act = QAction(formatted_label, self)
                 act.triggered.connect(lambda checked, full_label=formatted_label, col=color: self._label_segment(full_label, col))
                 submenu.addAction(act)
+
+        # Artifact (X), right under ACLS as in the Parallel menu
+        # (2026-12-17, the user: "segment me bhi daal do ye option"): a
+        # segment like the ones above -- saved to manual_segments.json, a
+        # box over the stretch -- in the automatic artifact marking's
+        # orange. The report leaves it out of page 1's "Arrhythmias
+        # detected" and the ARRHYTHMIA SUMMARY rows, as the Parallel one
+        # (report_generator._NOT_ARRHYTHMIA_LABELS); the beats under it
+        # keep their own class (Total, HR, HRV).
+        artifact_color = main_label_colors["X"]
+        artifact_action = QAction(MANUAL_ARTIFACT_LABEL, self)
+        artifact_action.triggered.connect(
+            lambda checked, col=artifact_color: self._label_segment(MANUAL_ARTIFACT_LABEL, col))
+        menu.addAction(artifact_action)
 
         menu.exec_(global_pos)
 
@@ -3699,7 +3791,8 @@ class HolterFullDisclosureDialog(QDialog):
         grouped as in clinical reports (LABEL_GROUPS), each with the colour
         it is drawn in, the current one ticked. Manual segment: the same
         groups and labels the right-click marking menu offers
-        (MANUAL_SEGMENT_LABELS), as submenus, the current one ticked.
+        (MANUAL_SEGMENT_LABELS), as submenus, and Artifact (X) under them,
+        the current one ticked.
         "Delete segment" below either."""
         from PyQt5.QtWidgets import QMenu, QWidgetAction
         menu = QMenu(self)
@@ -3726,6 +3819,12 @@ class HolterFullDisclosureDialog(QDialog):
                     act = sub.addAction(self._color_dot_icon(color), text)
                     act.triggered.connect(lambda _checked=False, new=label, col=color:
                                           self._relabel_manual_segment(seg, new, col))
+            art_color = MANUAL_LABEL_COLORS["X"]
+            art_text = (f"{MANUAL_ARTIFACT_LABEL}   \u2713" if MANUAL_ARTIFACT_LABEL == current
+                        else MANUAL_ARTIFACT_LABEL)
+            art_act = menu.addAction(self._color_dot_icon(art_color), art_text)
+            art_act.triggered.connect(lambda _checked=False:
+                                      self._relabel_manual_segment(seg, MANUAL_ARTIFACT_LABEL, art_color))
             menu.addSeparator()
             del_act = menu.addAction("Delete segment")
             del_act.triggered.connect(lambda: self._delete_manual_segment(seg))
@@ -4107,7 +4206,7 @@ class HolterFullDisclosureDialog(QDialog):
             "Supraventricular": "#00FFFF",  # Cyan
             "Premature": "#FF00FF",         # Magenta
             "Ventricular": "#FF3333",       # Red
-            "Conduction": "#FFA500",        # Orange
+            "Conduction": "#0000FF",        # Blue (PARALLEL_LABEL_COLORS)
             "TV Paced": "#9932CC",          # Dark Orchid (Purple)
             "ACLS": "#FFFF00"               # Yellow
         }
@@ -4127,6 +4226,18 @@ class HolterFullDisclosureDialog(QDialog):
                 action = QAction(formatted_label, self)
                 action.triggered.connect(lambda checked, full_label=formatted_label, x=click_x: self._label_beat(x, full_label))
                 submenu.addAction(action)
+
+        # Artifact (X), right under ACLS (2026-12-17, the user: "ACL's k
+        # niche Artifact (X) krke manual marking ka option dedo ... color
+        # auto marking m jo hoti h vahi rhkna"): marks the clicked /
+        # selected beats (Parallel single) or every beat between the two
+        # lines (Parallel multiple) through _label_beat, as the labels
+        # above do, in the automatic artifact marking's colour. A marking
+        # like those: saved to manual_beats.json, the beats' own class
+        # (Total, HR, HRV) is not changed.
+        artifact_action = QAction(MANUAL_ARTIFACT_LABEL, self)
+        artifact_action.triggered.connect(lambda checked, x=click_x: self._label_beat(x, MANUAL_ARTIFACT_LABEL))
+        menu.addAction(artifact_action)
         
         menu.addSeparator()
         
@@ -4199,17 +4310,8 @@ class HolterFullDisclosureDialog(QDialog):
             # Fallback: use first letter if no parentheses found
             label = full_label[0] if full_label else "N"
         
-        # Define color mapping for main label first letters
-        label_colors = {
-            "S": "#00FFFF",      # Supraventricular - Cyan
-            "P": "#FF00FF",      # Premature - Magenta
-            "V": "#FF3333",      # Ventricular - Red
-            "C": "#FFA500",      # Conduction - Orange
-            "T": "#9932CC",      # TV Paced - Dark Orchid (Purple)
-            "A": "#FFFF00",      # ACLS - Yellow
-            "N": "#00FF00",      # Normal - Green (legacy)
-            "X": "#0000FF",      # Artifact - Blue (legacy)
-        }
+        # Colour by the letter of the label's group
+        label_colors = PARALLEL_LABEL_COLORS
         
         # Parallel multi mode: label all beats between two vertical lines
         if self._selection_mode == 'parallel_multi' and self._multi_line1_x is not None and self._multi_line2_x is not None:
@@ -4270,7 +4372,7 @@ class HolterFullDisclosureDialog(QDialog):
                             structured_event = {
                                 'timestamp': start_ts,
                                 'end_timestamp': end_ts,
-                                'label': label,  # Use short code (S, V, AF, P, C, T, A) for waveform coloring
+                                'label': label,  # Use short code (S, V, AF, P, C, T, A, X) for waveform coloring
                                 'label_full': full_label,  # Store full label for reporting
                                 'color': label_colors.get(label, "#FFFF00"),
                                 'event_type': label,
@@ -4557,16 +4659,7 @@ class HolterFullDisclosureDialog(QDialog):
             
             # Collect all beats from engine._metrics and lead_i_canvas
             all_beats = []
-            label_colors_map = {
-                "S": "#00FFFF",      # Supraventricular - Cyan
-                "P": "#FF00FF",      # Premature - Magenta
-                "V": "#FF3333",      # Ventricular - Red
-                "C": "#FFA500",      # Conduction - Orange
-                "T": "#9932CC",      # TV Paced - Dark Orchid (Purple)
-                "A": "#FFFF00",      # ACLS - Yellow
-                "N": "#00FF00",      # Normal - Green (legacy)
-                "X": "#0000FF",      # Artifact - Blue (legacy)
-            }
+            label_colors_map = PARALLEL_LABEL_COLORS      # by the label's letter
             
             seen = set()
             
@@ -4640,222 +4733,32 @@ class HolterFullDisclosureDialog(QDialog):
             print(f"[Full Disclosure] Could not save manual beats: {e}")
     
     def _delete_beat_at_position(self, click_x: int):
-        """Delete the beat at the clicked position."""
+        """Delete the beat at the clicked position (Parallel single), or, in
+        Parallel multiple, the marking under the right-click: a Parallel
+        multiple marking (_delete_multi_marking_at), else a beat marked on
+        its own (_delete_lone_marked_beat_at)."""
         self._snapshot_state('delete_beat')
-        
-        # Parallel multi mode: delete all beats between two vertical lines (if they exist)
-        # OR delete all manually marked beats in the current window (after dialog reopens)
+
+        # Parallel multiple: only the marking the right-click is on
+        # (2026-12-17, the user: "jis marking pe right click ho wahi hate").
+        # Was: the stretch between the two yellow lines, wherever the click
+        # was -- a left click with the hand moving a pixel leaves two lines
+        # there, so the marking under the right-click stayed (E66) -- and
+        # with fewer than two lines every Parallel multiple marking starting
+        # in the strip on screen.
+        # A beat marked on its own in Parallel multiple (one left click or
+        # none, then the label: _label_beat marks the one beat as Parallel
+        # single does, no batch) is such a marking too (2026-12-17, the
+        # user: "only one beat pr mark krega ... right click se delete
+        # krega ... delete vo color vala kyu nhi ho rhaa"; E73).
         if self._selection_mode == 'parallel_multi':
-            # Try to use existing line positions if they're set
-            if self._multi_line1_x is not None and self._multi_line2_x is not None:
-                # Lines are currently visible - use them
-                line1_x = self._multi_line1_x
-                line2_x = self._multi_line2_x
-                start_x = min(line1_x, line2_x)
-                end_x = max(line1_x, line2_x)
-                
-                # Get reference canvas (Lead I)
-                ref_canvas = None
-                for canvas in self._canvases:
-                    if canvas.lead_name == 'I':
-                        ref_canvas = canvas
-                        break
-                
-                if ref_canvas:
-                    from PyQt5.QtCore import QPoint
-                    w = ref_canvas.width()
-                    if w > 0:
-                        start_x_local = ref_canvas.mapFrom(self._canvas_frame, QPoint(start_x, 0)).x()
-                        end_x_local = ref_canvas.mapFrom(self._canvas_frame, QPoint(end_x, 0)).x()
-                        start_x_local = max(0, min(w, start_x_local))
-                        end_x_local = max(0, min(w, end_x_local))
-                        
-                        # Convert to timestamps
-                        start_sec = ref_canvas._start_sec
-                        data_len = len(ref_canvas._data) if hasattr(ref_canvas, '_data') else 0
-                        if data_len > 0:
-                            end_sec = start_sec + data_len / ref_canvas._fs
-                            start_ts = start_sec + (start_x_local / w) * (end_sec - start_sec)
-                            end_ts = start_sec + (end_x_local / w) * (end_sec - start_sec)
-                            
-                            # Delete all beats in this range for all leads
-                            snap_tolerance_sec = 0.15
-                            deleted_timestamps = set()
-                            deleted_batch_ids = set()
-                            
-                            print(f"[Full Disclosure] START DELETE: time range {start_ts:.3f}s to {end_ts:.3f}s")
-                            
-                            for canvas in self._canvases:
-                                if hasattr(canvas, '_beat_annotations') and canvas._beat_annotations:
-                                    print(f"[Full Disclosure] {canvas.lead_name}: {len(canvas._beat_annotations)} beats before delete")
-                                    
-                                    # Collect kept beats and track deleted timestamps
-                                    # For parallel multi delete: delete beats with matching batch_id OR is_manual in range
-                                    kept_beats = []
-                                    for b in canvas._beat_annotations:
-                                        ts = b.get('timestamp', 0.0)
-                                        is_manual = b.get('is_manual', False)
-                                        batch_id = b.get('batch_id')
-                                        lbl = b.get('label', 'N')
-                                        
-                                        # Delete if within range AND (manually marked OR has batch_id from parallel marking)
-                                        should_delete = start_ts <= ts <= end_ts and (is_manual or batch_id is not None)
-                                        
-                                        if should_delete:
-                                            deleted_timestamps.add(ts)
-                                            if batch_id is not None:
-                                                deleted_batch_ids.add(batch_id)
-                                            print(f"[Full Disclosure] DELETE {canvas.lead_name}: beat at {ts:.3f}s label={lbl} is_manual={is_manual} batch_id={batch_id}")
-                                        else:
-                                            kept_beats.append(b)
-                                    
-                                    canvas._beat_annotations[:] = kept_beats
-                                    print(f"[Full Disclosure] {canvas.lead_name}: {len(canvas._beat_annotations)} beats after delete")
-                                    canvas.update()
-                            
-                            # CRITICAL FIX: Also remove deleted beats from _pending_manual_beats
-                            # Otherwise _update_canvases will restore them from the pending list
-                            if hasattr(self, '_pending_manual_beats') and self._pending_manual_beats:
-                                self._pending_manual_beats[:] = [
-                                    mb for mb in self._pending_manual_beats
-                                    if not any(abs(mb.get('timestamp', 0.0) - t_ts) < snap_tolerance_sec for t_ts in deleted_timestamps)
-                                ]
-                                print(f"[Full Disclosure] Removed {len(deleted_timestamps)} deleted beats from pending manual beats")
-                            
-                            # CRITICAL FIX #2: Also remove deleted beats from self._engine._metrics
-                            # Otherwise _beats_in_window will return them from the cached beat list
-                            if hasattr(self._engine, '_metrics') and self._engine._metrics:
-                                for m in self._engine._metrics:
-                                    if 'all_beats' in m:
-                                        m['all_beats'][:] = [
-                                            b for b in m['all_beats']
-                                            if not any(abs(b.get('timestamp', 0.0) - t_ts) < snap_tolerance_sec for t_ts in deleted_timestamps)
-                                        ]
-                                print(f"[Full Disclosure] Removed {len(deleted_timestamps)} deleted beats from engine metrics")
-                            
-                            # Mark beat index dirty so it rebuilds from updated metrics
-                            self._beat_index_dirty = True
-                            
-                            # Also remove manual structured events in this range (auto-detected badges protected)
-                            if hasattr(self._engine, '_structured_events'):
-                                self._engine._structured_events[:] = [
-                                    ev for ev in self._engine._structured_events
-                                    if not (
-                                        ev.get('timestamp', 0) < end_ts and 
-                                        ev.get('end_timestamp', ev.get('timestamp', 0)) > start_ts and
-                                        (ev.get('is_manual', False) or ev.get('source') in ['manual', 'manual_parallel_multi', 'restored_parallel_multi'])
-                                    )
-                                ]
-                                self._event_index_dirty = True
-                                print(f"[Full Disclosure] Removed manual structured events overlapping with range {start_ts:.3f}s to {end_ts:.3f}s")
-                            
-                            print(f"[Full Disclosure] Deleted all beats between {start_ts:.3f}s and {end_ts:.3f}s")
-                            
-                            # CRITICAL FIX: Save deletions to file BEFORE refreshing UI
-                            # Otherwise _update_canvases will reload the old beats from the JSON file
-                            self._save_manual_beats()
-                            
-                            # Now refresh UI after deletions are saved
-                            self._update_canvases(self._current_start)
-                            
-                            # Clear vertical lines
-                            self._multi_line1_x = None
-                            self._multi_line2_x = None
-                            if hasattr(self, '_vertical_line_overlay'):
-                                self._vertical_line_overlay.clear_line()
-                            return
-            else:
-                # Lines are not currently visible (dialog was reopened)
-                # In this case, delete all manually marked beats in the current window
-                # by finding beats marked with the batch_id or marking_mode from parallel_multi
-                print("[Full Disclosure] Parallel multi mode delete: lines not visible, clearing manually marked beats in current window")
-                
-                ref_canvas = None
-                for canvas in self._canvases:
-                    if canvas.lead_name == 'I':
-                        ref_canvas = canvas
-                        break
-                
-                if ref_canvas and hasattr(ref_canvas, '_start_sec') and hasattr(ref_canvas, '_data') and hasattr(ref_canvas, '_fs'):
-                    start_sec = ref_canvas._start_sec
-                    data_len = len(ref_canvas._data) if hasattr(ref_canvas, '_data') else 0
-                    if data_len > 0:
-                        end_sec = start_sec + data_len / ref_canvas._fs
-                        
-                        # Delete all manually marked beats in current window
-                        deleted_timestamps = set()
-                        
-                        for canvas in self._canvases:
-                            if hasattr(canvas, '_beat_annotations') and canvas._beat_annotations:
-                                # Find all manually marked beats (marked with is_manual=True)
-                                beats_to_delete = []
-                                for beat in canvas._beat_annotations:
-                                    ts = float(beat.get('timestamp', 0.0))
-                                    is_manual = beat.get('is_manual', False)
-                                    marking_mode = beat.get('marking_mode', '')
-                                    
-                                    # Delete if:
-                                    # 1. It's in the current visible window
-                                    # 2. It was manually marked (is_manual=True)
-                                    # 3. It was marked with parallel_multi mode (has batch_id or marking_mode)
-                                    if (start_sec <= ts <= end_sec and is_manual and 
-                                        (beat.get('batch_id') is not None or marking_mode == 'parallel_multi')):
-                                        beats_to_delete.append(ts)
-                                        deleted_timestamps.add(ts)
-                                
-                                # Remove marked beats
-                                snap_tolerance_sec = 0.15
-                                canvas._beat_annotations[:] = [
-                                    b for b in canvas._beat_annotations 
-                                    if not any(abs(b['timestamp'] - t_ts) < snap_tolerance_sec for t_ts in beats_to_delete)
-                                ]
-                                canvas.update()
-                        
-                        # CRITICAL FIX: Also remove deleted beats from _pending_manual_beats
-                        if hasattr(self, '_pending_manual_beats') and self._pending_manual_beats:
-                            self._pending_manual_beats[:] = [
-                                mb for mb in self._pending_manual_beats
-                                if not any(abs(mb.get('timestamp', 0.0) - t_ts) < 0.15 for t_ts in deleted_timestamps)
-                            ]
-                            print(f"[Full Disclosure] Removed {len(deleted_timestamps)} deleted beats from pending manual beats")
-                        
-                        # CRITICAL FIX #2: Also remove deleted beats from self._engine._metrics
-                        # Otherwise _beats_in_window will return them from the cached beat list
-                        if hasattr(self._engine, '_metrics') and self._engine._metrics:
-                            for m in self._engine._metrics:
-                                if 'all_beats' in m:
-                                    m['all_beats'][:] = [
-                                        b for b in m['all_beats']
-                                        if not any(abs(b.get('timestamp', 0.0) - t_ts) < 0.15 for t_ts in deleted_timestamps)
-                                    ]
-                            print(f"[Full Disclosure] Removed {len(deleted_timestamps)} deleted beats from engine metrics")
-                        
-                        # Mark beat index dirty so it rebuilds from updated metrics
-                        self._beat_index_dirty = True
-                        
-                        # Also remove corresponding manual structured events (auto-detected badges protected)
-                        if hasattr(self._engine, '_structured_events') and self._engine._structured_events:
-                            # Remove ONLY manual structured events in this range
-                            self._engine._structured_events[:] = [
-                                ev for ev in self._engine._structured_events
-                                if not (
-                                    ev.get('timestamp', 0) >= start_sec and 
-                                    ev.get('timestamp', 0) <= end_sec and
-                                    (ev.get('is_manual', False) or ev.get('source') in ['manual', 'manual_parallel_multi', 'restored_parallel_multi'])
-                                )
-                            ]
-                            self._event_index_dirty = True
-                            print(f"[Full Disclosure] Removed manual structured events in window {start_sec:.3f}s to {end_sec:.3f}s")
-                        
-                        print(f"[Full Disclosure] Deleted manually marked beats in window {start_sec:.3f}s to {end_sec:.3f}s")
-                        
-                        # CRITICAL FIX: Save BEFORE refreshing UI (same as first delete path)
-                        self._save_manual_beats()
-                        
-                        # Now refresh UI after deletions are saved
-                        if hasattr(self._engine, '_structured_events'):
-                            self._update_canvases(self._current_start)
-                        return
+            if not (self._delete_multi_marking_at(click_x)
+                    or self._delete_lone_marked_beat_at(click_x)):
+                # nothing deleted -> nothing for Undo to take back
+                self._undo_stack.pop()
+                if hasattr(self, 'btn_undo'):
+                    self.btn_undo.setEnabled(bool(self._undo_stack))
+            return
         
         # Original single beat deletion logic
         for canvas in self._canvases:
@@ -4937,6 +4840,148 @@ class HolterFullDisclosureDialog(QDialog):
                                 
         # Persist the deletion to disk
         self._save_manual_beats()
+
+    def _lead_i_click_sec(self, click_x: int):
+        """The recording time (s) at canvas-frame x `click_x`, read on Lead
+        I's strip; None when it has no data on screen."""
+        from PyQt5.QtCore import QPoint
+        ref = next((c for c in self._canvases if c.lead_name == 'I'), None)
+        data = getattr(ref, '_data', None)
+        if ref is None or data is None or len(data) == 0 or ref.width() <= 0:
+            return None
+        w = ref.width()
+        local_x = max(0, min(w, ref.mapFrom(self._canvas_frame, QPoint(int(click_x), 0)).x()))
+        return ref._start_sec + (local_x / float(w)) * (len(data) / ref._fs)
+
+    # A right-click this close (s) to a Parallel multiple marking's span is
+    # on it: half the width of the QRS a marking colours (+/- 60 ms in
+    # ECGStripCanvas), so a marking with its span on one beat is hit too.
+    _MARKING_HIT_SEC = 0.06
+
+    def _delete_multi_marking_at(self, click_x: int) -> bool:
+        """Delete the one Parallel multiple marking under click_x (Delete in
+        the right-click menu, Parallel multiple; E66): its structured event
+        and its beats -- the ones carrying its batch_id -- from the strips,
+        the engine and manual_beats.json. Where markings overlap, the one
+        marked last (largest batch_id): its label is the one the beats
+        there carry, and a marking made later inside an older one is
+        picked over it.
+        Nothing else: no other marking, not the yellow lines; nothing at
+        all when no marking is under the click. True when one was
+        deleted."""
+        click_ts = self._lead_i_click_sec(click_x)
+        if click_ts is None:
+            return False
+
+        marking_sources = ('manual_parallel_multi', 'restored_parallel_multi')
+        events = getattr(self._engine, '_structured_events', None) or []
+        hits = []
+        for ev in events:
+            if ev.get('source') not in marking_sources:
+                continue
+            s = float(ev.get('timestamp', 0.0) or 0.0)
+            e = float(ev.get('end_timestamp', s) or s)
+            s, e = min(s, e), max(s, e)
+            if s - self._MARKING_HIT_SEC <= click_ts <= e + self._MARKING_HIT_SEC:
+                hits.append(ev)
+        if not hits:
+            print(f"[Full Disclosure] Delete: no Parallel multiple marking at {click_ts:.3f}s -- nothing deleted")
+            return False
+        # the one marked last; a marking from before batch_ids counts as
+        # older than any with one
+        target = max(hits, key=lambda ev: ev.get('batch_id') or -1)
+        batch_id = target.get('batch_id')
+        beat_ts = [float(t) for t in (target.get('beat_timestamps') or [])]
+
+        def in_marking(b):
+            # its beats carry its batch_id; a beat marked again later
+            # carries the newer marking's and stays
+            if batch_id is not None:
+                return b.get('batch_id') == batch_id
+            return (b.get('is_manual', False) and
+                    any(abs(float(b.get('timestamp', 0.0)) - t) < 0.02 for t in beat_ts))
+
+        events[:] = [ev for ev in events
+                     if not (ev is target or (batch_id is not None and ev.get('source') in marking_sources
+                                              and ev.get('batch_id') == batch_id))]
+        for c in self._canvases:
+            if getattr(c, '_beat_annotations', None):
+                c._beat_annotations[:] = [b for b in c._beat_annotations if not in_marking(b)]
+            c.update()
+        for m in (getattr(self._engine, '_metrics', None) or []):
+            if 'all_beats' in m:
+                m['all_beats'][:] = [b for b in m['all_beats'] if not in_marking(b)]
+        if getattr(self, '_pending_manual_beats', None):
+            self._pending_manual_beats[:] = [mb for mb in self._pending_manual_beats if not in_marking(mb)]
+        self._beat_index_dirty = True
+        self._event_index_dirty = True
+        print(f"[Full Disclosure] Deleted Parallel multiple marking '{target.get('label_full', target.get('label'))}' "
+              f"{float(target.get('timestamp', 0.0)):.3f}-{float(target.get('end_timestamp', 0.0)):.3f}s")
+        # saved before the redraw, which reads the beats back
+        self._save_manual_beats()
+        self._update_canvases(self._current_start)
+        return True
+
+    # A right-click this close (s) to a beat marked on its own is on it: the
+    # 150 ms _label_beat snapped the marking to its beat with (Parallel
+    # single's Delete snaps with it too).
+    _LONE_MARK_HIT_SEC = 0.15
+
+    def _delete_lone_marked_beat_at(self, click_x: int) -> bool:
+        """Delete, in Parallel multiple, the beat marked on its own nearest
+        the right-click (within _LONE_MARK_HIT_SEC; E73): a manual beat
+        that is not part of a Parallel multiple marking (no batch_id) --
+        marked in Parallel multiple with fewer than two lines (one left
+        click, or none: _label_beat then marks the one beat as Parallel
+        single does) or in Parallel single. Taken out of the strips, the
+        engine and manual_beats.json as Parallel single's Delete takes a
+        beat out. One beat only; a beat that is not marked is never taken.
+        True when one was deleted."""
+        click_ts = self._lead_i_click_sec(click_x)
+        if click_ts is None:
+            return False
+
+        def lone(b):
+            return bool(b.get('is_manual', False)) and b.get('batch_id') is None
+
+        def ts(b):
+            return float(b.get('timestamp', 0.0) or 0.0)
+
+        engine_lists = [m['all_beats'] for m in (getattr(self._engine, '_metrics', None) or [])
+                        if m.get('all_beats')]
+        strip_lists = [c._beat_annotations for c in self._canvases if getattr(c, '_beat_annotations', None)]
+        near = [ts(b) for beats in engine_lists + strip_lists for b in beats
+                if lone(b) and abs(ts(b) - click_ts) <= self._LONE_MARK_HIT_SEC]
+        if not near:
+            print(f"[Full Disclosure] Delete: no marked beat at {click_ts:.3f}s -- nothing deleted")
+            return False
+        target = min(near, key=lambda t: abs(t - click_ts))
+
+        def drop_nearest(lists):
+            # the one marked beat of this store nearest the target (a store
+            # may hold it at a slightly different time, within the snap)
+            found = [(beats, i) for beats in lists for i, b in enumerate(beats)
+                     if lone(b) and abs(ts(b) - target) <= self._LONE_MARK_HIT_SEC]
+            if found:
+                beats, i = min(found, key=lambda bi: abs(ts(bi[0][bi[1]]) - target))
+                label = beats[i].get('label')
+                del beats[i]
+                return label
+            return None
+
+        label = drop_nearest(engine_lists)
+        for c in self._canvases:
+            if getattr(c, '_beat_annotations', None):
+                label = drop_nearest([c._beat_annotations]) or label
+            c.update()
+        if getattr(self, '_pending_manual_beats', None):
+            drop_nearest([self._pending_manual_beats])
+        self._beat_index_dirty = True
+        print(f"[Full Disclosure] Deleted the beat marked '{label}' at {target:.3f}s")
+        # saved before the redraw, which reads the beats back
+        self._save_manual_beats()
+        self._update_canvases(self._current_start)
+        return True
 
     def _rebuild_beat_index(self):
         """Merge all_beats across every engine metric into one timestamp-sorted
@@ -5116,10 +5161,24 @@ class HolterFullDisclosureDialog(QDialog):
         # holter_widgets.py is in the Full Disclosure beats cache
         # fingerprint, and a change there marks every recording
         # "Not analyzed".
+        #
+        # A Parallel multiple Artifact (X) marking with beats is not handed
+        # to the strip either: the strip colours an 'X' region over its
+        # whole span (as Asystole), while its beats -- in every strip's beat
+        # annotations with the marking's colour -- are coloured QRS +/- 60
+        # ms by the strip's manual beat pass, as every other beat marking
+        # (2026-12-17, the user: "artifact vale marking m bhi parallel
+        # single or multi marking pe sirf QRS beats hi mark honi chaiye
+        # jaise baaki k liye hota hai"). Its event stays in the engine
+        # (Delete, restore, Undo use it). One with no beats keeps the
+        # whole-span fallback, as every other marking.
+        marking_sources = ('manual_parallel_multi', 'restored_parallel_multi')
         kept = []
         for e in combined:
             beats = e.get('beat_timestamps')
             if beats and not any(start_sec <= float(t) <= end_sec for t in beats):
+                continue
+            if beats and e.get('label') == 'X' and e.get('source') in marking_sources:
                 continue
             kept.append(e)
         return kept
@@ -5719,7 +5778,8 @@ class HolterFullDisclosureDialog(QDialog):
         ectopic detector's V beats, QRS + T (same spans as the red marks),
         or [] while it has not run."""
         try:
-            return [(a, b) for a, b, t, code in (self._ectopic_mark_spans() or []) if code == 'V']
+            return [(a, b) for a, b, t, code in (self._ectopic_mark_spans() or [])
+                    if code in ('V', 'VE')]
         except Exception:
             return []
 
@@ -5773,7 +5833,10 @@ class HolterFullDisclosureDialog(QDialog):
             spans = []
             for k, b in enumerate(beats):
                 code = b.get('label')
-                if code not in ('V', 'S'):
+                escape_type = str(b.get('escape_type') or '').lower()
+                if escape_type in ('ventricular', 'atrial', 'junctional'):
+                    code = {'ventricular': 'VE', 'atrial': 'AE', 'junctional': 'JE'}[escape_type]
+                elif code not in ('V', 'S'):
                     continue
                 t = float(b['timestamp'])
                 half = (float(b['qrs_ms']) if b.get('qrs_ms') else 100.0) / 2000.0
@@ -6245,18 +6308,9 @@ class HolterFullDisclosureDialog(QDialog):
         # Get beat annotations for this window
         beat_annotations = []
         # Define color mapping for beat types
-        label_colors = {
-            "N": "#00FF00",      # Normal - Green
-            "S": "#00FFFF",      # Supraventricular - Cyan
-            "P": "#FF00FF",      # Premature - Magenta
-            "V": "#FF3333",      # Ventricular - Red
-            "C": "#FFA500",      # Conduction - Orange
-            "T": "#9932CC",      # TV Paced - Purple
-            "A": "#FFFF00",      # ACLS - Yellow
-            "X": "#0000FF",      # Artifact - Blue
-            "AF": "#FFA500",     # Atrial Fibrillation - Orange (legacy)
-            "Other": "#FFFF00"   # Other - Yellow (legacy)
-        }
+        label_colors = dict(PARALLEL_LABEL_COLORS,
+                            AF="#FFA500",      # Atrial Fibrillation - Orange (legacy)
+                            Other="#FFFF00")   # Other - Yellow (legacy)
         
         try:
             # Windowed lookup via cached sorted index (bisect) instead of
@@ -6283,17 +6337,8 @@ class HolterFullDisclosureDialog(QDialog):
         
         # Restore manual beats to canvas annotations if pending (on first load)
         if hasattr(self, '_pending_manual_beats') and self._pending_manual_beats:
-            # Define color mapping for label codes (same as in _label_beat)
-            beat_label_colors = {
-                "S": "#00FFFF",      # Supraventricular - Cyan
-                "P": "#FF00FF",      # Premature - Magenta
-                "V": "#FF3333",      # Ventricular - Red
-                "C": "#FFA500",      # Conduction - Orange
-                "T": "#9932CC",      # TV Paced - Dark Orchid (Purple)
-                "A": "#FFFF00",      # ACLS - Yellow
-                "N": "#00FF00",      # Normal - Green (legacy)
-                "X": "#0000FF",      # Artifact - Blue (legacy)
-            }
+            # Colour by the label's letter (as _label_beat)
+            beat_label_colors = PARALLEL_LABEL_COLORS
             
             for c in self._canvases:
                 if not hasattr(c, '_beat_annotations') or c._beat_annotations is None:
@@ -6353,17 +6398,8 @@ class HolterFullDisclosureDialog(QDialog):
             # Otherwise _update_canvases will re-apply them on every refresh, causing deleted beats to reappear!
             self._pending_manual_beats = []
             
-            # Define color mapping for all label codes (matching canvas rendering)
-            beat_label_colors = {
-                "S": "#00FFFF",      # Supraventricular - Cyan
-                "P": "#FF00FF",      # Premature - Magenta
-                "V": "#FF3333",      # Ventricular - Red
-                "C": "#FFA500",      # Conduction - Orange
-                "T": "#9932CC",      # TV Paced - Dark Orchid (Purple)
-                "A": "#FFFF00",      # ACLS - Yellow
-                "N": "#00FF00",      # Normal - Green (legacy)
-                "X": "#0000FF",      # Artifact - Blue (legacy)
-            }
+            # Colour by the label's letter (matching canvas rendering)
+            beat_label_colors = PARALLEL_LABEL_COLORS
             
             # Create structured events from batch groups
             for batch_id, beats in batch_groups.items():
@@ -7074,7 +7110,6 @@ class HolterToolHandlers:
         # Get current time and position
         start_time = datetime.now()
         current_sec = 0.0
-        hr = 0.0
         
         engine = getattr(parent, '_replay_engine', None) or getattr(parent, '_engine', None)
         if engine:
@@ -7089,20 +7124,32 @@ class HolterToolHandlers:
             except Exception:
                 pass
         
-        # Get current HR from status if available
-        if hasattr(parent, '_current_bpm'):
-            hr = parent._current_bpm
-        
-        # Open dialog
-        dialog = AddEventDialog(parent, start_time=start_time, current_sec=current_sec, hr=hr)
+        # Open dialog (no HR: the popup's HR box went 2026-12-17, E81 -- it
+        # was never filled in, `_current_bpm` was set nowhere)
+        dialog = AddEventDialog(parent, start_time=start_time, current_sec=current_sec)
         dialog.event_added.connect(lambda data: HolterToolHandlers._on_event_added(parent, data))
-        dialog.exec_()
+        # Its strip as a dashed box on Full Disclosure from the moment it
+        # opens, moved by << / >> / a new start time or Print Len., gone
+        # when it closes; "Add Event" leaves the saved strip with its label
+        # (2026-12-17, the user; report_strips.ReportStripController.
+        # set_preview). The screen is not moved when it opens.
+        controller = getattr(parent, '_report_strips', None)
+        if controller is not None:
+            dialog.strip_changed.connect(controller.set_preview)
+            controller.set_preview(dialog.strip_data(), follow=False)
+        try:
+            dialog.exec_()
+        finally:
+            if controller is not None:
+                controller.set_preview(None)
     
     @staticmethod
     def _on_event_added(parent, event_data: dict):
         """Handle event data from Add Event dialog. "Add Event" saves a report
         strip (report_strips.py: report_strips.json in the recording folder,
-        dashed box in Full Disclosure, Undo); was kept in memory only."""
+        dashed box in Full Disclosure, Undo); was kept in memory only.
+        "Instant print" / "Export as pdf" add it the same way, then print it /
+        write it to a PDF (2026-12-17, E80)."""
         print(f"[Add Event] Event added: {event_data}")
 
         # Add event to parent's event list
@@ -7114,12 +7161,13 @@ class HolterToolHandlers:
         # Handle different actions
         action = event_data.get('action', 'add_event')
 
-        if action == 'instant_print':
-            # TODO: Implement instant print
-            print("[Add Event] Instant print triggered")
-        elif action == 'export_pdf':
-            # TODO: Implement PDF export
-            print("[Add Event] PDF export triggered")
+        if action in ('instant_print', 'export_pdf'):
+            # the strip added as with "Add Event", then printed / written to a
+            # PDF (2026-12-17, E80; were TODO: nothing happened and the strip
+            # was not saved) -- report_strips.ReportStripController.output_from_dialog
+            controller = getattr(parent, '_report_strips', None)
+            if controller is not None:
+                controller.output_from_dialog(event_data, action)
         elif action == 'add_event':
             print(f"[Add Event] Event added at timestamp {event_data['timestamp']}")
             controller = getattr(parent, '_report_strips', None)

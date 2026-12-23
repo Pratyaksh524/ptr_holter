@@ -2167,6 +2167,147 @@ def _detect_arrhythmias_uncached(
         n_deciding = n_fib + votes.count('sinus')
         return n_deciding >= _BEAT_MIN_DECIDING and n_fib > 0.5 * n_deciding
 
+    def _regular_wide_run_is_paced_like(window_signals, r_peaks, fs_, qrs_metrics=None):
+        """Reject AFib for a sustained, regular, monomorphic broad rhythm.
+
+        Some simulator recordings contain paced-like wide complexes without a
+        visible pacing spike.  The spike-based paced-window gate therefore
+        cannot protect those windows.  A true AF ventricular response should
+        remain irregular; a long, regular wide run is handled here as an
+        organized ventricular rhythm instead.  This helper is deliberately
+        used only after the AF classifier has already voted for AFib.
+        """
+        peaks = [int(p) for p in r_peaks]
+        if len(peaks) < 6:
+            return False
+
+        signals = np.asarray(window_signals, dtype=float)
+        if signals.ndim == 1:
+            signals = signals[None, :]
+        measured_by_lead = [
+            [measure_beat(signals[row], p, fs_) for p in peaks]
+            for row in range(signals.shape[0])
+        ]
+        qrs_values_by_beat = []
+        for i in range(len(peaks)):
+            lead_qrs = [
+                float(beat['qrs_ms'])
+                for lead in measured_by_lead
+                for beat in [lead[i]]
+                if beat is not None and beat.get('qrs_ms') is not None
+            ]
+            # Median over leads prevents one low-amplitude lead from hiding
+            # a wide paced complex.  The whole-record Lead-II metric remains
+            # a fallback for workers where only partial metrics exist.
+            qrs_ms = float(np.median(lead_qrs)) if lead_qrs else None
+            if qrs_ms is None and qrs_metrics is not None and i < len(qrs_metrics):
+                metric = qrs_metrics[i]
+                qrs_ms = metric.get('qrs_ms') if metric is not None else None
+            qrs_values_by_beat.append(qrs_ms)
+        # The measurement can under-estimate a paced complex when its broad
+        # terminal portion is split by a second R-peak.  In this AF-only veto,
+        # 90 ms is the lower bound for a consistently broad/under-resolved
+        # complex; the repeated morphology and rate tests below are required
+        # as well.
+        wide = [bool(qrs_ms is not None and float(qrs_ms) >= 90.0)
+                for qrs_ms in qrs_values_by_beat]
+
+        # Find a contiguous run of wide beats.  A transition into pacing can
+        # contain a few narrow native beats; those must not dilute the stable
+        # wide run that follows them.
+        runs = []
+        run_start = None
+        for i, is_wide in enumerate(wide + [False]):
+            if is_wide and run_start is None:
+                run_start = i
+            elif not is_wide and run_start is not None:
+                runs.append((run_start, i - 1))
+                run_start = None
+
+        for start, end in runs:
+            run_peaks = np.asarray(peaks[start:end + 1], dtype=float)
+            if run_peaks.size < 5:
+                continue
+            run_rr = np.diff(run_peaks) * 1000.0 / float(fs_)
+            if run_rr.size < 4 or np.any(run_rr <= 0.0):
+                continue
+            rr_median = float(np.median(run_rr))
+            if rr_median <= 0.0:
+                continue
+            # Do not use this safeguard for a fast organized ventricular run;
+            # VT has its own classifier and this guard is only for the
+            # paced/junctional-rate false-AFib case.
+            rate = 60000.0 / rr_median
+            if rate > 120.0:
+                continue
+            rr_tol = max(30.0, 0.10 * rr_median)
+            rr_share = float(np.mean(np.abs(run_rr - rr_median) <= rr_tol))
+            if rr_share < 0.80:
+                continue
+
+            qrs_values = np.asarray([
+                float(qrs_values_by_beat[i])
+                for i in range(start, end + 1)
+                if qrs_values_by_beat[i] is not None
+            ], dtype=float)
+            if qrs_values.size < 5 or float(np.median(qrs_values)) < 90.0:
+                continue
+            if float(np.std(qrs_values)) > 30.0:
+                continue
+            return True
+        return False
+
+    def _repeated_short_long_cycle_is_organized(r_peaks, fs_):
+        """Detect repeated double-picks of one organized paced complex.
+
+        On some synthetic paced strips Pan-Tompkins sees the broad complex's
+        onset and main deflection as two peaks.  The resulting RR sequence is
+        short-long-short-long, while each short+long pair repeats the same
+        ventricular cycle.  That is organized ventricular activity, not AF.
+        """
+        peaks = np.asarray(r_peaks, dtype=float)
+        if peaks.size < 8:
+            return False
+        rr = np.diff(peaks) * 1000.0 / float(fs_)
+        if rr.size < 7:
+            return False
+        short = (rr >= 80.0) & (rr <= 200.0)
+        long = (rr >= 450.0) & (rr <= 1000.0)
+        pair_ok = short[:-1] & long[1:]
+        for start in range(pair_ok.size):
+            sums = []
+            i = start
+            while i < pair_ok.size and pair_ok[i]:
+                cycle_ms = float(rr[i] + rr[i + 1])
+                if sums:
+                    med_so_far = float(np.median(sums))
+                    if abs(cycle_ms - med_so_far) > max(40.0, 0.08 * med_so_far):
+                        break
+                sums.append(cycle_ms)
+                i += 2
+            if len(sums) < 3:
+                continue
+            med = float(np.median(sums))
+            if med > 0.0 and float(np.max(np.abs(np.asarray(sums) - med))) <= max(40.0, 0.08 * med):
+                return True
+        return False
+
+    _all_peak_seconds_for_metrics = np.asarray(all_r_peaks, dtype=float)
+
+    def _metrics_for_window_peaks(local_peaks, pad_start_, fs_):
+        """Map window-local peaks back to the existing whole-record metrics."""
+        if _all_peak_seconds_for_metrics.size == 0:
+            return [None] * len(local_peaks)
+        out = []
+        for p in local_peaks:
+            peak_sec = float(pad_start_) + float(p) / float(fs_)
+            k = int(np.argmin(np.abs(_all_peak_seconds_for_metrics - peak_sec)))
+            if abs(float(_all_peak_seconds_for_metrics[k]) - peak_sec) <= 0.10:
+                out.append(rate_beat_metrics[k])
+            else:
+                out.append(None)
+        return out
+
     # AFib's RR intervals are random: no interval repeats the one a few beats
     # before it. A window whose RR series repeats as a cycle (every RR within
     # _RR_CYCLE_TOL of the RR _RR_CYCLE_MAX_LAG or fewer beats earlier, on
@@ -2274,6 +2415,69 @@ def _detect_arrhythmias_uncached(
             if _vfib_piece_fibrillating(filtered, start, piece, fs_):
                 return True
         return False
+
+    def _vfib_noisy_simulator_candidate(core_array, fs_):
+        """VFib-only rescue for a noisy synthetic/simulator window.
+
+        The ordinary SQI gate is intentionally kept for every other rhythm.
+        A synthetic VFib waveform can, however, fail that generic gate after
+        mains/motion noise is added even though its cleaned waveform remains
+        fibrillatory on several leads.  This check uses only a VFib-specific
+        copy: both mains frequencies are notched, the signal is limited to
+        the VFib analysis band, and a relaxed VF-like vote is required on at
+        least three independent leads across most of the window.  It does
+        not create a VT, AF, AV-block, BBB, brady or tachy label.
+        """
+        try:
+            if core_array is None or core_array.ndim != 2 or core_array.shape[1] < int(4.0 * fs_):
+                return False
+            lead_indices = [lead_names.index(name) for name in ('I', 'II', 'V1', 'V3', 'V5')
+                            if name in lead_names]
+            lead_indices = [i for i in lead_indices if i < core_array.shape[0]]
+            if len(lead_indices) < 3:
+                return False
+
+            filtered = [_vfib_filtered(np.asarray(core_array[i], dtype=float), fs_)
+                        for i in lead_indices]
+            piece = int(2.0 * fs_)
+            step = int(1.0 * fs_)
+            votes = 0
+            total = 0
+            for start in range(0, core_array.shape[1] - piece + 1, step):
+                lead_hits = 0
+                for signal in filtered:
+                    y = np.asarray(signal[start:start + piece], dtype=float)
+                    y = y - float(np.median(y))
+                    ptp = float(np.ptp(y))
+                    if ptp <= 0:
+                        continue
+                    # The ordinary VFib waveform test is deliberately strict
+                    # for clean data.  This noisy-simulator path allows the
+                    # motion-contaminated flat-share/slope margin, but keeps
+                    # its frequency and irregularity requirements.
+                    flat_share = float(np.mean(np.abs(y) < 0.10 * ptp))
+                    slope_ratio = float(np.max(np.abs(np.diff(y))) * fs_ / ptp)
+                    spec = np.abs(np.fft.rfft(y * np.hanning(y.size))) ** 2
+                    freqs = np.fft.rfftfreq(y.size, 1.0 / float(fs_))
+                    total_power = float(spec[(freqs >= 1.0) & (freqs <= 30.0)].sum())
+                    vf_power = float(spec[(freqs >= 2.5) & (freqs <= 7.0)].sum())
+                    if total_power <= 0:
+                        continue
+                    ac = np.correlate(y, y, 'full')[y.size - 1:]
+                    if ac.size == 0 or ac[0] <= 0:
+                        continue
+                    ac = ac / ac[0]
+                    irregularity = float(np.max(ac[int(0.12 * fs_):int(0.5 * fs_)]))
+                    if (flat_share < 0.55 and slope_ratio < 70.0
+                            and vf_power / total_power >= 0.60
+                            and irregularity < 0.80):
+                        lead_hits += 1
+                total += 1
+                if lead_hits >= 3:
+                    votes += 1
+            return total >= 2 and votes >= max(2, int(np.ceil(0.60 * total)))
+        except Exception:
+            return False
 
     # The rhythm under the noise: beats found on >= 2 of leads I, V1, V6
     # within 100 ms (pqrst_measure._beat_samples -- noise picked up on one
@@ -3653,9 +3857,10 @@ def _detect_arrhythmias_uncached(
                     _pa, _pb = np.searchsorted(_paced_spike_times, [current_time, window_end])
                     window_is_paced = int(_pb - _pa) >= _PACED_WINDOW_MIN_SPIKES
 
-                if not window_is_noisy and not window_is_paced and best_lead_idx < padded_array.shape[0]:
+                if not window_is_paced and best_lead_idx < padded_array.shape[0]:
                     padded_signal = np.asarray(padded_array[best_lead_idx], dtype=float)
                     if len(padded_signal) > 50:
+                        vfib_noisy_exception = False
                         # Union R-peaks detected across the top few
                         # candidate leads (not just best_lead_idx alone --
                         # see peak_detection_lead_indices above), merging
@@ -3704,17 +3909,20 @@ def _detect_arrhythmias_uncached(
                         # Bundle branch block: its own layer, judged on every
                         # (non-noisy) window before the rhythm chain below. Its
                         # only effect on that chain is the VFib veto there.
-                        try:
-                            window_votes = []
-                            bundle_branch_block_result = _classify_bundle_branch_block_window(
-                                padded_array, core_r_peaks, padded_signal, fs, votes_out=window_votes)
-                            for vote_peak, vote_right, vote_left in window_votes:
-                                bundle_branch_block_beat_votes.setdefault(
-                                    round(float(pad_start + vote_peak / fs), 2), []
-                                ).append((bool(vote_right), bool(vote_left)))
-                        except Exception as e:
+                        if not window_is_noisy:
+                            try:
+                                window_votes = []
+                                bundle_branch_block_result = _classify_bundle_branch_block_window(
+                                    padded_array, core_r_peaks, padded_signal, fs, votes_out=window_votes)
+                                for vote_peak, vote_right, vote_left in window_votes:
+                                    bundle_branch_block_beat_votes.setdefault(
+                                        round(float(pad_start + vote_peak / fs), 2), []
+                                    ).append((bool(vote_right), bool(vote_left)))
+                            except Exception as e:
+                                bundle_branch_block_result = None
+                                print(f"[Auto Arrhythmia Detect] Bundle Branch Block window error {current_time:.1f}s: {e}")
+                        else:
                             bundle_branch_block_result = None
-                            print(f"[Auto Arrhythmia Detect] Bundle Branch Block window error {current_time:.1f}s: {e}")
                         # The VT and VFib rules measure beats on the strip's
                         # own filtering (50 + 60 Hz notch, 0.5 Hz DFT high-
                         # pass), not the raw samples: mains ripple and
@@ -3728,7 +3936,7 @@ def _detect_arrhythmias_uncached(
                         # below, all on vfib_core_r_peaks); None = no such
                         # beats here, the chain below runs as it always did.
                         vfib_without_shape_beats = None
-                        if [int(p) for p in vfib_core_r_peaks] != [int(p) for p in core_r_peaks]:
+                        if not window_is_noisy and [int(p) for p in vfib_core_r_peaks] != [int(p) for p in core_r_peaks]:
                             vfib_without_shape_beats = bool(
                                 not _is_ventricular_tachycardia_window(rule_signal, vfib_core_r_peaks, fs)
                                 and _is_vfib_window(rule_signal, vfib_core_r_peaks, fs)
@@ -3740,7 +3948,7 @@ def _detect_arrhythmias_uncached(
                         # Resolve the organized-wide-complex overlap first:
                         # the same unresolved QRS flag can otherwise make a
                         # regular monomorphic VT window look like VFib.
-                        if not vfib_without_shape_beats and _is_ventricular_tachycardia_window(rule_signal, core_r_peaks, fs):
+                        if not window_is_noisy and not vfib_without_shape_beats and _is_ventricular_tachycardia_window(rule_signal, core_r_peaks, fs):
                             # Burnt orange distinguishes organized VT from
                             # VFib red and Supraventricular Tachycardia orange.
                             target_morph = ('Ventricular Tachycardia', '#E67E22')
@@ -3761,7 +3969,7 @@ def _detect_arrhythmias_uncached(
                         # stretch (_vfib_has_fibrillating_piece), and no
                         # regular beat train runs under it on >= 2 leads
                         # (_vfib_regular_train_under -- noise on a steady rhythm).
-                        elif (vfib_without_shape_beats if vfib_without_shape_beats is not None else (
+                        elif not window_is_noisy and (vfib_without_shape_beats if vfib_without_shape_beats is not None else (
                                 _is_vfib_window(rule_signal, core_r_peaks, fs)
                                 and bundle_branch_block_result is None
                                 and not _vfib_beats_organized(padded_array, core_r_peaks, fs)
@@ -3774,62 +3982,95 @@ def _detect_arrhythmias_uncached(
                             # as "no P, no organized QRS" -- and became VFib).
                             if _vfib_window_kind['last'] == 'coarse' or _vfib_window_kind['beats'] < 4:
                                 _coarse_vfib_window_starts.add(current_time)
+                        elif window_is_noisy and _vfib_noisy_simulator_candidate(data_array, fs):
+                            # Only VFib gets this noisy synthetic-data rescue.
+                            # All other morphology classifiers remain disabled
+                            # for this low-SQI window.
+                            target_morph = ('Ventricular Fibrillation', '#FF3333')
+                            vfib_noisy_exception = True
                         else:
-                            # P waves are judged on Lead II (see the
-                            # conduction_lead_idx comment above), beats still
-                            # come from the same R-peaks.
-                            av_ctx = None
-                            if conduction_lead_idx < padded_array.shape[0]:
-                                av_ctx = _prepare_av_conduction_context(
-                                    np.asarray(padded_array[conduction_lead_idx], dtype=float),
-                                    all_peaks, core_r_peaks, fs,
-                                )
-                            atrial_label = _classify_atrial_window(padded_signal, core_r_peaks, fs)
-                            # AFib has no discrete P waves and Flutter's atrial
-                            # rate is 250-350/min; a steady train of discrete P
-                            # waves at <= 200/min is neither. Mobitz I's grouped
-                            # beating plus its changing PR otherwise reads as
-                            # "irregular RR, no consistent PR" = AFib.
-                            # (That needs readable P waves; under noise the
-                            # RR-cycle veto below covers it.)
-                            if atrial_label and av_ctx is not None and av_ctx['atrial_regular_for_afib_veto'] \
-                                    and av_ctx['qrs_resolved_majority']:
+                            if not window_is_noisy:
+                                # P waves are judged on Lead II (see the
+                                # conduction_lead_idx comment above), beats still
+                                # come from the same R-peaks.
+                                av_ctx = None
+                                if conduction_lead_idx < padded_array.shape[0]:
+                                    av_ctx = _prepare_av_conduction_context(
+                                        np.asarray(padded_array[conduction_lead_idx], dtype=float),
+                                        all_peaks, core_r_peaks, fs,
+                                    )
+                                atrial_label = _classify_atrial_window(padded_signal, core_r_peaks, fs)
+                            else:
+                                av_ctx = None
                                 atrial_label = None
-                            # AFib / Flutter only when most beats show the
-                            # fibrillatory / flutter pattern, not a sinus P
-                            # (_atrial_beats_mostly_sinus, beat by beat).
-                            if atrial_label and _atrial_beats_mostly_sinus(padded_array, core_r_peaks, fs):
-                                atrial_label = None
-                            # AFib's RR is random: an RR series that repeats as
-                            # a cycle is grouped beating (_rr_repeats_as_cycle),
-                            # e.g. Mobitz I under noise that hides its P waves.
-                            if atrial_label == 'Atrial Fibrillation'                                     and _rr_repeats_as_cycle(core_r_peaks, fs):
-                                atrial_label = None
-                            # ... nor where its irregularity is only beats of
-                            # another shape (PVCs): the RRs between dominant beats
-                            # are regular and the dominant beats' P vote is not
-                            # fibrillatory (_rr_regular_without_ectopics,
-                            # _dominant_beats_fibrillatory).
-                            if atrial_label == 'Atrial Fibrillation':
-                                _dom = _dominant_shape_flags(padded_array, core_r_peaks, fs)
-                                if _rr_regular_without_ectopics(_dom, core_r_peaks, fs) \
-                                        and not _dominant_beats_fibrillatory(_dom, padded_array, core_r_peaks, fs):
+                            # The remaining morphology rules are not entered
+                            # for a noisy window; this exception is VFib-only.
+                            if window_is_noisy:
+                                pass
+                            else:
+                                # AFib has no discrete P waves and Flutter's atrial
+                                # rate is 250-350/min; a steady train of discrete P
+                                # waves at <= 200/min is neither. Mobitz I's grouped
+                                # beating plus its changing PR otherwise reads as
+                                # "irregular RR, no consistent PR" = AFib.
+                                # (That needs readable P waves; under noise the
+                                # RR-cycle veto below covers it.)
+                                if atrial_label and av_ctx is not None and av_ctx['atrial_regular_for_afib_veto'] \
+                                        and av_ctx['qrs_resolved_majority']:
                                     atrial_label = None
-                            # Flutter waves must be locked to the QRS on most
-                            # leads (_flutter_waves_locked), not artifact.
-                            if atrial_label == 'Atrial Flutter' \
-                                    and not _flutter_waves_locked(padded_array, core_r_peaks, fs):
-                                atrial_label = None
-                            if atrial_label:
-                                target_morph = (atrial_label, '#FF00FF')
-                            elif _is_atrial_tachycardia_window(padded_signal, core_r_peaks, fs):
-                                target_morph = ('Supraventricular Tachycardia (SVT)', '#FFA500')
-                            elif av_ctx is not None:
-                                av_result = _classify_av_block_window(av_ctx)
-                                if av_result is not None:
-                                    av_label, (av_s, av_e) = av_result
-                                    target_morph = (av_label, _AV_COLORS[av_label])
-                                    av_span_sec = (pad_start + av_s / fs, pad_start + av_e / fs)
+                                # AFib / Flutter only when most beats show the
+                                # fibrillatory / flutter pattern, not a sinus P
+                                # (_atrial_beats_mostly_sinus, beat by beat).
+                                if atrial_label and _atrial_beats_mostly_sinus(padded_array, core_r_peaks, fs):
+                                    atrial_label = None
+                                # AFib's RR is random: an RR series that repeats as
+                                # a cycle is grouped beating (_rr_repeats_as_cycle),
+                                # e.g. Mobitz I under noise that hides its P waves.
+                                if atrial_label == 'Atrial Fibrillation' \
+                                        and _rr_repeats_as_cycle(core_r_peaks, fs):
+                                    atrial_label = None
+                                # ... nor where its irregularity is only beats of
+                                # another shape (PVCs): the RRs between dominant beats
+                                # are regular and the dominant beats' P vote is not
+                                # fibrillatory (_rr_regular_without_ectopics,
+                                # _dominant_beats_fibrillatory).
+                                if atrial_label == 'Atrial Fibrillation':
+                                    _dom = _dominant_shape_flags(padded_array, core_r_peaks, fs)
+                                    if _rr_regular_without_ectopics(_dom, core_r_peaks, fs) \
+                                            and not _dominant_beats_fibrillatory(_dom, padded_array, core_r_peaks, fs):
+                                        atrial_label = None
+                                if atrial_label == 'Atrial Fibrillation' \
+                                        and _repeated_short_long_cycle_is_organized(core_r_peaks, fs):
+                                    atrial_label = None
+                                # A simulator may provide paced-like wide
+                                # complexes without a detectable pacing spike.
+                                # In that case the paced-window gate above is
+                                # false, but a sustained regular wide run is
+                                # still incompatible with an AF ventricular
+                                # response.  Keep this veto AF-only; no other
+                                # rhythm or artifact rule is changed.
+                                if atrial_label == 'Atrial Fibrillation' \
+                                        and _regular_wide_run_is_paced_like(
+                                            padded_array,
+                                            core_r_peaks,
+                                            fs,
+                                            _metrics_for_window_peaks(core_r_peaks, pad_start, fs)):
+                                    atrial_label = None
+                                # Flutter waves must be locked to the QRS on most
+                                # leads (_flutter_waves_locked), not artifact.
+                                if atrial_label == 'Atrial Flutter' \
+                                        and not _flutter_waves_locked(padded_array, core_r_peaks, fs):
+                                    atrial_label = None
+                                if atrial_label:
+                                    target_morph = (atrial_label, '#FF00FF')
+                                elif _is_atrial_tachycardia_window(padded_signal, core_r_peaks, fs):
+                                    target_morph = ('Supraventricular Tachycardia (SVT)', '#FFA500')
+                                elif av_ctx is not None:
+                                    av_result = _classify_av_block_window(av_ctx)
+                                    if av_result is not None:
+                                        av_label, (av_s, av_e) = av_result
+                                        target_morph = (av_label, _AV_COLORS[av_label])
+                                        av_span_sec = (pad_start + av_s / fs, pad_start + av_e / fs)
 
                         if bundle_branch_block_result is not None:
                             # Beat-exact: first to last beat showing the block's
@@ -3876,7 +4117,8 @@ def _detect_arrhythmias_uncached(
                         'color': target_morph[1],
                         'start_time_str': s_str,
                         'end_time_str': e_str,
-                        'detected_rhythm': target_morph[0]
+                        'detected_rhythm': target_morph[0],
+                        '_vfib_noisy_exception': bool(vfib_noisy_exception),
                     })
                     if target_morph[0] == 'Supraventricular Tachycardia (SVT)' and len(core_r_peaks) >= 2:
                         _svt_rr = float(np.median(np.diff(np.asarray(core_r_peaks, dtype=float)))) / float(fs)
@@ -8028,7 +8270,7 @@ def _detect_arrhythmias_uncached(
 
         _vfib_checked = []
         for seg in final_segments:
-            if seg['label'] == 'Ventricular Fibrillation':
+            if seg['label'] == 'Ventricular Fibrillation' and not seg.get('_vfib_noisy_exception', False):
                 share = _vfib_wave_share(float(seg['start_sec']), float(seg['end_sec']))
                 if share is not None and share < _VFIB_WAVE_MIN_SHARE:
                     seg = dict(seg)
@@ -8453,6 +8695,14 @@ def _detect_arrhythmias_uncached(
         final_segments = _resolve_rhythm_overlaps(final_segments, _is_layer_label, make_time_strs)
     except Exception as e:
         print(f"[Auto Arrhythmia Detect] Rhythm overlap guard error: {e}")
+
+    # Artifact remains a parallel signal-quality layer.  It must not veto,
+    # split, or suppress any already-confirmed arrhythmia segment, including
+    # VFib.  Each arrhythmia rule makes its own waveform decision.
+
+    # Internal VFib-only rescue marker is not part of the saved segment schema.
+    for _segment in final_segments:
+        _segment.pop('_vfib_noisy_exception', None)
 
     print(f"[Auto Arrhythmia Detect] Found {len(final_segments)} exact rhythm segments:")
     for s in final_segments:
@@ -9367,8 +9617,13 @@ def _sinus_rate_segments(reader, fs, best_lead_idx, conduction_lead_idx, total_d
     in_brady = False
     brady_start_idx = None
 
-    # RRs around a PVC: as for the fast run above (_rr_bridged_over_ectopics).
-    _brady_run_rr = _rr_bridged_over_ectopics(brady_rr_ms, brady_beat_metrics, min)
+    # Sinus Bradycardia must use the actual consecutive ventricular RR series.
+    # Do not bridge a PVC's short coupling interval and following pause here:
+    # that can turn a mixed PVC/Q pattern (for example 652 ms + 848 ms) into
+    # an artificial 1500 ms sinus RR and incorrectly label the whole mixed
+    # rhythm as pure Sinus Bradycardia.  The Tachycardia bridge above remains
+    # unchanged; this guard is intentionally limited to the brady rule.
+    _brady_run_rr = brady_rr_ms
     for i, rr in enumerate(_brady_run_rr):
         next_rr = _brady_run_rr[i + 1] if i + 1 < len(_brady_run_rr) else None
         is_slow = (

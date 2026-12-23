@@ -9,14 +9,18 @@ into it). Four parts:
   PART 2  Auto strips: where each one goes, from the report's own numbers
   PART 3  The report's ECG STRIPS pages (just before Full Disclosure)
   PART 4  Full Disclosure: the dashed boxes and the controller (add / edit /
-          delete, Undo, right-click menu, the auto strips on a worker thread)
+          delete, Undo, right-click menu, the auto strips on a worker thread,
+          the popup's "Instant print" / "Export as pdf")
 
 What a strip is (the user's decisions, 2026-12-11):
   * A fixed stretch of the recording that goes into the report as an ECG
     strip: start and end in the recording's own (system) time, HH:MM:SS.
     A strip the doctor adds starts at the Add Event popup's "Strip start
     time" and lasts its "Print Len." (default 7 s, as an event in Full
-    Disclosure); it is not moved to centre on an event.
+    Disclosure); it is not moved to centre on an event. Print Len. is a
+    whole number of printed rows of the popup's "Print orientation"
+    (2026-12-18, E82): Vertical 7, 14, ... 70 s (rows of 7 s), Horizontal
+    10, 20, ... 100 s (rows of 10 s) -- ROW_SEC, print_lengths().
   * Default leads II + V1 + V5 (DEFAULT_STRIP_LEADS): II shows the P wave,
     V1 the P / flutter waves and the bundle branch pattern, V5 the ST
     segment. The popup's "3-CH" choice uses them.
@@ -65,9 +69,9 @@ PART 2 -- the auto strips, one per finding, where the report prints it:
   * The event sits EVENT_AT_SEC (2 s) after the strip's start. The strip is
     7 s (DEFAULT_STRIP_SEC), longer when the finding itself is longer (the 5
     beats of a slow Min HR, a long pause, a run) so it ends AFTER_SEC after
-    it -- at most MAX_AUTO_SEC (14 s: two printed lines); a longer run shows
-    its first 14 s. At the recording's end the strip is moved back so it
-    keeps its length.
+    it. A longer auto strip is printed in continuous rows; it is not cut to
+    an arbitrary maximum. At the recording's end the strip is moved back so
+    it keeps its length when possible.
   * Leads II + V1 + V5; an ST strip adds the lead with the episode's largest
     ST change when it is not one of them.
   * Worked out again from the saved results every time (the report, Full
@@ -83,8 +87,10 @@ PART 2 -- the auto strips, one per finding, where the report prints it:
 
 PART 3 -- what the ECG STRIPS pages print (strip_flowables):
   * "ECG STRIPS" title and an index: No., start - end (system time),
-    length, label, leads, Manual / Auto, note. The doctor's strips and the
-    auto strips not deleted (strips_for_report), in start-time order.
+    length, label, leads, Manual / Auto, note. The auto strips not deleted
+    first, then the doctor's strips (strips_for_report), each in start-time
+    order (2026-12-18, E82, the user: "phele auto strips fir manual marked
+    strips"; were all in start-time order).
   * Each strip: a header (label, start - end, length, leads, average HR,
     Manual / Auto, note) and the strip on ECG paper at true size -- 25 mm/s,
     each lead at its own gain from the Add Event popup (10 mm/mV unless
@@ -92,30 +98,59 @@ PART 3 -- what the ECG STRIPS pages print (strip_flowables):
       - above each beat its HR (bpm) and RR (ms) and, for a beat that is
         not normal, its letter (V, S, P) -- the PVC / PAC detector's beats
         with the doctor's beat labels (ectopic_beats_detector +
-        beat_label_edits), as the rest of the report; the numbers and the
+        beat_label_edits), as the rest of the report; the HR / RR the
+        detector's, and for an unreadable 'Q' beat (no RR of its own to
+        trust) the one the Full Disclosure screen shows for it (its own
+        beats, report_generator._full_disclosure_beat_times; 2026-12-18,
+        E85: a strip in 50 Hz hum, all 'Q', showed no numbers and "Avg HR
+        --" where Full Disclosure showed them all); the numbers and the
         "HR" / "ms" row names bold black 6 pt (BEAT_TEXT_PT), the image at
         STRIP_DPI; a beat at the
         piece's edge has its numbers moved inside the paper, or left out
         when they would then sit on the next beat's;
       - the system time of every second under the leads;
-      - under the strip, a 1 minute context line of its first lead with the
-        strip's own stretch boxed (CONTEXT_SEC), and the context's start /
-        end time.
-    A strip longer than 7 s is printed in equal pieces of at most 7 s one
-    under the other (25 mm/s does not fit more in the page width: 7 s =
-    175 mm); the context line is under the last piece. Lead names sit
-    inside the paper, top-left of each lead's row.
+      - under the strip, a 1 minute context line with the strip's own
+        stretch boxed (CONTEXT_SEC), and the context's start / end time; its
+        lead the popup's "Preview channel" ("Auto", or a lead the recording
+        has not: the strip's first lead; 2026-12-17, E79).
+    The strip is printed in rows one under the other, by the popup's
+    "Print orientation" (strip_orientation; 2026-12-18, E82, the user:
+    "horizontal me ussi according chapna chaiye report me strip"):
+      - Vertical: upright A4 pages, rows of at most 7 s (175 mm -- what the
+        page's width holds at 25 mm/s);
+      - Horizontal: landscape A4 pages, rows of at most 10 s (250 mm); with
+        6 or more leads the leads' rows are lower than on an upright page
+        (_row_height_mm), so a one-row strip still fits one page.
+    A strip longer than one row is cut into continuous rows of the selected
+    orientation (7 s vertical, 10 s horizontal); only the final row may be
+    shorter. The popup's Print Len. is whole rows (print_lengths), so these
+    are full rows for normal manual strips (70 s: 10 x 7 s). The context
+    line, as wide as a row, is under the last row. In the report a horizontal strip starts a
+    landscape page (the report's page template `landscape_template`) and the
+    next upright strip a new upright page. Lead names sit inside the paper,
+    top-left of each lead's row.
   * Signal: Full Disclosure's own display filtering
     (holter_widgets.display_filter_block: 50 Hz cleanup and notches,
     baseline wander removal bridged across the PVC beats, 0.5 Hz high-pass,
     smoothing) -- the strip looks as the doctor saw it when adding it; mV at
     the recorder's scale (ischemia_detection._SCREEN_ADC_PER_MV). 0.5-40 Hz
     (as the report's R-on-T strip) only if that filter cannot be loaded.
-    The popup's "limb lead reversal" (RA / LA swapped: I inverted, II <->
-    III, aVR <-> aVL) and "Chest lead exchange" (the two chosen leads
-    swapped) are applied.
-  * Not used yet: the popup's Print orientation, Preview channel and Strip
-    Display Type -- every strip is printed in this one layout.
+    The popup's Lead exchange is applied (_lead_exchange): "Limb
+    electrodes" -- one of the three limb electrode swaps undone exactly
+    (LIMB_SWAPS: RA / LA: I inverted, II <-> III, aVR <-> aVL; LA / LL:
+    I <-> II, III inverted, aVL <-> aVF; RA / LL: I <-> -III, II inverted,
+    aVR <-> aVF; V1-V6 never change) -- and "Chest lead exchange" (the two
+    chosen chest leads swapped); the strip's header line says which
+    (lead_exchange_text; 2026-12-17, E78).
+  * Not used yet: the popup's Strip Display Type. The strip's average HR in its
+    header is always worked out from its beats (the popup has no HR box
+    since 2026-12-17, E81).
+  * One strip on its own page(s), for the popup's "Export as pdf" /
+    "Instant print" (strip_pdf; 2026-12-17, E80): its block as on these
+    pages under an "ECG STRIP" title (no index), with the report's header
+    line (recording start date / time, patient name) and footer; landscape
+    pages for a horizontal strip, and printed on landscape sheets
+    (_print_pdf; 2026-12-18, E82); its images in a temporary folder.
   * Images are written next to the recording as report_strip_<n>_<k>.png
     (the report's other charts are written there too; the PREVIEW tab's data
     key leaves .png files out). Old ones are removed first.
@@ -130,11 +165,19 @@ Who calls what:
       _snapshot_state / _undo_last_action
                                      -> controller.snapshot() / controller.restore()
   holter_full_disclosure.HolterToolHandlers._on_event_added (Add Event popup)
-                                     -> controller.add_from_dialog()
+                                     -> controller.add_from_dialog(); "Instant print" /
+                                        "Export as pdf": controller.output_from_dialog()
+  holter_full_disclosure.HolterToolHandlers.handle_add_event (popup open)
+                                     -> controller.set_preview() (the popup's strip
+                                        as a dashed box, << / >> move it)
   add_event_dialog.AddEventDialog    -> DEFAULT_STRIP_LEADS, load_dialog_defaults(),
                                         save_dialog_defaults()
   report_generator._generate_pdf_report (just before FULL DISCLOSURE)
-                                     -> strip_flowables()
+                                     -> strip_flowables(landscape_template='Landscape')
+                                        (its page templates:
+                                        _build_with_page1_frame)
+  panels.holter_edit_preview          prints a landscape page on a landscape sheet
+                                        (_paint_pages)
 """
 
 import copy
@@ -161,14 +204,40 @@ from PyQt5.QtWidgets import QWidget
 STRIPS_FILENAME = 'report_strips.json'
 STRIPS_VERSION = 1
 DEFAULT_STRIP_LEADS = ('II', 'V1', 'V5')
+# The Add Event popup's "Limb electrodes" list (2026-12-17, E78; was one
+# "limb lead reversal" box, RA / LA only): the limb electrode swaps that can
+# be undone exactly on the strip (_lead_exchange) -- (code, popup text);
+# '' none. A swap with RL (the ground) is not here: it loses a lead's signal.
+LIMB_SWAPS = (('', 'None'), ('RA-LA', 'RA ⇄ LA'), ('LA-LL', 'LA ⇄ LL'), ('RA-LL', 'RA ⇄ LL'))
 DEFAULT_STRIP_SEC = 7
+# The popup's "Print orientation" (2026-12-18, E82, the user: vertical "7 14
+# 21 28 35 42 49 56 63 70 secs", horizontal "10 20 30 40 50 60 70 80 90
+# 100 secs"): the seconds of one printed row -- what the page's width holds
+# at 25 mm/s: upright A4 175 mm = 7 s, landscape A4 250 mm = 10 s -- and
+# the popup's Print Len. list, whole rows up to PRINT_ROWS (print_lengths)
+ROW_SEC = {'vertical': 7, 'horizontal': 10}
+PRINT_ROWS = 10
 CONTEXT_SEC = 60                    # the report's context line under each strip (PART 3)
 _DEFAULTS_SETTING = 'holter_strip_defaults'   # SettingsManager key: the popup's "Set as default"
 
 # The dashed box: one colour that reads on the dark and the paper (Graph) display.
 STRIP_BOX_COLOR = '#2EA8FF'
 AUTO_TAG_COLOR = '#FFC14D'          # an auto strip's tag text ("AUTO ...")
+PREVIEW_SOURCE = 'preview'          # the open Add Event popup's strip (set_preview), not saved
 AUTO_CHECK_SEC = 1.5                # Full Disclosure looks for changed results at most this often
+
+
+def strip_orientation(strip: Optional[dict]) -> str:
+    """A strip's "Print orientation": 'horizontal', else 'vertical' (also
+    a strip saved without one)."""
+    return 'horizontal' if (strip or {}).get('orientation') == 'horizontal' else 'vertical'
+
+
+def print_lengths(orientation: str) -> List[int]:
+    """The popup's Print Len. list for an orientation: whole rows of
+    ROW_SEC, 1 to PRINT_ROWS of them (7, 14, ... 70 s / 10, 20, ... 100 s)."""
+    row = ROW_SEC.get(orientation, ROW_SEC['vertical'])
+    return [row * k for k in range(1, PRINT_ROWS + 1)]
 
 
 # ----------------------------------------------------------------------
@@ -258,14 +327,16 @@ def make_strip(data: dict, recording_start_epoch: float, duration_sec: float,
         'end_time': clock_text(recording_start_epoch, end_sec),
         'label': str(data.get('label', '')),
         'note': str(data.get('note', '') or ''),
-        'hr': int(data.get('hr') or 0),
+        # (no 'hr' since 2026-12-17, E81: the popup has no HR box; the
+        # report prints the average HR of the strip's beats)
         'leads': list(data.get('selected_channels') or DEFAULT_STRIP_LEADS),
         'gains': dict(data.get('channel_gains') or {}),
         'channel_mode': data.get('channel_mode', '3-CH'),
         'orientation': data.get('orientation', 'vertical'),
         'display_type': data.get('display_type', 'Default'),
         'preview_channel': data.get('preview_channel', 'Auto'),
-        'limb_reversal': bool(data.get('limb_reversal', False)),
+        'limb_swap': limb_swap_of(data),
+        'limb_reversal': limb_swap_of(data) == 'RA-LA',    # the field before E78: RA / LA reversed
         'chest_exchange': bool(data.get('chest_exchange', False)),
         'chest_from': data.get('chest_from'),
         'chest_to': data.get('chest_to'),
@@ -337,12 +408,12 @@ def save_dialog_defaults(data: dict) -> bool:
 # ======================================================================
 EVENT_AT_SEC = 2.0          # the event this far into its strip
 AFTER_SEC = 1.0             # a longer finding: the strip ends this far after it
-MAX_AUTO_SEC = 14           # longest auto strip (two printed lines of 7 s)
 SAME_EVENT_SEC = 1.0        # a deleted auto strip: the same kind within this of its event
 
 # The order the kinds are listed in (and their strips made in).
 AUTO_KINDS = ('max_hr', 'min_hr', 'longest_rr', 'longest_v_run', 'fastest_v_run',
-              'longest_sv_run', 'fastest_sv_run', 'af', 'st_elevation', 'st_depression')
+              'longest_sv_run', 'fastest_sv_run', 'sinus_brady', 'sinus_tachy',
+              'af', 'st_elevation', 'st_depression')
 
 # The saved results the auto strips come from: a change to one of these
 # files (a re-analysis, a beat relabelled, a segment edited / deleted, the
@@ -479,6 +550,14 @@ def _work_out(session_dir: str, path: str) -> List[dict]:
             found.append((kinds, f"{title} {n} beats, {bpm:.0f} bpm", t0,
                           (n - 1) * 60.0 / bpm if bpm > 0 else 0.0, bpm, []))
 
+    sinus_rates = _longest_sinus_rate_episodes(session_dir)
+    for kind, episode in sinus_rates.items():
+        if episode is None:
+            continue
+        a0, a1, label = episode
+        found.append(([kind], f"{label} episode ({_dur_text(a1 - a0)})",
+                      a0, max(0.0, a1 - a0), None, []))
+
     af = _longest_af(session_dir)
     if af is not None:
         a0, a1, label = af
@@ -497,8 +576,8 @@ def _strip(kinds: List[str], label: str, event_sec: float, span_sec: float, hr_v
     """One auto strip in make_strip()'s shape (PART 1), plus 'auto_kinds'
     and 'event_sec'."""
     event_sec = float(event_sec or 0.0)
-    length = float(min(MAX_AUTO_SEC, max(DEFAULT_STRIP_SEC,
-                                         math.ceil(EVENT_AT_SEC + max(0.0, span_sec) + AFTER_SEC))))
+    length = float(max(DEFAULT_STRIP_SEC,
+                       math.ceil(EVENT_AT_SEC + max(0.0, span_sec) + AFTER_SEC)))
     start = max(0.0, event_sec - EVENT_AT_SEC)
     if start + length > duration:
         start = max(0.0, duration - length)       # at the end: moved back, same length
@@ -525,6 +604,7 @@ def _strip(kinds: List[str], label: str, event_sec: float, span_sec: float, hr_v
         'orientation': 'vertical',
         'display_type': 'Default',
         'preview_channel': 'Auto',
+        'limb_swap': None,
         'limb_reversal': False,
         'chest_exchange': False,
         'chest_from': None,
@@ -639,6 +719,35 @@ def _longest_af(session_dir: str) -> Optional[Tuple[float, float, str]]:
     return best
 
 
+def _longest_sinus_rate_episodes(session_dir: str) -> Dict[str, Optional[Tuple[float, float, str]]]:
+    """Return the longest confirmed Sinus Bradycardia and Sinus Tachycardia
+    episodes from the saved segment-marking results.
+
+    This deliberately does not infer an episode from an isolated low/high HR
+    beat: the segment logic must have produced the sinus rhythm label.  Use
+    rhythm_spans(), whose segment results are independent of the Full
+    Disclosure "Auto Arrhythmia Detection" display button; deleted segments
+    and doctor label edits are still respected.
+    """
+    wanted = {
+        'Sinus Bradycardia': 'sinus_brady',
+        'Sinus Tachycardia': 'sinus_tachy',
+    }
+    best: Dict[str, Optional[Tuple[float, float, str]]] = {
+        kind: None for kind in wanted.values()
+    }
+    from .auto_segment_edits import rhythm_spans
+    for label, kind in wanted.items():
+        for a0, a1, segment_label in rhythm_spans(session_dir, (label,)):
+            a0, a1 = float(a0), float(a1)
+            if a1 <= a0:
+                continue
+            candidate = (a0, a1, str(segment_label or label))
+            if best[kind] is None or (a1 - a0) > (best[kind][1] - best[kind][0]):
+                best[kind] = candidate
+    return best
+
+
 def _st_extremes(path: str, session_dir: str) -> List[Tuple[str, dict]]:
     """[('st_elevation', the ST Elevation episode with the highest ST),
     ('st_depression', the ST Depression episode with the lowest)] of the
@@ -671,9 +780,11 @@ def _st_extremes(path: str, session_dir: str) -> List[Tuple[str, dict]]:
 # PART 3  The report's ECG STRIPS pages
 # ======================================================================
 MM_PER_SEC = 25.0
-CHUNK_SEC = 7.0                     # one printed piece at most: 7 s x 25 mm/s = 175 mm
+# One printed row: ROW_SEC of its orientation (PART 1) -- 7 s x 25 mm/s =
+# 175 mm on an upright page, 10 s = 250 mm on a landscape one
+# (_row_width_mm); the context line is as wide. (CHUNK_SEC = 7 s and
+# PAPER_W_MM = 175 mm were the only row until 2026-12-18, E82.)
 LABEL_COL_MM = 0.0                  # lead names inside the paper (the page frame is 175.8 mm wide)
-PAPER_W_MM = 175.0                  # 7 s of paper; the context line is as wide
 HR_BAND_MM = 11.0                   # HR / RR / beat letter above the leads
 TIME_BAND_MM = 4.5                  # the seconds' system time under the leads
 EDGE_TIME_MM = 3.8                  # half a second's HH:MM:SS text
@@ -702,12 +813,22 @@ def _gain_mm_per_mv(text) -> float:
         return 10.0
 
 
-def _row_height_mm(n_leads: int) -> float:
+def _row_height_mm(n_leads: int, orientation: str = 'vertical') -> float:
     """Height of one lead's row: 22 mm (+-1.1 mV at 10 mm/mV) for up to 3
-    leads, less when more leads share the strip (12 leads: 12.5 mm)."""
+    leads, less when more leads share the strip (12 leads: 12.5 mm). On a
+    landscape page (a 177.8 mm tall frame, not 264.8 mm) the leads share at
+    most 120 mm (12 leads: 10 mm; 2026-12-18, E82), so a one-row strip with
+    its header, note and context line fits one page."""
     if n_leads <= 3:
         return 22.0
+    if orientation == 'horizontal':
+        return max(10.0, min(22.0, 120.0 / n_leads))
     return max(12.0, min(22.0, 150.0 / n_leads))
+
+
+def _row_width_mm(orientation: str) -> float:
+    """One printed row's paper: 175 mm (7 s) upright, 250 mm (10 s) landscape."""
+    return ROW_SEC.get(orientation, ROW_SEC['vertical']) * MM_PER_SEC
 
 
 def _read_mv(reader, t0: float, t1: float, mask_spans=None,
@@ -770,16 +891,53 @@ def _pvc_spans(beats: List[dict], t0: float, t1: float) -> List[Tuple[float, flo
     return out
 
 
+def limb_swap_of(strip: dict) -> Optional[str]:
+    """The strip's limb electrode swap (LIMB_SWAPS code), None for none; a
+    strip saved before E78 with "limb lead reversal" ticked: 'RA-LA'."""
+    code = strip.get('limb_swap')
+    if code in {c for c, _ in LIMB_SWAPS if c}:
+        return code
+    return 'RA-LA' if code is None and strip.get('limb_reversal') else None
+
+
+def lead_exchange_text(strip: dict) -> str:
+    """What the strip's header line says of its lead exchange
+    ("RA/LA corrected, V1/V2 swapped"); '' for none. Plain letters -- the
+    report's font has no arrow."""
+    parts = []
+    swap = limb_swap_of(strip)
+    if swap:
+        parts.append(f"{swap.replace('-', '/')} corrected")
+    a, b = strip.get('chest_from'), strip.get('chest_to')
+    if strip.get('chest_exchange') and a and b and a != b:
+        parts.append(f"{a}/{b} swapped")
+    return ', '.join(parts)
+
+
 def _lead_exchange(sig: Dict[str, np.ndarray], strip: dict) -> Dict[str, np.ndarray]:
-    """The popup's lead exchange: limb lead reversal (RA / LA swapped) and
-    the chest lead exchange (two leads swapped)."""
+    """The popup's lead exchange, undoing electrodes put on wrong:
+    "Limb electrodes" (limb_swap_of) -- with RA / LA / LL the electrodes'
+    potentials, I = LA - RA, II = LL - RA, III = LL - LA,
+    aVR = RA - (LA + LL) / 2, ...; swapping two electrodes and working the
+    leads out again gives
+      RA / LA: I -> -I, II <-> III, aVR <-> aVL (aVF as it is)
+      LA / LL: I <-> II, III -> -III, aVL <-> aVF (aVR as it is)
+      RA / LL: I <-> -III, II -> -II, aVR <-> aVF (aVL as it is)
+    each its own undo; V1-V6 never change (their reference is the three
+    electrodes' mean) -- and the chest lead exchange (the two chosen leads
+    swapped)."""
     sig = dict(sig)
-    if strip.get('limb_reversal'):
-        if 'I' in sig:
-            sig['I'] = -sig['I']
-        for a, b in (('II', 'III'), ('aVR', 'aVL')):
-            if a in sig and b in sig:
-                sig[a], sig[b] = sig[b], sig[a]
+    swap = limb_swap_of(strip)
+    limb = ('I', 'II', 'III', 'aVR', 'aVL', 'aVF')
+    if swap and all(k in sig for k in limb):
+        I, II, III, aVR, aVL, aVF = (sig[k] for k in limb)
+        if swap == 'RA-LA':
+            new = (-I, III, II, aVL, aVR, aVF)
+        elif swap == 'LA-LL':
+            new = (II, I, -III, aVR, aVF, aVL)
+        else:                                   # RA-LL
+            new = (-III, -II, -I, aVF, aVL, aVR)
+        sig.update(zip(limb, new))
     if strip.get('chest_exchange'):
         a, b = strip.get('chest_from'), strip.get('chest_to')
         if a and b and a != b and a in sig and b in sig:
@@ -788,15 +946,65 @@ def _lead_exchange(sig: Dict[str, np.ndarray], strip: dict) -> Dict[str, np.ndar
 
 
 def _beats(session_dir: str, ecgh: str) -> List[dict]:
-    """The PVC / PAC detector's beats with the doctor's labels; [] when not
+    """The PVC / PAC detector's beats with the doctor's labels, each with
+    the Full Disclosure screen's RR for it (_with_fd_rr); [] when not
     computed (the report computes them before this page)."""
     try:
         from .ectopic_beats_detector import get_cached_ectopic_beats
         from .beat_label_edits import apply_beat_edits
-        return apply_beat_edits(get_cached_ectopic_beats(ecgh), session_dir) or []
+        beats = apply_beat_edits(get_cached_ectopic_beats(ecgh), session_dir) or []
     except Exception as e:
         print(f"[ECG Strips] Beats unavailable: {e}")
         return []
+    return _with_fd_rr(beats, session_dir)
+
+
+FD_MATCH_SEC = 0.08     # a detector beat this near a Full Disclosure beat is that beat
+
+
+def _with_fd_rr(beats: List[dict], session_dir: str) -> List[dict]:
+    """`beats` (copies) with 'fd_rr_ms': the RR the Full Disclosure screen
+    prints for the beat -- from the Full Disclosure beat within FD_MATCH_SEC
+    of it back to the one before (report_generator.
+    _full_disclosure_beat_times, the beats Full Disclosure draws its HR / RR
+    from; saved next to the recording, worked out once when not). No
+    'fd_rr_ms' when Full Disclosure has no beat there (or its beats cannot
+    be read). The strip prints it for 'Q' beats only (_beat_rr).
+    2026-12-18, E85 (the user: "FD me aata hai toh vahi se utha lo naa
+    values"): 2026-12-14_11-13-55 (start 11:13:55), PVC strip 11:14:03 -
+    11:14:10 in 50 Hz hum: all 9 detector beats 'Q', so no numbers and
+    "Avg HR --", where Full Disclosure showed 716 ... 822 ms on the same
+    beats (8-10 ms apart)."""
+    import bisect
+    try:
+        from .report_generator import _full_disclosure_beat_times
+        fd = _full_disclosure_beat_times(session_dir) or []
+    except Exception as e:
+        print(f"[ECG Strips] Full Disclosure beats unavailable: {e}")
+        fd = []
+    out = [dict(b) for b in beats]
+    if len(fd) < 2:
+        return out
+    for b in out:
+        t = float(b.get('timestamp', -1.0))
+        k = bisect.bisect_left(fd, t)
+        near = [j for j in (k - 1, k) if 0 <= j < len(fd)]
+        j = min(near, key=lambda j: abs(fd[j] - t))
+        if abs(fd[j] - t) <= FD_MATCH_SEC and j > 0:
+            b['fd_rr_ms'] = (fd[j] - fd[j - 1]) * 1000.0
+    return out
+
+
+def _beat_rr(b: dict) -> Optional[float]:
+    """The RR (ms) a strip prints for beat `b`: the detector's; for an
+    unreadable 'Q' beat (printed nothing before E85) Full Disclosure's
+    ('fd_rr_ms', _with_fd_rr), none when Full Disclosure has no beat there.
+    Not Full Disclosure's for every beat: on 2026-12-14_11-13-55 that
+    changed 1,385 readable beats' numbers by more than 20 ms, some to its
+    beats on noise (11:17:44, 848 -> 274 ms)."""
+    if b.get('label') != 'Q':
+        return float(b['rr_ms']) if b.get('rr_ms') else None
+    return float(b['fd_rr_ms']) if b.get('fd_rr_ms') else None
 
 
 def _beats_between(beats: List[dict], t0: float, t1: float) -> List[dict]:
@@ -804,8 +1012,9 @@ def _beats_between(beats: List[dict], t0: float, t1: float) -> List[dict]:
 
 
 def _mean_hr(beats: List[dict]) -> Optional[int]:
-    rr = [float(b['rr_ms']) for b in beats
-          if b.get('rr_ms') and b.get('label') != 'Q' and 200.0 <= float(b['rr_ms']) <= 3000.0]
+    """The strip header's Avg HR: from the RRs the strip prints (_beat_rr),
+    200 - 3000 ms; None ("--") when it prints none."""
+    rr = [r for r in (_beat_rr(b) for b in beats) if r is not None and 200.0 <= r <= 3000.0]
     return int(round(60000.0 / float(np.mean(rr)))) if rr else None
 
 
@@ -824,9 +1033,11 @@ def _paper(ax, x0: float, x1: float, y0: float, y1: float):
 
 def _render_piece(path: str, p0: float, p1: float, leads: List[str], sig: Dict[str, np.ndarray],
                   sig_t0: float, fs: float, gains: Dict[str, str], beats: List[dict], clock,
-                  context: Optional[dict] = None) -> Tuple[float, float]:
-    """One printed piece [p0, p1] of a strip (all its leads, true size), with
-    the context line under it when `context` is given. Saves `path`;
+                  context: Optional[dict] = None, orientation: str = 'vertical') -> Tuple[float, float]:
+    """One printed piece (row) [p0, p1] of a strip (all its leads, true
+    size), with the context line under it when `context` is given. As wide
+    as a full row of `orientation` (_row_width_mm: 175 mm vertical, 250 mm
+    horizontal), the leads' rows as tall as _row_height_mm. Saves `path`;
     returns its (width, height) in mm."""
     import matplotlib
     matplotlib.use('Agg')
@@ -834,10 +1045,11 @@ def _render_piece(path: str, p0: float, p1: float, leads: List[str], sig: Dict[s
     from matplotlib.patches import Rectangle
 
     n = max(1, len(leads))
-    rh = _row_height_mm(n)
+    rh = _row_height_mm(n, orientation)
     paper_w = (p1 - p0) * MM_PER_SEC
+    full_w = _row_width_mm(orientation)         # a full row; the context line as wide
     ctx_h = (CTX_GAP_MM + CTX_H_MM + TIME_BAND_MM) if context else 0.0
-    W = LABEL_COL_MM + PAPER_W_MM
+    W = LABEL_COL_MM + full_w
     H = ctx_h + TIME_BAND_MM + n * rh + HR_BAND_MM
     fig = plt.figure(figsize=(W / 25.4, H / 25.4), dpi=STRIP_DPI)
     ax = fig.add_axes([0, 0, 1, 1])
@@ -874,10 +1086,10 @@ def _render_piece(path: str, p0: float, p1: float, leads: List[str], sig: Dict[s
     marks = []          # [beat x, numbers x, half their width, (HR, RR) or None, label]
     for b in piece_beats:
         x = L + (float(b['timestamp']) - p0) * MM_PER_SEC
-        rr = b.get('rr_ms')
+        rr = _beat_rr(b)            # a 'Q' beat: Full Disclosure's (E85)
         label = str(b.get('label') or '')
-        texts = ((f"{int(60000.0 / float(rr))}", f"{int(round(float(rr)))}")
-                 if rr and label != 'Q' else None)
+        texts = ((f"{int(60000.0 / rr)}", f"{int(round(rr))}")
+                 if rr else None)
         half = DIGIT_MM * max(len(t) for t in texts) / 2.0 if texts else 0.0
         marks.append([x, min(max(x, L + half), L + paper_w - half), half, texts, label])
     for k, (x, tx, half, texts, label) in enumerate(marks):
@@ -916,12 +1128,12 @@ def _render_piece(path: str, p0: float, p1: float, leads: List[str], sig: Dict[s
         c0, c1 = context['t0'], context['t1']
         cy0 = TIME_BAND_MM
         cy1 = cy0 + CTX_H_MM
-        ax.add_patch(Rectangle((L, cy0), PAPER_W_MM, CTX_H_MM, facecolor='none',
+        ax.add_patch(Rectangle((L, cy0), full_w, CTX_H_MM, facecolor='none',
                                edgecolor='#B0BEC5', linewidth=0.4, zorder=1))
         s0, s1 = max(c0, context['s0']), min(c1, context['s1'])
         if s1 > s0:
-            sx0 = L + (s0 - c0) / (c1 - c0) * PAPER_W_MM
-            sx1 = L + (s1 - c0) / (c1 - c0) * PAPER_W_MM
+            sx0 = L + (s0 - c0) / (c1 - c0) * full_w
+            sx1 = L + (s1 - c0) / (c1 - c0) * full_w
             ax.add_patch(Rectangle((sx0, cy0), sx1 - sx0, CTX_H_MM, facecolor='#2EA8FF', alpha=0.22,
                                    edgecolor='#2EA8FF', linewidth=0.6, zorder=1))
         cx = context['signal']
@@ -930,14 +1142,14 @@ def _render_piece(path: str, p0: float, p1: float, leads: List[str], sig: Dict[s
             scale = (0.8 * CTX_H_MM) / max(hi - lo, 0.2)
             mid = (cy0 + cy1) / 2.0 - ((hi + lo) / 2.0) * scale
             ct = c0 + np.arange(cx.size) / fs
-            ax.plot(L + (ct - c0) / (c1 - c0) * PAPER_W_MM, np.clip(mid + cx * scale, cy0, cy1),
+            ax.plot(L + (ct - c0) / (c1 - c0) * full_w, np.clip(mid + cx * scale, cy0, cy1),
                     color='black', linewidth=0.35, zorder=2)
         ax.text(L + 0.8, cy1 - 0.8, context['lead'], ha='left', va='top', fontsize=5, fontweight='bold',
                 zorder=4, bbox=dict(boxstyle='square,pad=0.15', facecolor='white', edgecolor='none', alpha=0.8))
         ax.text(L, cy0 - TIME_BAND_MM / 2.0, clock(c0), ha='left', va='center', fontsize=4.5, color='#37474F')
-        ax.text(L + PAPER_W_MM, cy0 - TIME_BAND_MM / 2.0, clock(c1), ha='right', va='center', fontsize=4.5,
+        ax.text(L + full_w, cy0 - TIME_BAND_MM / 2.0, clock(c1), ha='right', va='center', fontsize=4.5,
                 color='#37474F')
-        ax.text(L + PAPER_W_MM / 2.0, cy0 - TIME_BAND_MM / 2.0,
+        ax.text(L + full_w / 2.0, cy0 - TIME_BAND_MM / 2.0,
                 f"Context {int(round(c1 - c0))} s ({context['lead']})", ha='center', va='center',
                 fontsize=4.5, color='#607080')
 
@@ -950,11 +1162,28 @@ def _render_piece(path: str, p0: float, p1: float, leads: List[str], sig: Dict[s
 # ECG STRIPS pages: the report's flowables
 # ----------------------------------------------------------------------
 def strip_flowables(session_dir: str, title_style, body_style, small_style,
-                    accent, border, header_bg, text_colour) -> list:
+                    accent, border, header_bg, text_colour,
+                    only: Optional[dict] = None, png_dir: Optional[str] = None,
+                    landscape_template: Optional[str] = None, portrait_template: str = 'Later') -> list:
     """The ECG STRIPS pages for report_generator (a PageBreak first), or []
     when the recording has no strips (the doctor's or auto). Styles and
-    colours are the report's."""
-    strips = sorted(strips_for_report(session_dir), key=lambda s: float(s.get('start_sec', 0.0)))
+    colours are the report's. `only`: just that strip, its block as on those
+    pages under an "ECG STRIP" title, no PageBreak and no index (strip_pdf).
+    `png_dir`: where the strip images go -- by default the recording folder,
+    whose old strip images are removed first. `landscape_template` /
+    `portrait_template`: the caller's page templates for a horizontal /
+    vertical strip (2026-12-18, E82) -- a new page when the orientation
+    changes, every page of a horizontal strip landscape, the pages after the
+    strips upright. None: no page changes (strip_pdf: its page is already
+    the strip's)."""
+    if only is not None:
+        strips = [only]
+    else:
+        # the auto strips first, then the doctor's, each in start-time order
+        # (2026-12-18, E82, the user: "phele auto strips fir manual marked
+        # strips"; were all in start-time order)
+        strips = sorted(strips_for_report(session_dir),
+                        key=lambda s: (0 if s.get('source') == 'auto' else 1, float(s.get('start_sec', 0.0))))
     ecgh = os.path.join(session_dir, 'recording.ecgh')
     if not strips or not os.path.exists(ecgh):
         return []
@@ -962,15 +1191,17 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
     from xml.sax.saxutils import escape
     from reportlab.lib import colors
     from reportlab.lib.units import mm
-    from reportlab.platypus import (HRFlowable, Image, KeepTogether, PageBreak, Paragraph, Spacer,
-                                    Table, TableStyle)
+    from reportlab.platypus import (HRFlowable, Image, KeepTogether, NextPageTemplate, PageBreak, Paragraph,
+                                    Spacer, Table, TableStyle)
     from .file_format import ECGHFileReader
 
-    for old in glob.glob(os.path.join(session_dir, _PNG_PREFIX + '*.png')):
-        try:
-            os.remove(old)
-        except OSError:
-            pass
+    if png_dir is None:
+        png_dir = session_dir
+        for old in glob.glob(os.path.join(session_dir, _PNG_PREFIX + '*.png')):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
 
     reader = ECGHFileReader(ecgh)
     try:
@@ -981,32 +1212,37 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
             return datetime.fromtimestamp(rec_start + float(sec)).strftime('%H:%M:%S')
 
         beats = _beats(session_dir, ecgh)
-        out = [PageBreak(), Paragraph("ECG STRIPS", title_style),
-               HRFlowable(width="100%", thickness=2, color=accent, spaceAfter=2*mm)]
+        if only is not None:            # one strip on its own (strip_pdf)
+            out = [Paragraph("SELECTED EVENTS", title_style),
+                   HRFlowable(width="100%", thickness=2, color=accent, spaceAfter=2*mm)]
+        else:
+            out = [PageBreak(), Paragraph("SELECTED EVENTS", title_style),
+                   HRFlowable(width="100%", thickness=2, color=accent, spaceAfter=2*mm)]
 
-        # the index
-        rows = [['No.', 'Start - End', 'Length', 'Label', 'Leads', 'Type', 'Note']]
-        for i, s in enumerate(strips, 1):
-            rows.append([str(i), f"{s.get('start_time', '')} - {s.get('end_time', '')}",
-                         f"{float(s.get('length_sec', 0)):g} s",
-                         Paragraph(escape(str(s.get('label', ''))), small_style),
-                         Paragraph(escape(', '.join(s.get('leads') or [])), small_style),
-                         'Auto' if s.get('source') == 'auto' else 'Manual',
-                         Paragraph(escape(str(s.get('note', '') or '')), small_style)])
-        index = Table(rows, colWidths=[10*mm, 32*mm, 15*mm, 38*mm, 30*mm, 15*mm, 40*mm], repeatRows=1)
-        index.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, 0), header_bg),
-            ('TEXTCOLOR', (0, 0), (-1, -1), text_colour),
-            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-            ('FONTSIZE', (0, 0), (-1, -1), 7.4),
-            ('GRID', (0, 0), (-1, -1), 0.4, border),
-            ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, header_bg]),
-            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-            ('PADDING', (0, 0), (-1, -1), 2.2),
-        ]))
-        out += [index, Spacer(1, 4*mm)]
+            # the index
+            rows = [['No.', 'Start - End', 'Length', 'Label', 'Leads', 'Type', 'Note']]
+            for i, s in enumerate(strips, 1):
+                rows.append([str(i), f"{s.get('start_time', '')} - {s.get('end_time', '')}",
+                             f"{float(s.get('length_sec', 0)):g} s",
+                             Paragraph(escape(str(s.get('label', ''))), small_style),
+                             Paragraph(escape(', '.join(s.get('leads') or [])), small_style),
+                             'Auto' if s.get('source') == 'auto' else 'Manual',
+                             Paragraph(escape(str(s.get('note', '') or '')), small_style)])
+            index = Table(rows, colWidths=[10*mm, 32*mm, 15*mm, 38*mm, 30*mm, 15*mm, 40*mm], repeatRows=1)
+            index.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), header_bg),
+                ('TEXTCOLOR', (0, 0), (-1, -1), text_colour),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('FONTSIZE', (0, 0), (-1, -1), 7.4),
+                ('GRID', (0, 0), (-1, -1), 0.4, border),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, header_bg]),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('PADDING', (0, 0), (-1, -1), 2.2),
+            ]))
+            out += [index, Spacer(1, 4*mm)]
 
         # the strips
+        on_landscape = False            # the page now (the index's is upright)
         for i, s in enumerate(strips, 1):
             s0, s1 = float(s.get('start_sec', 0.0)), min(float(s.get('end_sec', 0.0)), dur)
             if s1 <= s0:
@@ -1018,7 +1254,11 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
             r0, r1 = min(s0, c0), max(s1, c1)
             sig, fs = _read_mv(reader, r0, r1, _pvc_spans(beats, r0, r1))
             sig = _lead_exchange(sig, s)
-            ctx_lead = leads[0] if leads else 'II'
+            # the context line's lead: the popup's "Preview channel" (2026-12-17,
+            # E79; was always the first lead); "Auto", or a lead this
+            # recording has not, the strip's first lead
+            pick = s.get('preview_channel')
+            ctx_lead = pick if pick in sig else (leads[0] if leads else 'II')
             ctx_sig = sig.get(ctx_lead)
             if ctx_sig is not None:
                 ctx_sig = ctx_sig[int(round((c0 - r0) * fs)):int(round((c1 - r0) * fs))]
@@ -1026,33 +1266,139 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
             hr = _mean_hr(strip_beats)
             gains = s.get('gains') or {}
             gain_set = sorted({str(gains.get(l, '10mm/mV')) for l in leads})
+            exchange = lead_exchange_text(s)     # the reader knows a row is not as recorded
             # the label alone, no "Strip <n>:" (the user, 2026-12-11)
             head = (f"<b>{escape(str(s.get('label', '')))}</b> &nbsp; "
                     f"{s.get('start_time', '')} - {s.get('end_time', '')} ({s1 - s0:g} s) &nbsp;|&nbsp; "
                     f"Leads {escape(', '.join(leads))} &nbsp;|&nbsp; "
                     f"Avg HR {hr if hr is not None else '--'} bpm &nbsp;|&nbsp; "
                     f"25 mm/s, {escape(', '.join(g.replace('mm/mV', ' mm/mV') for g in gain_set))} &nbsp;|&nbsp; "
-                    f"{'Auto' if s.get('source') == 'auto' else 'Manual'}")
+                    f"{'Auto' if s.get('source') == 'auto' else 'Manual'}"
+                    + (f" &nbsp;|&nbsp; Lead exchange: {escape(exchange)}" if exchange else ""))
             block = [Paragraph(head, body_style)]
             if s.get('note'):
                 block.append(Paragraph(f"Note: {escape(str(s['note']))}", small_style))
-            n_pieces = max(1, int(np.ceil((s1 - s0) / CHUNK_SEC - 1e-6)))
-            step = (s1 - s0) / n_pieces              # equal pieces: 15 s -> 3 x 5 s
-            pieces = [(s0 + k * step, s0 + (k + 1) * step) for k in range(n_pieces)]
+            # rows of the strip's orientation (E82): fixed-width continuous
+            # rows (7 s vertical, 10 s horizontal); only the final row may
+            # be shorter. Manual lengths are already whole row multiples,
+            # while auto strips can end with a remainder.
+            orient = strip_orientation(s)
+            row_sec = float(ROW_SEC[orient])
+            n_pieces = max(1, int(np.ceil((s1 - s0) / row_sec - 1e-9)))
+            pieces = [(s0 + k * row_sec, min(s1, s0 + (k + 1) * row_sec))
+                      for k in range(n_pieces)]
             images = []
             for k, (p0, p1) in enumerate(pieces):
                 last = k == len(pieces) - 1
-                path = os.path.join(session_dir, f"{_PNG_PREFIX}{i}_{k}.png")
+                path = os.path.join(png_dir, f"{_PNG_PREFIX}{i}_{k}.png")
                 context = ({'t0': c0, 't1': c1, 's0': s0, 's1': s1, 'signal': ctx_sig, 'lead': ctx_lead}
                            if last else None)
-                w, h = _render_piece(path, p0, p1, leads, sig, r0, fs, gains, beats, clock, context)
+                w, h = _render_piece(path, p0, p1, leads, sig, r0, fs, gains, beats, clock, context, orient)
                 images.append(Image(path, width=w*mm, height=h*mm))
-            out.append(KeepTogether(block + images[:1] + [Spacer(1, 4*mm)]))
+            parts = [KeepTogether(block + images[:1] + [Spacer(1, 4*mm)])]
             for img in images[1:]:
-                out += [img, Spacer(1, 4*mm)]
+                parts += [img, Spacer(1, 4*mm)]
+            if landscape_template:
+                # a new page when the strip's orientation is not the page's
+                land = orient == 'horizontal'
+                if land != on_landscape:
+                    out += [NextPageTemplate(landscape_template if land else portrait_template), PageBreak()]
+                    on_landscape = land
+                if land:
+                    # every page the strip runs onto landscape too: the
+                    # report's doc (a SimpleDocTemplate) makes each new page
+                    # its 'Later' template unless told otherwise
+                    parts = [x for p in parts for x in (NextPageTemplate(landscape_template), p)]
+            out += parts
+        if on_landscape:
+            out.append(NextPageTemplate(portrait_template))     # the next section upright
         return out
     finally:
         reader.close()
+
+
+def _patient_info(session_dir: str) -> dict:
+    """The recording's patient details as the app reads them for its
+    report (holter_ui._load_patient_info_from_session); {} when they cannot
+    be read."""
+    try:
+        from .holter_ui import _load_patient_info_from_session
+        return _load_patient_info_from_session(session_dir) or {}
+    except Exception as e:
+        print(f"[ECG Strips] Patient details unavailable: {e}")
+        return {}
+
+
+def strip_pdf(session_dir: str, strip: dict, out_path: str):
+    """One strip on its own A4 page(s), for the Add Event popup's "Export as
+    pdf" / "Instant print" (2026-12-17, E80): its block exactly as on the
+    report's ECG STRIPS page (strip_flowables(only=strip)) under an "ECG
+    STRIP" title -- landscape pages for a horizontal strip (2026-12-18,
+    E82) -- in the report's styles, with the report's header line
+    (recording start date / time, patient name:
+    report_generator._page_chrome_recording_start /
+    _page_chrome_patient_name) and footer. The strip images go to a
+    temporary folder, removed after. Raises when it cannot be made."""
+    import shutil
+    import tempfile
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_CENTER
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.platypus import SimpleDocTemplate
+    from . import report_generator as rg
+    from .file_format import ECGHFileReader
+
+    # the report's colours and styles (report_generator._generate_pdf_report)
+    navy, dark, grey = colors.HexColor('#17324D'), colors.HexColor('#243447'), colors.HexColor('#607080')
+    orange, panel, border = colors.HexColor('#E65100'), colors.HexColor('#EEF2F5'), colors.HexColor('#C9D3DC')
+    base = getSampleStyleSheet()['Normal']
+    title = ParagraphStyle('Title', parent=base, fontSize=18, leading=22, textColor=navy,
+                           fontName='Helvetica-Bold', alignment=TA_CENTER, spaceAfter=3*mm)
+    body = ParagraphStyle('Body', parent=base, fontSize=8.6, leading=11.2, textColor=dark, spaceAfter=0.8*mm)
+    small = ParagraphStyle('Small', parent=base, fontSize=7.5, leading=10, textColor=grey)
+
+    reader = ECGHFileReader(os.path.join(session_dir, 'recording.ecgh'))
+    try:
+        duration = float(reader.duration_sec)
+    finally:
+        reader.close()
+    start_dt, _ = rg._page1_recording_times(session_dir, duration)
+    name = rg._page1_patient_fields(_patient_info(session_dir))['Patient Name']
+    pagesize = landscape(A4) if strip_orientation(strip) == 'horizontal' else A4
+    page_w, page_h = pagesize
+
+    def chrome(canvas, _doc):
+        # as the report's pages from page 2 on (report_generator._draw_page_chrome)
+        canvas.saveState()
+        canvas.setStrokeColor(border)
+        canvas.setLineWidth(0.5)
+        canvas.line(15*mm, page_h - 11*mm, page_w - 15*mm, page_h - 11*mm)
+        left_w, right_w = rg._page_chrome_recording_start(canvas, start_dt, 15*mm, page_w - 15*mm,
+                                                          page_h - 8*mm, navy)
+        rg._page_chrome_patient_name(canvas, name, page_w / 2.0, 15*mm + left_w + 6*mm,
+                                     page_w - 15*mm - right_w - 6*mm, page_h - 8*mm, navy)
+        canvas.line(15*mm, 11*mm, page_w - 15*mm, 11*mm)
+        canvas.setFont('Helvetica', 7.5)
+        canvas.setFillColor(grey)
+        canvas.drawString(15*mm, 7*mm, 'For clinical review • Generated by Holter ECG Analysis')
+        canvas.drawRightString(page_w - 15*mm, 7*mm, f'Page {canvas.getPageNumber()}')
+        canvas.restoreState()
+
+    tmp = tempfile.mkdtemp(prefix='holter_strip_')
+    try:
+        story = strip_flowables(session_dir, title, body, small, orange, border, panel, dark,
+                                only=strip, png_dir=tmp)
+        if len(story) <= 2:             # the title and its line only
+            raise ValueError("the strip is outside the recording, nothing to draw")
+        doc = SimpleDocTemplate(out_path, pagesize=pagesize, rightMargin=15*mm, leftMargin=15*mm,
+                                topMargin=14*mm, bottomMargin=14*mm,
+                                title=f"ECG strip {strip.get('label', '')} "
+                                      f"{strip.get('start_time', '')} - {strip.get('end_time', '')}")
+        doc.build(story, onFirstPage=chrome, onLaterPages=chrome)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 # ======================================================================
@@ -1063,11 +1409,14 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
 # ----------------------------------------------------------------------
 class ReportStripOverlay(QWidget):
     """Transparent layer over Full Disclosure's canvas frame that draws
-    every strip of the report as a dashed box across all leads, with its tag
+    every strip of the report as a dashed box across all leads -- its border
+    only, the trace inside left as it is (2026-12-17, the user: "strip k
+    andar fill in color nhi aan chaiye") -- with its tag
     at the bottom of the first lead's row -- clear of the segment labels (top
     of the frame) and of the HR / RR numbers the strips draw above the trace.
     The doctor's strips are tagged "STRIP", the auto ones "AUTO" (amber
-    text); a tag that would cover another one moves up. Mouse events pass
+    text), the open Add Event popup's strip (PREVIEW_SOURCE) with its times
+    only; a tag that would cover another one moves up. Mouse events pass
     through to the strips (the right-click is hit-tested by time in
     ReportStripController.strip_at_sec)."""
 
@@ -1101,7 +1450,6 @@ class ReportStripOverlay(QWidget):
         painter.setRenderHint(QPainter.Antialiasing, False)
         h = self.height()
         col = QColor(STRIP_BOX_COLOR)
-        fill = QColor(col.red(), col.green(), col.blue(), 20)
         pen = QPen(col, 2, Qt.CustomDashLine)
         pen.setDashPattern([5, 4])
         font = QFont(painter.font())
@@ -1116,7 +1464,6 @@ class ReportStripOverlay(QWidget):
                 continue
             sx = x0 + (max(a, v0) - v0) * scale
             ex = x0 + (min(b, v1) - v0) * scale
-            painter.fillRect(QRectF(sx, 0, ex - sx, h), fill)
             painter.setPen(pen)
             painter.drawLine(int(sx), 1, int(ex), 1)
             painter.drawLine(int(sx), h - 2, int(ex), h - 2)
@@ -1125,8 +1472,11 @@ class ReportStripOverlay(QWidget):
             if b <= v1:
                 painter.drawLine(int(ex), 1, int(ex), h - 2)
             auto = s.get('source') == 'auto'
-            tag = (f"{'AUTO' if auto else 'STRIP'}  {s.get('label', '')}  "
-                   f"{s.get('start_time', '')} - {s.get('end_time', '')}")
+            if s.get('source') == PREVIEW_SOURCE:     # not added yet: no label
+                tag = f"{s.get('start_time', '')} - {s.get('end_time', '')}"
+            else:
+                tag = (f"{'AUTO' if auto else 'STRIP'}  {s.get('label', '')}  "
+                       f"{s.get('start_time', '')} - {s.get('end_time', '')}")
             tw = fm.horizontalAdvance(tag) + 10
             th = fm.height() + 4
             tx = int(sx) + 4
@@ -1149,13 +1499,101 @@ class ReportStripOverlay(QWidget):
 # ----------------------------------------------------------------------
 # Full Disclosure's side: add / edit / delete, Undo, the overlay
 # ----------------------------------------------------------------------
+# ----------------------------------------------------------------------
+# "Instant print" / "Export as pdf" helpers (the controller's _output)
+# ----------------------------------------------------------------------
+PRINT_DPI = 300                     # a printed page's resolution at most (as EDIT PREVIEW)
+_LAST_PDF_DIR = ['']                # the folder the last strip PDF went to, this run of the app
+
+
+def _without_modified(strip: dict) -> dict:
+    return {k: v for k, v in strip.items() if k != 'modified'}
+
+
+def _pdf_start_dir() -> str:
+    """Where "Export as pdf" opens: the folder used last, else Documents."""
+    d = _LAST_PDF_DIR[0]
+    if d and os.path.isdir(d):
+        return d
+    from PyQt5.QtCore import QStandardPaths
+    docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
+    return docs if docs and os.path.isdir(docs) else os.path.expanduser('~')
+
+
+def _print_pdf(parent, pdf_path: str, doc_name: str) -> Optional[str]:
+    """The Windows print dialog (A4), then every page of `pdf_path` on its
+    own sheet, fitted to the printable area and centred, rendered at the
+    printer's resolution up to PRINT_DPI -- as EDIT PREVIEW prints the report
+    (holter_edit_preview._paint_pages). Each sheet turned as its page: a
+    horizontal strip's landscape pages on landscape sheets (2026-12-18, E82;
+    the dialog opens with the first page's). The printer's name; None when
+    the dialog was cancelled. Raises when printing fails."""
+    from PyQt5.QtCore import QRect
+    from PyQt5.QtGui import QImage, QPageLayout
+    from PyQt5.QtPrintSupport import QAbstractPrintDialog, QPrintDialog, QPrinter
+    from PyQt5.QtWidgets import QApplication, QDialog
+    try:
+        import pymupdf
+    except ImportError:
+        import fitz as pymupdf
+    doc = pymupdf.open(pdf_path)
+    painter = QPainter()
+    try:
+        wide = [doc[n].rect.width > doc[n].rect.height for n in range(doc.page_count)]
+
+        def turn(n: int):
+            # before the painter starts / before each new page (Qt applies
+            # a page layout from the next page on)
+            printer.setPageOrientation(QPageLayout.Landscape if wide[n] else QPageLayout.Portrait)
+
+        printer = QPrinter(QPrinter.HighResolution)
+        printer.setDocName(doc_name)
+        printer.setPageSize(QPrinter.A4)
+        if wide:
+            turn(0)
+        dlg = QPrintDialog(printer, parent)
+        dlg.setWindowTitle("Print strip")
+        dlg.setOption(QAbstractPrintDialog.PrintPageRange, False)
+        if dlg.exec_() != QDialog.Accepted:
+            return None
+        dpi = max(72, min(int(printer.resolution()), PRINT_DPI))
+        if wide:
+            turn(0)
+        if not painter.begin(printer):
+            raise RuntimeError("the printer could not be started")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            for n in range(doc.page_count):
+                if n:
+                    turn(n)
+                    if not printer.newPage():
+                        raise RuntimeError("the printer did not take the next page")
+                area = printer.pageRect()   # device pixels; the painter's 0, 0 is its top left
+                pix = doc[n].get_pixmap(dpi=dpi, alpha=False)
+                img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
+                size = img.size().scaled(area.width(), area.height(), Qt.KeepAspectRatio)
+                painter.drawImage(QRect((area.width() - size.width()) // 2,
+                                        (area.height() - size.height()) // 2,
+                                        size.width(), size.height()), img)
+        finally:
+            QApplication.restoreOverrideCursor()
+    finally:
+        if painter.isActive():
+            painter.end()
+        doc.close()
+    return printer.printerName() or 'the printer'
+
+
 class ReportStripController:
     """Owns one recording's strips while Full Disclosure is open: loads and
     saves the doctor's strips and the deleted auto strips, works out the
     auto strips (PART 2, on a worker thread: ~0.2 s for 1 h,
     seconds for 24-48 h), keeps the dashed boxes in step with the strips on
     screen, and runs Add / Edit / Delete (each one an Undo step of the
-    dialog)."""
+    dialog); while an Add Event / Edit popup is open, its strip is a
+    dashed box too (set_preview). The popup's "Instant print" / "Export as
+    pdf" add the strip and then print it / write it to a PDF
+    (output_from_dialog)."""
 
     def __init__(self, fd_dialog, canvas_frame):
         self._fd = fd_dialog
@@ -1173,6 +1611,8 @@ class ReportStripController:
         self._auto_timer = QTimer(self.overlay)
         self._auto_timer.setInterval(200)
         self._auto_timer.timeout.connect(self._auto_poll)
+        self._preview: Optional[dict] = None    # the open Add Event popup's strip (set_preview)
+        self._preview_hide: Optional[str] = None   # id of the strip that popup edits
         self._show()
         self.check_auto(force=True)
 
@@ -1249,7 +1689,57 @@ class ReportStripController:
 
     # -- overlay -------------------------------------------------------
     def _show(self):
-        self.overlay.set_strips(self._strips + self.visible_auto())
+        shown = [s for s in self._strips + self.visible_auto()
+                 if self._preview_hide is None or s.get('id') != self._preview_hide]
+        if self._preview is not None:
+            shown.append(self._preview)
+        self.overlay.set_strips(shown)
+
+    def set_preview(self, data: Optional[dict], hide_id: Optional[str] = None,
+                    follow: bool = True):
+        """The open Add Event popup's strip as a dashed box (2026-12-17, the
+        user: "Add event option select krte hi ya space dabate hi pop up k
+        under FD vale screen par uss time se vo dashed line dikhne lag
+        jaye"): from its Strip start time and Print Len. (`data`:
+        AddEventDialog.strip_data / strip_changed), drawn again on every
+        change -- << / >> move it 1 s. Tagged with its times only; the label
+        comes when "Add Event" saves it (a STRIP box). `follow`: the screen
+        moves with a box that leaves it (_keep_in_view). `hide_id`: the
+        strip the popup edits, not drawn meanwhile. None: popup closed, box
+        gone. Never saved, not in Undo."""
+        self._preview_hide = hide_id if data is not None else None
+        self._preview = None
+        if data is not None:
+            strip = make_strip(data, self._recording_start(), self._duration())
+            if strip is not None:                   # None: start outside the recording
+                strip['source'] = PREVIEW_SOURCE
+                self._preview = strip
+        self._show()
+        self.sync_overlay()
+        if self._preview is not None and follow:
+            self._keep_in_view(self._preview)
+
+    def _keep_in_view(self, strip: dict):
+        """Scroll Full Disclosure the least that shows the whole box (a box
+        longer than the screen: its start at the screen's left edge)."""
+        go = getattr(self._fd, '_go_to_time', None)
+        win = float(getattr(self._fd, '_window_sec', 0) or 0)
+        bar = getattr(self._fd, 'time_scrollbar', None)
+        if bar is not None:
+            v0 = bar.value() / 100.0                # where the screen is going (a scroll may be queued)
+        else:
+            v0 = getattr(self._fd, '_current_start', None)
+        if not callable(go) or win <= 0 or v0 is None:
+            return
+        a, b, v0 = float(strip['start_sec']), float(strip['end_sec']), float(v0)
+        if a < v0 - 1e-6 or b - a > win:
+            target = a
+        elif b > v0 + win + 1e-6:
+            target = b - win
+        else:
+            return
+        if abs(target - v0) > 0.005:
+            go(target)
 
     def sync_overlay(self):
         """Put the dashed boxes where the strips on screen are now (called
@@ -1314,11 +1804,12 @@ class ReportStripController:
                                        'label': strip.get('label', ''), 'deleted': now})
 
     # -- Add / Edit / Delete -------------------------------------------
-    def _message(self, text: str):
+    def _message(self, text: str, warning: bool = False):
         try:
             from PyQt5.QtWidgets import QMessageBox
             from .panels.holter_hrv import themed_message_box
-            themed_message_box(self._fd, QMessageBox.Information, "Report strip", text)
+            themed_message_box(self._fd, QMessageBox.Warning if warning else QMessageBox.Information,
+                               "Report strip", text)
         except Exception as e:
             print(f"[Report Strips] {text} ({e})")
 
@@ -1348,18 +1839,27 @@ class ReportStripController:
         except ImportError:
             from ecg.holter.add_event_dialog import AddEventDialog
         start = datetime.fromtimestamp(self._recording_start())
-        dlg = AddEventDialog(self._fd, start_time=start, current_sec=float(strip.get('start_sec', 0)),
-                             hr=float(strip.get('hr') or 0))
+        dlg = AddEventDialog(self._fd, start_time=start, current_sec=float(strip.get('start_sec', 0)))
         dlg.load_strip(strip)
         if strip.get('source') == 'auto':
             dlg.event_added.connect(lambda data: self._on_auto_edited(strip, data))
         else:
             sid = strip.get('id')
             dlg.event_added.connect(lambda data: self._on_edited(sid, data))
-        dlg.exec_()
+        # the strip being edited moves with << / >> as a dashed box (set_preview)
+        hide = strip.get('id')
+        dlg.strip_changed.connect(lambda data: self.set_preview(data, hide_id=hide))
+        self.set_preview(dlg.strip_data(), hide_id=hide, follow=False)
+        try:
+            dlg.exec_()
+        finally:
+            self.set_preview(None)
 
     def _on_edited(self, sid: str, data: dict):
-        if data.get('action', 'add_event') != 'add_event':
+        # "Save"; "Instant print" / "Export as pdf" save the same way, then
+        # print the strip / write it to a PDF (2026-12-17, E80; did nothing)
+        action = data.get('action', 'add_event')
+        if action != 'add_event' and action not in self.OUTPUT_ACTIONS:
             return
         idx = next((i for i, s in enumerate(self._strips) if s.get('id') == sid), None)
         if idx is None:
@@ -1368,13 +1868,20 @@ class ReportStripController:
         if new is None:
             self._message("The strip start time is outside this recording.")
             return
-        self._push_undo("Edit strip")
-        self._strips[idx] = new
-        self._save()
-        print(f"[Report Strips] Edited {new['label']} {new['start_time']} - {new['end_time']}")
+        same = _without_modified(new) == _without_modified(self._strips[idx])
+        if not (same and action in self.OUTPUT_ACTIONS):     # only printed: no empty Undo step
+            self._push_undo("Edit strip")
+            self._strips[idx] = new
+            self._save()
+            print(f"[Report Strips] Edited {new['label']} {new['start_time']} - {new['end_time']}")
+        if action in self.OUTPUT_ACTIONS:
+            self._output_later(self._strips[idx], action)
 
     def _on_auto_edited(self, auto_strip: dict, data: dict):
-        if data.get('action', 'add_event') != 'add_event':
+        # "Save" -- and "Instant print" / "Export as pdf", which save the same
+        # way (the doctor's strip now) before printing it (2026-12-17, E80)
+        action = data.get('action', 'add_event')
+        if action != 'add_event' and action not in self.OUTPUT_ACTIONS:
             return
         new = make_strip(data, self._recording_start(), self._duration())
         if new is None:
@@ -1386,6 +1893,75 @@ class ReportStripController:
         self._save()
         print(f"[Report Strips] Auto strip {auto_strip.get('label')} saved as the doctor's: "
               f"{new['label']} {new['start_time']} - {new['end_time']}")
+        if action in self.OUTPUT_ACTIONS:
+            self._output_later(new, action)
+
+    # -- Instant print / Export as pdf (the Add Event popup) -------------
+    OUTPUT_ACTIONS = ('instant_print', 'export_pdf')
+
+    def output_from_dialog(self, data: dict, action: str) -> Optional[dict]:
+        """The popup's "Instant print" / "Export as pdf" (2026-12-17, E80; were
+        TODO: nothing was printed and the strip was not even saved): the
+        strip is added as "Add Event" adds it (the same strip already in the
+        report -- same stretch, leads and label -- not twice), then printed /
+        written to a PDF as the popup set it, once the popup has closed
+        (_output)."""
+        strip = make_strip(data, self._recording_start(), self._duration())
+        if strip is None:
+            self._message("The strip start time is outside this recording.")
+            return None
+        if not any(same_strip(s, strip) for s in self._strips):
+            strip = self.add_from_dialog(data) or strip
+        self._output_later(strip, action)
+        return strip
+
+    def _output_later(self, strip: dict, action: str):
+        QTimer.singleShot(0, lambda: self._output(strip, action))
+
+    def _output(self, strip: dict, action: str):
+        """The popup's "Export as pdf": the strip's page(s) (strip_pdf) to a
+        file the doctor names (first time the Documents folder, then the last
+        one used); "Instant print": the Windows print dialog, then the page(s)
+        to the printer (_print_pdf). A message says where it went."""
+        import shutil
+        import tempfile
+        from PyQt5.QtWidgets import QApplication, QFileDialog
+        sd = self.session_dir
+        if not sd:
+            return
+        stem = os.path.basename(os.path.normpath(sd)) or 'recording'
+        name = f"{stem}_strip_{str(strip.get('start_time', '')).replace(':', '-')}"
+        path = ''
+        if action == 'export_pdf':
+            path, _ = QFileDialog.getSaveFileName(self._fd, "Export strip as PDF",
+                                                  os.path.join(_pdf_start_dir(), name + '.pdf'),
+                                                  "PDF files (*.pdf)")
+            if not path:
+                return
+            if not path.lower().endswith('.pdf'):
+                path += '.pdf'
+            _LAST_PDF_DIR[0] = os.path.dirname(path)
+        tmp = tempfile.mkdtemp(prefix='holter_strip_pdf_')
+        try:
+            pdf = os.path.join(tmp, name + '.pdf')
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                strip_pdf(sd, strip, pdf)
+            finally:
+                QApplication.restoreOverrideCursor()
+            if action == 'export_pdf':
+                shutil.copyfile(pdf, path)
+                self._message(f"The strip was saved as a PDF:\n{path}")
+            else:
+                printer = _print_pdf(self._fd, pdf, f"ECG strip {strip.get('label', '')} "
+                                                    f"{strip.get('start_time', '')}")
+                if printer is not None:
+                    self._message(f"The strip was sent to {printer}.")
+        except Exception as e:
+            what = "save the PDF" if action == 'export_pdf' else "print the strip"
+            self._message(f"Could not {what}:\n{e}", warning=True)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def delete(self, strip: dict):
         if strip.get('source') == 'auto':

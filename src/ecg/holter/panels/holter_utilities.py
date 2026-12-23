@@ -89,16 +89,18 @@ from PyQt5.QtWidgets import (
 
 from ..holter_helpers import (
     UI_ACCENT, UI_BG, UI_BORDER, UI_MUTED, UI_PANEL, UI_PANEL_ALT, UI_TEXT, _card_style, _card_title_style,
-    _format_system_time, _recording_start_time, _sec_to_hms, _style_btn, _table_style,
+    _format_system_time, _recording_start_time, _sec_to_hms, _style_active_btn, _style_btn, _table_style,
 )
 from ..theme import COL_GREEN, COL_YELLOW
 from .holter_st import _TrendProgressDialog
+from .holter_lorenz import RRTrendCanvas
 
 # (button text, icon kind, page title) -- top to bottom; the text breaks
 # where the button shows it (the title is also the button's tooltip)
 _TOOLS = (
     ("QT\nDispersion", 'QTD', "QT Dispersion"),
-    ("Sleep\nApnea", 'APNEA', "Sleep Apnea"),
+    ("HR\nTrend", 'HR', "Heart Rate Trend"),
+    ("HRT", 'HRT', "Heart Rate Turbulence"),
 )
 _BTN_W, _BTN_H = 74, 88        # HRV's are 74 x 74 (one line of text)
 
@@ -133,10 +135,34 @@ def _tool_icon(kind: str) -> QIcon:
         f.setBold(True)
         p.setFont(f)
         p.drawText(QRectF(16, 5, 12, 9), Qt.AlignCenter, "QT")
-    else:
+    elif kind == 'APNEA':
         p.setPen(QPen(col, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         for x, h in ((8, 4), (11, 8), (14, 13), (17, 15), (20, 11), (23, 7), (26, 4)):
             p.drawLine(x, 25, x, 25 - h)
+    elif kind == 'HR':
+        p.setPen(QPen(col, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        path = QPainterPath()
+        path.moveTo(6, 19)
+        path.lineTo(10, 19)
+        path.lineTo(12, 10)
+        path.lineTo(15, 23)
+        path.lineTo(18, 15)
+        path.lineTo(21, 19)
+        path.lineTo(26, 19)
+        p.drawPath(path)
+        f = QFont('Segoe UI')
+        f.setPixelSize(8)
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(QRectF(16, 4, 12, 8), Qt.AlignCenter, "HR")
+    else:
+        p.setPen(QPen(col, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        path = QPainterPath()
+        path.moveTo(6, 19); path.lineTo(10, 19); path.lineTo(12, 10)
+        path.lineTo(15, 23); path.lineTo(18, 15); path.lineTo(21, 19); path.lineTo(26, 19)
+        p.drawPath(path)
+        f = QFont('Segoe UI'); f.setPixelSize(8); f.setBold(True); p.setFont(f)
+        p.drawText(QRectF(16, 4, 12, 8), Qt.AlignCenter, "HRT")
     p.end()
     return QIcon(pix)
 
@@ -1949,9 +1975,310 @@ def _beat_letter(cls: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Heart Rate Turbulence
+# ---------------------------------------------------------------------------
+class _HrTrendPage(QWidget):
+    """Clinical full-recording heart-rate trend from the 12-lead beat stream."""
+    EVENT_COLUMNS = ('Lane', 'Start time', 'End time', 'Detected label')
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._session_dir = ''
+        self._result = None
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
+        title = QLabel('Heart Rate Trend')
+        title.setStyleSheet(_card_title_style())
+        root.addWidget(title)
+        self._status = QLabel('Minute-wise heart-rate trend from the analysed 12-lead beat stream.')
+        self._status.setStyleSheet(f'color:{UI_MUTED};font-size:11px;background:transparent;border:none;')
+        root.addWidget(self._status)
+        cards = QHBoxLayout()
+        self._min = QLabel('Min HR\n--')
+        self._max = QLabel('Max HR\n--')
+        self._avg = QLabel('Avg HR\n--')
+        self._brady = QLabel('Bradycardia\n--')
+        self._tachy = QLabel('Tachycardia\n--')
+        for card in (self._min, self._max, self._avg, self._brady, self._tachy):
+            card.setAlignment(Qt.AlignCenter)
+            card.setMinimumHeight(52)
+            card.setStyleSheet(f'background:{UI_PANEL};color:{UI_TEXT};border:1px solid {UI_BORDER};border-radius:7px;padding:5px;')
+            cards.addWidget(card)
+        root.addLayout(cards)
+        split = QSplitter(Qt.Horizontal)
+        left = QFrame()
+        left.setStyleSheet(f'background:{UI_PANEL};border:1px solid {UI_BORDER};border-radius:7px;')
+        ll = QVBoxLayout(left)
+        self._canvas = RRTrendCanvas(title='Heart Rate Trend (full recording)')
+        self._canvas.set_mode('HR')
+        ll.addWidget(self._canvas)
+        lane_note = QLabel('Event lanes: AFib / Flutter, Other SVT, Pause, AV Block and VT are derived from the 12-lead rhythm segments.')
+        lane_note.setWordWrap(True)
+        lane_note.setStyleSheet(f'color:{UI_MUTED};font-size:10px;background:transparent;border:none;')
+        ll.addWidget(lane_note)
+        split.addWidget(left)
+        right = QFrame()
+        right.setStyleSheet(f'background:{UI_PANEL};border:1px solid {UI_BORDER};border-radius:7px;')
+        rl = QVBoxLayout(right)
+        rt = QLabel('Rhythm events')
+        rt.setStyleSheet(_card_title_style())
+        rl.addWidget(rt)
+        self._table = QTableWidget(0, len(self.EVENT_COLUMNS))
+        self._table.setHorizontalHeaderLabels(self.EVENT_COLUMNS)
+        self._table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._table.setStyleSheet(_table_style())
+        rl.addWidget(self._table, 1)
+        split.addWidget(right)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 2)
+        root.addWidget(split, 1)
+
+    def set_session(self, session_dir: str, duration_sec: float):
+        if session_dir == self._session_dir and self._result is not None:
+            return
+        self._session_dir = session_dir or ''
+        self._result = None
+        self._table.setRowCount(0)
+        if not self._session_dir:
+            return
+        try:
+            from ..hr_trend import calculate_hr_trend
+            self._result = calculate_hr_trend(self._session_dir)
+        except Exception as exc:
+            self._status.setText(f'HR Trend unavailable: {exc}')
+            return
+        r = self._result
+        if r is None:
+            self._status.setText('HR Trend unavailable: analysed beat annotations are not present.')
+            return
+        self._canvas.set_mode('HR')
+        self._canvas.set_beats(r['beats'], r['classes'], r['start_epoch'])
+        fmt = lambda value: '--' if value is None else f'{value:.0f} bpm'
+        self._min.setText(f"Min HR\n{fmt(r['min_hr'])}")
+        self._max.setText(f"Max HR\n{fmt(r['max_hr'])}")
+        self._avg.setText(f"Avg HR\n{fmt(r['avg_hr'])}")
+        self._brady.setText(f"Bradycardia\n{r['brady_count']} ({r['brady_percent']:.2f}%)")
+        self._tachy.setText(f"Tachycardia\n{r['tachy_count']} ({r['tachy_percent']:.2f}%)")
+        self._status.setText('Heart-rate values use readable RR intervals; rhythm events use the analysed 12-lead rhythm classification.')
+        for row, event in enumerate(r['events']):
+            self._table.insertRow(row)
+            values = (event['lane'], _format_system_time(self._session_dir, event['start']),
+                      _format_system_time(self._session_dir, event['end']), event['label'])
+            for col, value in enumerate(values):
+                self._table.setItem(row, col, QTableWidgetItem(value))
+
+
+class _HrtTachogramCanvas(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._mean = np.full(21, np.nan)
+        self._minimum = np.full(21, np.nan)
+        self._maximum = np.full(21, np.nan)
+        self.setMinimumHeight(280)
+        self.setStyleSheet(f"background:{UI_BG};")
+
+    def set_values(self, values, minimum=None, maximum=None):
+        self._mean = np.asarray(values if values is not None else [], dtype=float)
+        self._minimum = np.asarray(minimum if minimum is not None else self._mean, dtype=float)
+        self._maximum = np.asarray(maximum if maximum is not None else self._mean, dtype=float)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor(UI_BG))
+        left, right, top, bottom = 54, self.width() - 20, 24, self.height() - 40
+        if right <= left or bottom <= top:
+            return
+        finite = np.isfinite(self._mean)
+        if not finite.any():
+            p.setPen(QColor(UI_MUTED))
+            p.drawText(self.rect(), Qt.AlignCenter, "No eligible isolated PVC sequence")
+            return
+        vals = np.concatenate((self._minimum[np.isfinite(self._minimum)],
+                               self._maximum[np.isfinite(self._maximum)]))
+        lo = min(0.0, float(np.min(vals)) - 40.0)
+        hi = max(1000.0, float(np.max(vals)) + 40.0)
+        def px(i):
+            return left + i / max(1, len(self._mean) - 1) * (right - left)
+        def py(v):
+            return bottom - (float(v) - lo) / max(1.0, hi - lo) * (bottom - top)
+        p.setPen(QPen(QColor(UI_BORDER), 1))
+        for v in np.linspace(lo, hi, 5):
+            y = py(v)
+            p.drawLine(left, int(y), right, int(y))
+            p.setPen(QColor(UI_MUTED))
+            p.drawText(4, int(y) + 4, f"{v:.0f}")
+            p.setPen(QPen(QColor(UI_BORDER), 1))
+        p.setPen(QColor(UI_MUTED))
+        for i in range(len(self._mean)):
+            x = px(i)
+            p.drawText(int(x) - 8, bottom + 20, str(i - 3))
+        def line(values, color, width, dots=False):
+            p.setPen(QPen(QColor(color), width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            path = QPainterPath()
+            started = False
+            for i, v in enumerate(values):
+                if not np.isfinite(v):
+                    started = False
+                    continue
+                point = QPointF(px(i), py(v))
+                if not started:
+                    path.moveTo(point)
+                    started = True
+                else:
+                    path.lineTo(point)
+            p.drawPath(path)
+            if dots:
+                p.setBrush(QColor(color))
+                p.setPen(Qt.NoPen)
+                for i, v in enumerate(values):
+                    if np.isfinite(v):
+                        p.drawEllipse(QPointF(px(i), py(v)), 2.6, 2.6)
+        line(self._minimum, '#6B7280', 1.0)
+        line(self._maximum, '#6B7280', 1.0)
+        line(self._mean, '#4DA3FF', 2.2, True)
+        p.setPen(QColor(UI_TEXT))
+        p.drawText(left, 14, "RR Tendency (min / mean / max, ms)")
+        p.setPen(QColor('#4DA3FF'))
+        p.drawText(right - 175, 14, "Mean")
+        p.setPen(QColor('#6B7280'))
+        p.drawText(right - 125, 14, "Min / Max")
+        p.end()
+
+
+class _HrtPage(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._session_dir = ""
+        self._result = None
+        self.setStyleSheet(f"background:{UI_BG};")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
+        title = QLabel("Heart Rate Turbulence (HRT)")
+        title.setStyleSheet(_card_title_style())
+        root.addWidget(title)
+        self._status = QLabel("HRT uses isolated PVCs and the following sinus RR intervals.")
+        self._status.setWordWrap(True)
+        self._status.setStyleSheet(f"color:{UI_MUTED};font-size:11px;background:transparent;border:none;")
+        root.addWidget(self._status)
+        self._chart = _HrtTachogramCanvas()
+        chart_row = QHBoxLayout()
+        chart_row.addWidget(self._chart, 1)
+        result_box = QFrame()
+        result_box.setStyleSheet(f"background:{UI_PANEL};border:1px solid {UI_BORDER};border-radius:7px;")
+        result_layout = QVBoxLayout(result_box)
+        result_title = QLabel("HRT Result")
+        result_title.setAlignment(Qt.AlignCenter)
+        result_layout.addWidget(result_title)
+        self._result_summary = QLabel("TO (%)\n--\n\nTS (ms/RR)\n--\n\nReference\nTO < 0.00%\nTS > 2.50")
+        self._result_summary.setStyleSheet(f"color:{UI_TEXT};font-size:11px;background:transparent;border:none;")
+        result_layout.addWidget(self._result_summary)
+        result_layout.addStretch(1)
+        chart_row.addWidget(result_box)
+        root.addLayout(chart_row, 1)
+        cards = QHBoxLayout()
+        self._to = QLabel("TO\n--")
+        self._ts = QLabel("TS\n--")
+        self._events = QLabel("Eligible PVCs\n--")
+        self._classification = QLabel("Status\n--")
+        for card in (self._to, self._ts, self._events, self._classification):
+            card.setAlignment(Qt.AlignCenter)
+            card.setMinimumHeight(54)
+            card.setStyleSheet(f"background:{UI_PANEL};color:{UI_TEXT};border:1px solid {UI_BORDER};border-radius:7px; padding:5px;")
+            cards.addWidget(card)
+        root.addLayout(cards)
+        self._table = QTableWidget(0, 6)
+        self._table.setHorizontalHeaderLabels(["Index", "PVC time", "TO (%)", "TS (ms/RR)", "Coupling (ms)", "Pause (ms)"])
+        self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._table.horizontalHeader().setStretchLastSection(True)
+        self._table.setStyleSheet(_table_style())
+        root.addWidget(self._table, 1)
+        self._review_btn = QPushButton("Open selected PVC in 12-lead Full Disclosure")
+        self._review_btn.setStyleSheet(_style_active_btn())
+        self._review_btn.setEnabled(False)
+        self._review_btn.clicked.connect(self._open_selected_event)
+        self._table.itemSelectionChanged.connect(lambda: self._review_btn.setEnabled(bool(self._table.selectedItems())))
+        root.addWidget(self._review_btn)
+        note = QLabel("Reference: TO < 0% and TS > 2.5 ms/RR. HRT is not reliable with fewer than 5 eligible PVCs; clinical interpretation requires physician review.")
+        note.setWordWrap(True)
+        note.setStyleSheet(f"color:{UI_MUTED};font-size:10px;background:transparent;border:none;")
+        root.addWidget(note)
+
+    def set_session(self, session_dir: str, duration_sec: float):
+        if session_dir == self._session_dir and self._result is not None:
+            return
+        self._session_dir = session_dir or ""
+        self._result = None
+        self._table.setRowCount(0)
+        if not self._session_dir:
+            return
+        try:
+            from ..hrt_analysis import hrt_from_session
+            self._result = hrt_from_session(self._session_dir)
+        except Exception as exc:
+            self._status.setText(f"HRT unavailable: {exc}")
+            return
+        r = self._result
+        if r is None:
+            self._status.setText("HRT unavailable: analysed beat annotations are not present.")
+            return
+        self._chart.set_values(r['tachogram'], r.get('tachogram_min'), r.get('tachogram_max'))
+        self._to.setText(f"TO\n{r['to']:.2f}%" if r['to'] is not None else "TO\n--")
+        self._ts.setText(f"TS\n{r['ts']:.2f} ms/RR" if r['ts'] is not None else "TS\n--")
+        self._events.setText(f"Eligible PVCs\n{r['eligible_pvcs']} / {r['total_pvcs']}")
+        self._classification.setText(f"Status\n{r['classification']}")
+        self._result_summary.setText(
+            f"TO (%)\n{r['to']:.2f}" if r['to'] is not None else "TO (%)\n--"
+        )
+        self._result_summary.setText(
+            (f"TO (%)\n{r['to']:.2f}\n\nTS (ms/RR)\n{r['ts']:.2f}\n\n"
+             "Reference\nTO < 0.00%\nTS > 2.50")
+            if r['to'] is not None and r['ts'] is not None else
+            "TO (%)\n--\n\nTS (ms/RR)\n--\n\nReference\nTO < 0.00%\nTS > 2.50")
+        self._status.setText(f"{r['status']}. HRT is calculated from the existing 12-lead beat classification and doctor-edited labels.")
+        for row, event in enumerate(r['events']):
+            self._table.insertRow(row)
+            values = (str(row + 1), _format_system_time(self._session_dir, event['timestamp']),
+                      f"{event['to']:.2f}", f"{event['ts']:.2f}" if event.get('ts') is not None else '--',
+                      f"{event['coupling_ms']:.0f}", f"{event['pause_ms']:.0f}")
+            for col, value in enumerate(values):
+                self._table.setItem(row, col, QTableWidgetItem(value))
+
+    def _open_selected_event(self):
+        rows = self._table.selectionModel().selectedRows()
+        if not rows or not self._result:
+            return
+        event = self._result['events'][rows[0].row()]
+        window = self
+        while window.parentWidget() is not None:
+            window = window.parentWidget()
+        try:
+            engine = getattr(window, '_replay_engine', None)
+            if engine is None:
+                return
+            from ..holter_full_disclosure import HolterFullDisclosureDialog
+            dialog = HolterFullDisclosureDialog(engine, window)
+            record_settings = getattr(window, '_last_record_settings', None)
+            if record_settings:
+                dialog.apply_record_settings(record_settings)
+            dialog._go_to_time(float(event['timestamp']))
+            dialog.exec_()
+        except Exception as exc:
+            self._status.setText(f"12-lead review unavailable: {exc}")
+
+
+# ---------------------------------------------------------------------------
 # the tab
 # ---------------------------------------------------------------------------
 class HolterUtilitiesPanel(QWidget):
+    formula_changed = pyqtSignal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setStyleSheet(f"background:{UI_BG};")
@@ -1961,18 +2288,26 @@ class HolterUtilitiesPanel(QWidget):
         root.addWidget(self._build_nav())
         self._pages = QStackedWidget()
         self._qtd = _QtDispersionPage()
+        self._qtd._formula_combo.currentTextChanged.connect(self.formula_changed.emit)
         self._pages.addWidget(self._qtd)
-        self._apnea = _SleepApneaPage()
-        self._pages.addWidget(self._apnea)
+        self._hr_trend = _HrTrendPage()
+        self._pages.addWidget(self._hr_trend)
+        self._hrt = _HrtPage()
+        self._pages.addWidget(self._hrt)
         root.addWidget(self._pages, 1)
 
     def set_session(self, session_dir: str, duration_sec: float):
         """The opened recording (HolterMainWindow._refresh_ui)."""
         self._qtd.set_session(session_dir, duration_sec)
-        self._apnea.set_session(session_dir, duration_sec)
+        self._hr_trend.set_session(session_dir, duration_sec)
+        self._hrt.set_session(session_dir, duration_sec)
+
+    def selected_qtc_formula(self) -> str:
+        """Formula selected by the doctor for the QT report."""
+        return self._qtd._formula_combo.currentText() or 'Bazett'
 
     def _build_nav(self) -> QFrame:
-        """The QT Dispersion / Sleep Apnea side buttons, as the HRV tab's
+        """The QT Dispersion / HR Trend / HRT side buttons, as the HRV tab's
         HRV-TD / HRV-FD."""
         nav = QFrame()
         nav.setObjectName("utilitiesNav")
@@ -2008,6 +2343,6 @@ class HolterUtilitiesPanel(QWidget):
         return nav
 
     def _show_tool(self, i: int):
-        """QT Dispersion (0) / Sleep Apnea (1)."""
+        """QT Dispersion / Heart Rate Trend / HRT."""
         self._pages.setCurrentIndex(i)
         self._btns[i].setChecked(True)

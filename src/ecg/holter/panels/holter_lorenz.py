@@ -346,7 +346,9 @@ class FreehandLorenzCanvas(LorenzCanvas):
     cache's code fingerprint, and any change there marks every recording
     "Not analyzed" (PENDING_WORK item 3).
     Only in the "complete" view: the time-sharing view draws 16 small plots
-    the selection has no map for, and keeps LorenzCanvas's ellipse."""
+    the selection has no map for, and keeps LorenzCanvas's ellipse.
+    Axis (2026-12-18, E83): the scatter opens zoomed out, 0 .. 2000 ms,
+    not on a close-up of the main cluster (_get_axis_range)."""
 
     _LASSO_LINE = QColor(0, 220, 255)            # the old ellipse's outline colour
     _LASSO_FILL = QColor(110, 110, 110, 90)      # grey, light enough to see the dots under it
@@ -364,6 +366,49 @@ class FreehandLorenzCanvas(LorenzCanvas):
         self._lasso = []
         self._lasso_drawing = False
 
+    # the axis (2026-12-18, E83): every scatter opens zoomed out
+    def _get_axis_range(self):
+        """(x_min, x_max, y_min, y_max), in ms. Lorenz view: at zoom 1 --
+        how the LORENZ, OVERVIEW and REPLAY scatters open, and after Reset
+        Zoom or an RR Display Range pick -- the whole range, 0 .. the top of
+        the RR Display Range (2000 ms on Auto). Was (LorenzCanvas): the
+        5th..95th percentile of the dots +-50 ms, a close-up of the main
+        cluster (e.g. 650..1150 ms) the user had to wheel out of.
+        Zooming in (wheel, Zoom menu; down to LorenzCanvas's 0.2, a 400 ms
+        window on Auto) narrows the window around the middle of the dots
+        (_dots_centre), slid back inside 0 .. top where it would cross an
+        end; zooming out stops at 1 (wheelEvent, _do_zoom), the opening
+        view; were the level above 1 the window would widen from 0. The
+        zoom level is not
+        reset by set_data (LorenzCanvas), so a filter button keeps it.
+        DeltaRR view: LorenzCanvas's, unchanged."""
+        if self._view_mode == "delta_rr":
+            return super()._get_axis_range()
+        top = float(self._rr_range[1])
+        width = top * self._zoom_level
+        if width >= top:
+            return 0.0, width, 0.0, width
+        lo = min(max(0.0, self._dots_centre() - width / 2.0), top - width)
+        return lo, lo + width, lo, lo + width
+
+    def _dots_centre(self):
+        """The middle of the dots, in ms, that zooming in closes on: the
+        middle of the x_range the tab passed (LORENZ, REPLAY: lorenz_beats.
+        plot_range, the shown RRs' 5th..95th percentile +-50 ms); with none
+        (OVERVIEW, REPLAY's live-signal scatter) the same worked out here
+        from the dots within the RR Display Range, their median when the
+        5th..95th are under 250 ms apart."""
+        if self._x_range is not None:
+            return (self._x_range[0] + self._x_range[1]) / 2.0
+        rr_lo, rr_hi = self._rr_range
+        vals = [v for v in self._x + self._y if rr_lo <= v <= rr_hi]
+        if not vals:
+            return (rr_lo + rr_hi) / 2.0
+        lo, hi = float(np.percentile(vals, 5)), float(np.percentile(vals, 95))
+        if hi - lo < 250:
+            return float(np.median(vals))
+        return (max(0.0, lo - 50.0) + hi + 50.0) / 2.0
+
     # the shape is in pixels: anything that moves or replaces the dots drops it
     def set_data(self, *args, **kwargs):
         self._clear_lasso()
@@ -372,6 +417,16 @@ class FreehandLorenzCanvas(LorenzCanvas):
     def wheelEvent(self, event):
         self._clear_lasso()
         super().wheelEvent(event)
+        self._zoom_level = min(1.0, self._zoom_level)
+
+    # 2026-12-18 (E83, user: "first time ... zoom out nhi kr skta / sirf zoom
+    # in krna chaiye / jab zoomed in ho toh zoom out hona chaiye back to
+    # default tak"): wheel down / Zoom Out stop at zoom 1, the view the plot
+    # opens with (0 .. 2000 ms); LorenzCanvas let them go on to 5x. Both
+    # views (Lorenz, DeltaRR).
+    def _do_zoom(self, zoom_in):
+        super()._do_zoom(zoom_in)
+        self._zoom_level = min(1.0, self._zoom_level)
 
     def resizeEvent(self, event):
         self._clear_lasso()
@@ -586,8 +641,6 @@ class HolterLorenzPanel(QWidget):
         for key, lbl in [
             ("all", "All"),
             ("N", "N"),
-            ("S", "S"),
-            ("V", "V"),
             ("P", "P"),
             ("AF", "AF"),
             ("X", "X"),
@@ -604,6 +657,50 @@ class HolterLorenzPanel(QWidget):
             self._filter_btns[key] = btn
             _i = len(self._filter_btns) - 1
             btn_row.addWidget(btn, _i // 4, _i % 4)
+
+        # S is a compact dropdown: SVE/PAC or atrial escape.
+        s_btn = QToolButton()
+        s_btn.setText("S")
+        s_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        s_btn.setPopupMode(QToolButton.MenuButtonPopup)
+        s_btn.setCheckable(True)
+        s_btn.setFixedSize(72, 28)
+        s_btn.setToolTip("Supraventricular beats: SVE/PAC or atrial escape")
+        s_menu = QMenu(s_btn)
+        s_menu.setStyleSheet(f"QMenu{{background:{UI_PANEL};color:{UI_TEXT};border:1px solid {UI_BORDER};}}"
+                             f"QMenu::item{{padding:5px 18px;}}QMenu::item:selected{{background:#1E3A5F;}}")
+        s_act = s_menu.addAction("S    SVE (PAC)")
+        se_act = s_menu.addAction("AE   Atrial escape")
+        s_act.triggered.connect(lambda _=False: self._set_lorenz_filter("S"))
+        se_act.triggered.connect(lambda _=False: self._set_lorenz_filter("AE"))
+        s_btn.setMenu(s_menu)
+        s_btn.setStyleSheet(_style_filter_btn(active=False).replace("QPushButton", "QToolButton"))
+        self._filter_btns["S"] = s_btn
+        _i = len(self._filter_btns) - 1
+        btn_row.addWidget(s_btn, _i // 4, _i % 4)
+
+        # V is a compact clinical dropdown: ordinary ventricular ectopy (V)
+        # or ventricular escape (VE).
+        v_btn = QToolButton()
+        v_btn.setText("V")
+        v_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        v_btn.setPopupMode(QToolButton.MenuButtonPopup)
+        v_btn.setCheckable(True)
+        v_btn.setChecked(False)
+        v_btn.setFixedSize(72, 28)
+        v_btn.setToolTip("Ventricular beats: VE/PVC or Escape")
+        v_menu = QMenu(v_btn)
+        v_menu.setStyleSheet(f"QMenu{{background:{UI_PANEL};color:{UI_TEXT};border:1px solid {UI_BORDER};}}"
+                             f"QMenu::item{{padding:5px 18px;}}QMenu::item:selected{{background:#1E3A5F;}}")
+        v_act = v_menu.addAction("V    VE (PVC)")
+        e_act = v_menu.addAction("VE   Ventricular escape")
+        v_act.triggered.connect(lambda _=False: self._set_lorenz_filter("V"))
+        e_act.triggered.connect(lambda _=False: self._set_lorenz_filter("VE"))
+        v_btn.setMenu(v_menu)
+        v_btn.setStyleSheet(_style_filter_btn(active=False).replace("QPushButton", "QToolButton"))
+        self._filter_btns["V"] = v_btn
+        _i = len(self._filter_btns) - 1
+        btn_row.addWidget(v_btn, _i // 4, _i % 4)
         l_layout.addLayout(btn_row)
 
         # beats per class (plain text: the space under the buttons was empty)
@@ -819,7 +916,7 @@ class HolterLorenzPanel(QWidget):
         their share (the points the plot shows; plain labels when there are
         none saved)."""
         points = getattr(self, "_beat_points", None)
-        names = {"all": "All", "U": "Unidentified"}
+        names = {"all": "All", "U": "Unidentified", "VE": "VE", "AE": "AE", "JE": "JE"}
         table = getattr(self, "_class_table", None)
         if points is None:
             for k, b in self._filter_btns.items():
@@ -831,13 +928,19 @@ class HolterLorenzPanel(QWidget):
         counts = Counter(p[3] for p in points)
         total = len(points)
         for k, b in self._filter_btns.items():
-            n = total if k == "all" else counts.get(k, 0)
-            b.setText(f"{names.get(k, k)}  {n:,}")
+            shown_key = k
+            if k == "S" and self._current_filter == "AE":
+                shown_key = "AE"
+            elif k == "V" and self._current_filter == "VE":
+                shown_key = "VE"
+            n = total if shown_key == "all" else counts.get(shown_key, 0)
+            b.setText(f"{names.get(shown_key, shown_key)}  {n:,}")
         if table is None:
             return
-        order = [k for k in ("N", "S", "V", "P", "AF", "X", "U") if counts.get(k)]
+        order = [k for k in ("N", "S", "V", "VE", "AE", "JE", "P", "AF", "X", "U") if counts.get(k)]
         table.setRowCount(len(order) + 1)
-        full = {"N": "Normal (sinus)", "S": "Supraventricular", "V": "Ventricular", "P": "Paced",
+        full = {"N": "Normal (sinus)", "S": "Supraventricular", "V": "Ventricular",
+                "VE": "Ventricular escape", "AE": "Atrial escape", "JE": "Junctional escape", "P": "Paced",
                 "AF": "AF / Atrial flutter", "X": "Artifact", "U": "Unidentified"}
         rows = [(full.get(k, class_names.get(k, k)) + f" ({k})", counts[k]) for k in order] + [("Total", total)]
         for r, (name, n) in enumerate(rows):
@@ -853,9 +956,13 @@ class HolterLorenzPanel(QWidget):
     def _set_lorenz_filter(self, key: str):
         self._current_filter = key
         for k, btn in self._filter_btns.items():
-            is_active = (k == key)
+            is_active = (k == key or (k == "V" and key == "VE") or
+                         (k == "S" and key == "AE"))
             btn.setChecked(is_active)
-            btn.setStyleSheet(_style_filter_btn(active=is_active))
+            style = _style_filter_btn(active=is_active)
+            if isinstance(btn, QToolButton):
+                style = style.replace("QPushButton", "QToolButton")
+            btn.setStyleSheet(style)
         self._apply_lorenz_filter()
 
     def _apply_lorenz_filter(self):

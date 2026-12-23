@@ -33,6 +33,9 @@ a clinical Holter counts (2026-12-04, the user's choice):
          of an SVT run is a supraventricular ectopic beat
   AF     a beat of an auto Atrial Fibrillation / Atrial Flutter segment
          (a rhythm, its beats are not SVE)
+  VE     ventricular escape (automatic escape annotation or the doctor's E
+         mark under V); AE is atrial escape and JE is junctional escape. Their
+         real long preceding R-R is retained and none is part of the N cloud
   N      a normal beat (detector 'N') anywhere else (sinus rhythm, sinus
          brady / tachy, AV blocks, BBB: their QRS is the conducted one)
   Other  anything else
@@ -54,7 +57,9 @@ from typing import List, Optional, Tuple
 
 CLASS_NAMES = {
     'N': 'normal (sinus)', 'S': 'supraventricular', 'V': 'ventricular', 'P': 'paced',
-    'AF': 'AF / atrial flutter', 'X': 'artifact', 'U': 'unidentified', 'Other': 'other',
+    'E': 'escape', 'VE': 'ventricular escape', 'AE': 'atrial escape',
+    'JE': 'junctional escape', 'AF': 'AF / atrial flutter', 'X': 'artifact',
+    'U': 'unidentified', 'Other': 'other',
 }
 
 _U_LABELS = ('Unidentified',)
@@ -96,6 +101,9 @@ def beat_classes(beats, segments) -> List[str]:
         lab = str(b.get('label', 'N'))
         if lab == 'P':
             return 'P'
+        if lab == 'E' or b.get('escape_type'):
+            return {'ventricular': 'VE', 'atrial': 'AE', 'junctional': 'JE'}.get(
+                b.get('escape_type'), 'VE')
         read = bool(b.get('edited'))         # the doctor's label: not noise
         if not read and _inside(t, vf_spans):
             return 'Other'

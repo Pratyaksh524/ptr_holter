@@ -13,8 +13,8 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
-from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QThread, QTimer, Qt, QObject, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QPixmap
+from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QRegularExpression, QThread, QTimer, Qt, QObject, pyqtSignal
+from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegularExpressionValidator
 from PyQt5.QtWidgets import (
     QApplication, QAbstractItemView, QButtonGroup, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
@@ -60,7 +60,7 @@ _MULTILINE_ROWS = ('T wave', 'ST Elevation', 'ST Depression', 'QRS Axis', 'Axis 
 
 # -- REPLAY look: KPI tiles, segmented toggles, class-coloured filters --------
 # Colours of the Lorenz classes, as LorenzCanvas draws the dots.
-_CLASS_COLORS = {"all": "#2F80ED", "N": "#00D215", "S": "#FF3333", "V": "#FF9900", "P": "#00E5FF",
+_CLASS_COLORS = {"all": "#2F80ED", "N": "#00D215", "S": "#FF3333", "V": "#FF9900", "VE": "#FF66CC", "AE": "#FF66CC", "JE": "#FF66CC", "E": "#FF66CC", "P": "#00E5FF",
                  "AF": "#FFD700", "X": "#888888", "U": "#C878FF"}
 # Accent of each summary tile: heart rate green, VE orange, SVE red, pauses
 # amber, HRV blue, the rest neutral.
@@ -251,7 +251,7 @@ class HolterReplayPanel(QWidget):
         lorenz_filter_row.setSpacing(4)
         lorenz_filter_row.setContentsMargins(0, 4, 0, 4)
         self._lorenz_class_btns = {}
-        for key, lbl in [("all", "All"), ("N", "N"), ("S", "S"), ("V", "V"), ("P", "P"), ("AF", "AF"), ("X", "X"), ("U", "Unidentified")]:
+        for key, lbl in [("all", "All"), ("N", "N"), ("P", "P"), ("AF", "AF"), ("X", "X"), ("U", "Unidentified")]:
             b = QPushButton(lbl)
             b.setCheckable(True)
             b.setToolTip(f"Show {lbl} beats" if key != "all" else "Show all beats")
@@ -263,6 +263,49 @@ class HolterReplayPanel(QWidget):
             b.clicked.connect(lambda checked=False, k=key: self._set_lorenz_class_filter(k))
             self._lorenz_class_btns[key] = b
             lorenz_filter_row.addWidget(b)
+
+        # Keep supraventricular choices together: S = PAC/SVE and E = atrial
+        # escape.  The saved E subtype remains available to the report.
+        s_btn = QToolButton()
+        s_btn.setText("S")
+        s_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        s_btn.setPopupMode(QToolButton.MenuButtonPopup)
+        s_btn.setCheckable(True)
+        s_btn.setFixedSize(72, 28)
+        s_btn.setCursor(Qt.PointingHandCursor)
+        s_btn.setToolTip("Supraventricular beats: SVE/PAC or atrial escape")
+        s_menu = QMenu(s_btn)
+        s_menu.setStyleSheet("QMenu{background:#13213A;color:#FFFFFF;border:1px solid #243552;}"
+                             "QMenu::item{padding:5px 18px;}QMenu::item:selected{background:#1E3A5F;}")
+        s_act = s_menu.addAction("S    SVE (PAC)")
+        se_act = s_menu.addAction("AE   Atrial escape")
+        s_act.triggered.connect(lambda _=False: self._set_lorenz_class_filter("S"))
+        se_act.triggered.connect(lambda _=False: self._set_lorenz_class_filter("AE"))
+        s_btn.setMenu(s_menu)
+        s_btn.setStyleSheet(_class_filter_style(False, _CLASS_COLORS.get("S", "#FFFFFF")).replace("QPushButton", "QToolButton"))
+        self._lorenz_class_btns["S"] = s_btn
+        lorenz_filter_row.addWidget(s_btn)
+
+        # Keep ventricular choices together: V = PVC/VE and E = escape.
+        v_btn = QToolButton()
+        v_btn.setText("V")
+        v_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        v_btn.setPopupMode(QToolButton.MenuButtonPopup)
+        v_btn.setCheckable(True)
+        v_btn.setFixedSize(72, 28)
+        v_btn.setCursor(Qt.PointingHandCursor)
+        v_btn.setToolTip("Ventricular beats: VE/PVC or Escape")
+        v_menu = QMenu(v_btn)
+        v_menu.setStyleSheet("QMenu{background:#13213A;color:#FFFFFF;border:1px solid #243552;}"
+                             "QMenu::item{padding:5px 18px;}QMenu::item:selected{background:#1E3A5F;}")
+        v_act = v_menu.addAction("V    VE (PVC)")
+        e_act = v_menu.addAction("VE   Ventricular escape")
+        v_act.triggered.connect(lambda _=False: self._set_lorenz_class_filter("V"))
+        e_act.triggered.connect(lambda _=False: self._set_lorenz_class_filter("VE"))
+        v_btn.setMenu(v_menu)
+        v_btn.setStyleSheet(_class_filter_style(False, _CLASS_COLORS.get("V", "#FFFFFF")).replace("QPushButton", "QToolButton"))
+        self._lorenz_class_btns["V"] = v_btn
+        lorenz_filter_row.addWidget(v_btn)
         lorenz_filter_row.addStretch()
         lw_l.addLayout(lorenz_filter_row)
         self._set_lorenz_class_filter("all")
@@ -522,8 +565,6 @@ class HolterReplayPanel(QWidget):
             "Magnifying Glass": 126,
             "Gain Settings": 110,
             "Paper speed:25mm/s": 144,
-            "Adjust strip position": 146,
-            "Strip Length:10s": 120,
         }
         tool_button_style = f"""
             QPushButton {{
@@ -550,7 +591,9 @@ class HolterReplayPanel(QWidget):
         tool_groups = [
             ("NAVIGATE", ["Patient information", "Full Disc.", "Goto Template"]),
             ("MEASURE", ["Measuring Ruler", "Parallel Ruler", "Magnifying Glass"]),
-            ("DISPLAY", ["Gain Settings", "Paper speed:25mm/s", "Strip Length:10s", "Adjust strip position"]),
+            # ("Strip Length:10s" and "Adjust strip position" removed
+            # 2026-12-18, E84, the user: "ye hata do buttons")
+            ("DISPLAY", ["Gain Settings", "Paper speed:25mm/s"]),
             # (EVENTS > "Add Event(space)" moved to the Full Disclosure
             # bottom bar, 2026-12-08, the user)
         ]
@@ -687,7 +730,7 @@ class HolterReplayPanel(QWidget):
             HolterToolHandlers.handle_paper_speed(self, btn)
             return
         
-        # Strip Length
+        # Strip Length (no button since 2026-12-18, E84; kept for any caller)
         elif "Strip Length" in tool_name:
             HolterToolHandlers.handle_strip_length(self, btn)
             return
@@ -969,6 +1012,9 @@ class HolterReplayPanel(QWidget):
         inp = QLineEdit()
         inp.setPlaceholderText("e.g.  01:23:45  or  83")
         inp.setClearButtonEnabled(True)
+        inp.setValidator(QRegularExpressionValidator(
+            QRegularExpression(r"(?:[0-9]+|[0-9]{1,2}:[0-5][0-9]:[0-5][0-9])"), inp
+        ))
         v_layout.addWidget(inp)
 
         btn_row = QHBoxLayout()
@@ -995,16 +1041,13 @@ class HolterReplayPanel(QWidget):
             return
         sec = 0.0
         try:
-            if ":" in t:
-                parts = [int(p) for p in t.split(":")]
-                if len(parts) == 3:
-                    sec = parts[0] * 3600 + parts[1] * 60 + parts[2]
-                elif len(parts) == 2:
-                    sec = parts[0] * 60 + parts[1]
-                else:
-                    sec = float(t)
+            if re.fullmatch(r"[0-9]{1,2}:[0-5][0-9]:[0-5][0-9]", t):
+                hours, minutes, seconds = (int(part) for part in t.split(":"))
+                sec = hours * 3600 + minutes * 60 + seconds
+            elif re.fullmatch(r"[0-9]+", t):
+                sec = int(t)
             else:
-                sec = float(t)
+                raise ValueError("Unsupported time format")
         except Exception:
             warn = QDialog(self)
             warn.setWindowTitle("Invalid Time")
@@ -1127,13 +1170,17 @@ class HolterReplayPanel(QWidget):
 
     def _set_lorenz_class_filter(self, key: str):
         key = str(key or "all")
-        if key not in self._lorenz_class_btns:
+        if key not in self._lorenz_class_btns and key not in {"VE", "AE", "JE", "E"}:
             key = "all"
         self._class_filter = key
         for btn_key, btn in self._lorenz_class_btns.items():
-            is_active = (btn_key == key)
+            is_active = (btn_key == key or (btn_key == "V" and key == "VE") or
+                         (btn_key == "S" and key == "AE"))
             btn.setChecked(is_active)
-            btn.setStyleSheet(_class_filter_style(is_active, _CLASS_COLORS.get(btn_key, "#FFFFFF")))
+            style = _class_filter_style(is_active, _CLASS_COLORS.get(btn_key, "#FFFFFF"))
+            if isinstance(btn, QToolButton):
+                style = style.replace("QPushButton", "QToolButton")
+            btn.setStyleSheet(style)
         if self._last_metrics_list:
             self.update_lorenz(self._last_metrics_list)
 
@@ -1201,10 +1248,15 @@ class HolterReplayPanel(QWidget):
             # each class button shows how many beats it holds
             from collections import Counter as _Counter
             _counts = _Counter(p[3] for p in beat_points)
-            _names = {"all": "All", "U": "Unidentified"}
+            _names = {"all": "All", "U": "Unidentified", "VE": "VE", "AE": "AE", "JE": "JE"}
             for _k, _b in self._lorenz_class_btns.items():
-                _n = len(beat_points) if _k == "all" else _counts.get(_k, 0)
-                _b.setText(f"{_names.get(_k, _k)}  {_n}")
+                _shown_key = _k
+                if _k == "S" and self._class_filter == "AE":
+                    _shown_key = "AE"
+                elif _k == "V" and self._class_filter == "VE":
+                    _shown_key = "VE"
+                _n = len(beat_points) if _shown_key == "all" else _counts.get(_shown_key, 0)
+                _b.setText(f"{_names.get(_shown_key, _shown_key)}  {_n}")
             xs, ys, classes, pts, rng, empty_text = plot_data(beat_points, self._class_filter)
             if xs:
                 self._lorenz_canvas.set_data(xs, ys, x_range=rng, y_range=rng, beat_classes=classes,

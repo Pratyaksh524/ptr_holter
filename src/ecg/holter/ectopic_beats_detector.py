@@ -389,6 +389,14 @@ def detect_ectopic_beats(reader, segments: Optional[List[Dict[str, Any]]] = None
         mark_r_on_t(reader, beats)
     except Exception as e:
         print(f"[Ectopic beats] R-on-T not judged: {e}")
+    # Escape beats are a separate clinical annotation.  Do not turn them into
+    # PVC/PAC labels: existing Lorenz, Template, Overview and Replay consumers
+    # continue to receive the same N/S/V/P/Q labels.
+    try:
+        from .escape_detection import classify_escape_beats
+        beats = classify_escape_beats(reader, beats, segments)
+    except Exception as e:
+        print(f"[Ectopic beats] escape classification not available: {e}")
     if path:
         _save_entry(path, beats, _spans_signature(segments))
     return beats
@@ -646,10 +654,15 @@ def pattern_beats(beats: Optional[List[Dict[str, Any]]], metrics_list=None) -> L
     (metrics.jsonl all_beats, analysis_worker._label_beat: narrow and RR <
     90% of the chunk median) were laid over the N beats -- 124 S on a
     healthy human recording (2026-10-29_16-36-56), 13 now."""
+    # Keep the escape annotation alongside the compact pattern-beat view.
+    # PVC/PAC consumers still use the same N/S/V/P/Q label; the event-list
+    # consumer needs this separate clinical annotation to show AE/VE rows.
     return [{'timestamp': float(b['timestamp']), 'label': b.get('label', 'N'),
              'rr_ms': b.get('rr_ms'), 'fixed_label': True,
              **({'pace': b['pace']} if b.get('pace') else {}),
-             **({'r_on_t': True} if b.get('r_on_t') else {})}
+             **({'r_on_t': True} if b.get('r_on_t') else {}),
+             **({'escape_type': b['escape_type']} if b.get('escape_type') in
+                ('atrial', 'junctional', 'ventricular') else {})}
             for b in beats or []]
 
 

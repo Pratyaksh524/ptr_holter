@@ -151,20 +151,32 @@ def _normalize_beat_class(label) -> str:
     raw = str(label or "").strip().upper()
     if not raw:
         return "Other"
+    if raw in {"VE", "VENTRICULAR ESCAPE"}:
+        return "VE"
+    if raw in {"AE", "ATRIAL ESCAPE"}:
+        return "AE"
+    if raw in {"JE", "JUNCTIONAL ESCAPE"}:
+        return "JE"
+    if raw in {"E", "ESCAPE", "ESCAPE BEAT"} or "ESCAPE" in raw:
+        return "E"
     if raw in {"N", "NORMAL", "SINUS"}:
         return "N"
-    if raw.startswith("S") or "SV" in raw or "PAC" in raw:
+    if raw in {"TACHY", "TACHYCARDIA"}:
+        return "Tachy"
+    if raw in {"BRADY", "BRADYCARDIA"}:
+        return "Brady"
+    # The auto "Pause" beat label (RR >= 4 s, analysis_worker._label_beat)
+    # is a separate rate-context card, not a paced beat.
+    if raw.startswith("PAUSE"):
+        return "Pause"
+    if raw.startswith("PAC") and not raw.startswith("PACED"):
+        return "S"
+    if raw.startswith("P") or "PACED" in raw:
+        return "P"
+    if raw.startswith("S") or "SV" in raw:
         return "S"
     if raw.startswith("V") or "PVC" in raw or "VENT" in raw:
         return "V"
-    # The auto "Pause" beat label (RR >= 4 s, analysis_worker._label_beat)
-    # is not a paced beat, but it starts with "P" and so fell into the
-    # Paced button below.  It goes to "Other", like the auto Tachy and
-    # Brady labels, so "P" holds paced beats only.
-    if raw.startswith("PAUSE"):
-        return "Other"
-    if raw.startswith("P") or "PACED" in raw:
-        return "P"
     if "AF" in raw or "AFL" in raw or raw in {"F", "Q"}:
         return "AF"
     if raw in {"X", "ART", "ARTIFACT", "NOISE"} or "ARTIFACT" in raw or "NOISE" in raw:

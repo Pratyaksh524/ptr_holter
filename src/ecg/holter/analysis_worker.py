@@ -336,6 +336,7 @@ class HolterAnalysisWorker(threading.Thread):
         try:
             beat_classes, template_summary, classified_events, all_beats = self._classify_beats(
                 lead_ii=best_signal,
+                lead_data=data,
                 r_peaks=r_peaks,
                 rr_intervals=rr_intervals,
                 fs=fs,
@@ -522,10 +523,15 @@ class HolterAnalysisWorker(threading.Thread):
         fs: int,
         chunk_start_sec: float,
         arrhythmias: list = None,
+        lead_data: Optional[np.ndarray] = None,
     ):
         """
         Classify beats and build lightweight template clusters for review UI.
-        Returns class_counts, template_summary, classified_events.
+        Returns class_counts, template_summary, classified_events, all_beats.
+
+        ``all_beats[].label`` is morphology (N/V/S); rate context is carried
+        separately as ``all_beats[].rate_label`` so Tachy/Brady/Pause cannot
+        create false morphology templates.
         
         When VFib (Ventricular Fibrillation) is detected, mark all beats as 'V' 
         to automatically color QRS peaks RED and display 'V' labels throughout,
@@ -561,9 +567,19 @@ class HolterAnalysisWorker(threading.Thread):
             segment = np.asarray(lead_ii[i0:i1], dtype=np.float32)
             if segment.size < 8:
                 continue
+            # Keep one common beat window for every available lead.  The
+            # clusterer receives this multi-lead representation; the selected
+            # clean lead remains the signal used for R-peak/QRS validation.
+            cluster_segment = self._multilead_template_segment(
+                lead_data, i0, i1, segment
+            )
 
             rr_prev = float(rr_ms[idx - 1]) if idx - 1 >= 0 and idx - 1 < len(rr_ms) else rr_median
-            qrs_width_ms = self._estimate_qrs_width_ms(segment, fs)
+            rr_next = float(rr_ms[idx]) if idx >= 0 and idx < len(rr_ms) else rr_median
+            selected_qrs_width_ms = self._estimate_qrs_width_ms(segment, fs)
+            qrs_width_ms = self._multilead_qrs_width_ms(
+                lead_data, i0, i1, selected_qrs_width_ms, fs
+            )
             qrs_amp = float(np.ptp(segment)) if segment.size else 0.0
             if self._qrs_validator is not None and not self._qrs_validator.is_valid({
                 'width_ms': qrs_width_ms,
@@ -573,18 +589,29 @@ class HolterAnalysisWorker(threading.Thread):
             }):
                 continue
 
-            # When VFib is detected, mark all beats as 'V' (Ventricular/VFib)
-            # This colors QRS peaks RED and displays 'V' labels throughout
+            # Keep morphology and rate context as two independent pieces of
+            # information.  A fast or slow sinus beat is still morphologically
+            # normal; it must not become a fake PVC/PAC template merely because
+            # its RR interval belongs to the Tachy/Brady range.  The rate label
+            # is retained separately for the extra rate-context cards.
             if vfib_detected:
                 label = 'V'  # Mark all beats as V during VFib
+                rate_label = None
             else:
-                label = self._label_beat(rr_prev, rr_median, qrs_width_ms)
+                rate_label = self._rate_label(rr_prev)
+                label = self._morphology_label(
+                    rr_prev, rr_median, qrs_width_ms,
+                    rate_label=rate_label, rr_next_ms=rr_next,
+                )
             class_counts[label] = class_counts.get(label, 0) + 1
+            if rate_label:
+                class_counts[rate_label] = class_counts.get(rate_label, 0) + 1
 
             t_sec = float(chunk_start_sec + (float(r) / float(fs)))
             beat_records.append({
-                'segment': segment,
+                'segment': cluster_segment,
                 'label': label,
+                'rate_label': rate_label,
                 'timestamp': round(t_sec, 3),
                 'rr_ms': round(rr_prev, 1),
                 'qrs_ms': round(qrs_width_ms, 1),
@@ -594,6 +621,19 @@ class HolterAnalysisWorker(threading.Thread):
                     'timestamp': round(t_sec, 3),
                     'label': self._event_label_from_class(label),
                     'template_label': label,
+                    'rr_ms': round(rr_prev, 1),
+                    'qrs_ms': round(qrs_width_ms, 1),
+                })
+            # Rate context is deliberately a separate event.  Do not replace
+            # the morphology event above; downstream displays can decide
+            # whether to show the extra rate event without changing the beat's
+            # N/V/S template identity.
+            if rate_label:
+                classified_events.append({
+                    'timestamp': round(t_sec, 3),
+                    'label': self._event_label_from_class(rate_label),
+                    'template_label': label,
+                    'rate_label': rate_label,
                     'rr_ms': round(rr_prev, 1),
                     'qrs_ms': round(qrs_width_ms, 1),
                 })
@@ -643,7 +683,16 @@ class HolterAnalysisWorker(threading.Thread):
                 template_rows.append(template_row)
                 print(f"[HolterWorker] Created template T{i} (key=C{i:02d}): class={cluster_label}, count={template_row['count']}, first_ts={template_row['first_timestamp']:.2f}s")
 
-        all_beats = [{'timestamp': b['timestamp'], 'label': b['label']} for b in beat_records]
+        all_beats = [
+            {
+                'timestamp': b['timestamp'],
+                'label': b['label'],
+                'rate_label': b.get('rate_label'),
+                'rr_ms': b.get('rr_ms'),
+                'qrs_ms': b.get('qrs_ms'),
+            }
+            for b in beat_records
+        ]
         return class_counts, template_rows, classified_events, all_beats
 
     @staticmethod
@@ -659,24 +708,117 @@ class HolterAnalysisWorker(threading.Thread):
         return float(width_samples) * 1000.0 / float(fs)
 
     @staticmethod
+    def _multilead_template_segment(
+        lead_data: Optional[np.ndarray],
+        start: int,
+        end: int,
+        fallback: np.ndarray,
+    ) -> np.ndarray:
+        """Build a scale-normalized, same-window template from all leads.
+
+        Template clustering should compare morphology, not ADC gain or the
+        polarity/amplitude of one lead.  Each lead is therefore centered and
+        normalized independently before the 12 lead windows are concatenated.
+        The fallback keeps direct/unit callers compatible when only one lead
+        is supplied.
+        """
+        try:
+            arr = np.asarray(lead_data, dtype=float)
+            if arr.ndim != 2 or arr.shape[1] < end or end <= start:
+                raise ValueError("invalid multi-lead window")
+            parts = []
+            for row in arr:
+                seg = np.asarray(row[start:end], dtype=float)
+                if seg.size < 8 or not np.all(np.isfinite(seg)):
+                    continue
+                centered = seg - float(np.median(seg))
+                scale = float(np.max(np.abs(centered)))
+                if scale <= 1e-9:
+                    continue
+                parts.append((centered / scale).astype(np.float32, copy=False))
+            if parts:
+                return np.concatenate(parts).astype(np.float32, copy=False)
+        except Exception:
+            pass
+        return np.asarray(fallback, dtype=np.float32)
+
+    @staticmethod
+    def _multilead_qrs_width_ms(
+        lead_data: Optional[np.ndarray],
+        start: int,
+        end: int,
+        selected_width_ms: float,
+        fs: int,
+    ) -> float:
+        """Estimate QRS width from the same beat in all usable leads.
+
+        The selected lead remains the fallback and is still used for signal
+        quality validation.  When several leads contain a measurable complex,
+        their median width is the consensus used by morphology classification;
+        an isolated noisy lead therefore cannot by itself turn N into V.
+        """
+        widths = []
+        try:
+            arr = np.asarray(lead_data, dtype=float)
+            if arr.ndim == 2 and arr.shape[1] >= end and end > start:
+                for row in arr:
+                    seg = np.asarray(row[start:end], dtype=float)
+                    if seg.size < 8 or not np.all(np.isfinite(seg)):
+                        continue
+                    if float(np.ptp(seg)) <= 1e-9:
+                        continue
+                    width = HolterAnalysisWorker._estimate_qrs_width_ms(seg, fs)
+                    if 20.0 <= width <= 300.0:
+                        widths.append(width)
+        except Exception:
+            pass
+        if len(widths) >= 3:
+            return float(np.median(widths))
+        return float(selected_width_ms)
+
+    @staticmethod
     def _label_beat(rr_prev_ms: float, rr_median_ms: float, qrs_width_ms: float) -> str:
-        # Keep per-beat rate labels aligned with the beat-exact rate rules in
-        # auto_segment_arrthymia_detection.py.  Rate-based beats must be
-        # classified before the premature/QRS-width checks below; otherwise
-        # a slow or fast beat can be incorrectly marked as PVC/PAC.
-        hr_prev = 60000.0 / max(rr_prev_ms, 1.0)
+        """Backward-compatible morphology-only beat label.
+
+        Older callers used ``_label_beat`` directly.  Rate context now lives
+        in ``_rate_label`` and is not allowed to overwrite morphology here.
+        """
+        return HolterAnalysisWorker._morphology_label(rr_prev_ms, rr_median_ms, qrs_width_ms)
+
+    @staticmethod
+    def _rate_label(rr_prev_ms: float) -> Optional[str]:
+        """Return the independent rate context for one beat's preceding RR."""
         if rr_prev_ms >= 4000.0:
             return 'Pause'
+        hr_prev = 60000.0 / max(rr_prev_ms, 1.0)
         if 15.0 <= hr_prev <= (60000.0 / 1050.0):
             return 'Brady'
         if hr_prev >= 100.0:
             return 'Tachy'
+        return None
+
+    @staticmethod
+    def _morphology_label(
+        rr_prev_ms: float,
+        rr_median_ms: float,
+        qrs_width_ms: float,
+        rate_label: Optional[str] = None,
+        rr_next_ms: Optional[float] = None,
+    ) -> str:
+        """Classify beat morphology independently of sinus rate context."""
         # Classify as V (Ventricular) if wide QRS and premature
         if qrs_width_ms >= 120 and rr_prev_ms <= rr_median_ms * 0.95:
             return 'V'
         # Classify as S (Supraventricular/PAC) if narrow QRS and significantly premature
         # Relaxed threshold from 0.85 to 0.90 to catch more S beats
         if rr_prev_ms < rr_median_ms * 0.90 and qrs_width_ms < 120:
+            # A sustained fast rhythm has many short, regular RR intervals;
+            # those are normal conducted beats in a tachycardia, not a PAC
+            # on every cycle.  Keep an isolated short interval eligible for S.
+            self_rate = HolterAnalysisWorker._rate_label(rr_next_ms) if rr_next_ms is not None else None
+            if rate_label in ('Tachy', 'Brady') and self_rate:
+                if self_rate == rate_label and abs(rr_next_ms - rr_prev_ms) <= 0.15 * max(rr_prev_ms, 1.0):
+                    return 'N'
             print(f"[HolterWorker] S beat detected: RR={rr_prev_ms:.0f}ms (median={rr_median_ms:.0f}ms), QRS={qrs_width_ms:.0f}ms")
             return 'S'
         return 'N'

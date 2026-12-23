@@ -52,9 +52,10 @@ from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, Magni
 # ---------------------------------------------------------------------------
 # Template cards from the recorded beats + the auto segment detection.
 #
-# One card per beat label.  The live beat labels (metrics.jsonl all_beats /
-# template_summary, analysis_worker._label_beat) are N / S / V / Tachy /
-# Brady / Pause only: they come from rate and QRS width and never say AF.
+# One card per beat morphology.  The live beat labels (metrics.jsonl
+# all_beats / template_summary, analysis_worker._label_beat) are N / S / V;
+# Tachy / Brady / Pause are carried separately as rate context and are shown
+# only as optional extra rate cards.  They never become morphology templates.
 # The AF, AFL and Unidentified cards therefore come from the auto segment
 # detection (auto_segment_arrthymia_detection.detect_arrhythmias, the same
 # result the "Auto Arrhythmia Detection" button shows; it is used here
@@ -516,6 +517,33 @@ def _build_template_rows(metrics_list, segments=None, reader=None, ectopic_beats
     items = {}
     for metric in metrics_list or []:
         beats = [b for b in (metric.get('all_beats') or []) if isinstance(b, dict)]
+        # New analysis records keep rate context separately from morphology:
+        # ``label`` remains N/V/S/P while ``rate_label`` can be Brady/Tachy/
+        # Pause.  Build the extra rate cards from that field so a normal sinus
+        # beat can appear in both the Normal morphology card and the relevant
+        # rate-context card without changing its morphology identity.
+        for b in beats:
+            rate_label = str(b.get('rate_label', '') or '').strip()
+            if rate_label not in ('Brady', 'Tachy', 'Pause'):
+                continue
+            ts = float(b.get('timestamp', 0.0) or 0.0)
+            if _span_kind(ts, af_spans) or _in_spans(ts, non_nsr_spans):
+                continue
+            item = items.setdefault(rate_label, {
+                'label': rate_label, 'count': 0, 'rr': [], 'qrs': [],
+                'first_timestamp': None, '_sinus_ts': None,
+            })
+            item['count'] += 1
+            item.setdefault('_rate_live_cands', []).append(ts)
+            item.setdefault('_cands', []).append(ts)
+            if item.get('_seen') is None or ts < item['_seen']:
+                item['_seen'] = ts
+            if item['first_timestamp'] is None:
+                item['first_timestamp'] = ts
+            if b.get('rr_ms') is not None:
+                item['rr'].append(float(b.get('rr_ms') or 0.0))
+            if b.get('qrs_ms') is not None:
+                item['qrs'].append(float(b.get('qrs_ms') or 0.0))
         # Recorded beats inside AF / AFL / Unidentified leave their label's
         # card (counts per label per chunk match template_summary exactly).
         moved = {}
@@ -590,17 +618,27 @@ def _build_template_rows(metrics_list, segments=None, reader=None, ectopic_beats
     # segments a rate card's beat must not have in view: all but sinus rhythm
     not_sinus_spans = sorted(non_nsr_spans + [(s, e) for s, e, _k in af_spans] + noise_spans)
     for label, item in items.items():
+        is_rate_card = label in _RATE_CARD_LABELS
         if det_times.size:
-            if label in _RATE_CARD_LABELS:
+            if is_rate_card:
                 cands = _rate_card_beats(label, det_times, det_labels, not_sinus_spans)
+                # Rate cards are an extra feature, but they must represent a
+                # valid consecutive rate pattern rather than one isolated
+                # short/long RR from the live chunk classifier.
+                item['count'] = len(cands)
+                item['_rate_cands'] = cands
+                if not cands:
+                    item['_drop'] = True
+                    continue
             elif label == 'Other':
                 cands = _other_card_beats(det_times, det_labels, segments, item.get('_cands', []),
                                           [(s, e) for s, e, _k in af_spans] + noise_spans)
             else:
                 cands = []
             # the card's own live beats the detector has as N come after
-            own = _real_card_beats(item.get('_cands', []), det_times, det_labels,
-                                   all_spans if label == 'N' else noise_spans)
+            own = [] if is_rate_card else _real_card_beats(
+                item.get('_cands', []), det_times, det_labels,
+                all_spans if label == 'N' else noise_spans)
             cands = cands + [t for t in own if t not in set(cands)]
             beat = _cleanest_view(reader, cands, list(det_times), n_times)
             if beat is not None:
@@ -643,7 +681,9 @@ def _build_template_rows(metrics_list, segments=None, reader=None, ectopic_beats
                 'first_timestamp': view_ts,
             }
 
-    rows = sorted(items.values(), key=lambda it: it['count'], reverse=True)
+    rows = sorted((it for it in items.values()
+                   if not it.get('_drop') and int(it.get('count', 0) or 0) > 0),
+                  key=lambda it: it['count'], reverse=True)
     out = []
     for i, it in enumerate(rows, start=1):
         out.append({
@@ -666,7 +706,7 @@ def _build_template_rows(metrics_list, segments=None, reader=None, ectopic_beats
 # The card classes, (label, menu title), in order -- one list for the card's
 # class box, the right-click "Template properties", the "Merge template" type
 # and the filter buttons (2026-12-08, the user: "sync ko sabko"). Tachy /
-# Brady (the auto rate cards, _rate_class) added; the Merge list's own
+# Brady / Pause (the auto rate cards, _rate_class) are extra rate cards; the Merge list's own
 # Atrial Fibrillation (Q) / Atrial Flutter (R) / Blocked PAC (O) went: R and O
 # fell under Other, and no other list had them. Atrial Flutter (AFL, the auto
 # Atrial Flutter segments' card) its own class the same day (the user): it was
@@ -681,23 +721,25 @@ _CARD_CLASSES = (
     ("X", "Artifact (X)"),
     ("Tachy", "Tachycardia (Tachy)"),
     ("Brady", "Bradycardia (Brady)"),
+    ("Pause", "Pause (Rate)"),
     ("Other", "Other"),
     ("Unidentified", "Unidentified"),
 )
 
 # -- TEMPLATE look: one colour per beat class, as the Lorenz plots draw them
-# (Tachy / Brady / AFL: their own colours since 2026-12-08 -- no Lorenz class
-# for Tachy / Brady, AFL is in the Lorenz AF class) --
+# (Tachy / Brady / Pause are extra rate-context cards, not morphology classes;
+# AFL has its own card since 2026-12-08 and is in the Lorenz AF class) --
 _TEMPLATE_CLASS_COLORS = {"all": "#2F80ED", "N": "#00D215", "S": "#FF3333", "V": "#FF9900", "P": "#00E5FF",
                           "AF": "#FFD700", "AFL": "#B8E01A", "X": "#888888", "Tachy": "#FF4FA3", "Brady": "#3D7BFF",
+                          "Pause": "#B36BFF",
                           "Other": "#9AAECB", "unidentified": "#C878FF"}
 
 
 def _card_class(label) -> str:
     """The class (filter button, colour) of a card label: Unidentified,
-    Tachy, Brady and AFL their own -- Tachy / Brady were under Other and
+    Tachy, Brady, Pause and AFL their own -- Tachy / Brady / Pause were under Other and
     AFL under AF until 2026-12-08 (the user) --, else _template_filter_key's
-    (AF for AF / F / Q, Other for Pause ...)."""
+    (AF for AF / F / Q, Other for unclassified labels)."""
     text = str(label or "").strip()
     low = text.lower()
     if low == "unidentified":
@@ -708,6 +750,8 @@ def _card_class(label) -> str:
         return "Tachy"
     if low in ("brady", "bradycardia"):
         return "Brady"
+    if low in ("pause", "pause episode"):
+        return "Pause"
     code = _template_filter_key(text)
     return "AF" if code in ("F", "Q") else code
 
@@ -861,7 +905,7 @@ class TemplateCardWidget(QFrame):
         self.id_edit.setFixedWidth(70)
         self.id_edit.setPlaceholderText("T ID")
         self.class_combo = _NoWheelComboBox()
-        # Options: _CARD_CLASSES -- N, S, V, P, AF, AFL, X, Tachy, Brady,
+        # Options: _CARD_CLASSES -- N, S, V, P, AF, AFL, X, Tachy, Brady, Pause,
         # Other, Unidentified (was Unconfirmed; Unidentified = the auto
         # detector's no-readable-signal stretches; Tachy / Brady -- the auto
         # rate cards' labels -- and AFL always in the list since 2026-12-08,
@@ -1212,6 +1256,7 @@ class HolterBeatTemplatePanel(QWidget):
             ("X", "X"),
             ("Tachy", "Tachy"),         # 2026-12-08 (the user): were under Other
             ("Brady", "Brady"),
+            ("Pause", "Pause"),
             ("Other", "Other"),
             # was "Unconfirmed" (cards marked not viewed); now the cards of
             # the auto detector's Unidentified segments (see _build_template_rows)
@@ -1231,6 +1276,7 @@ class HolterBeatTemplatePanel(QWidget):
                 "X": "Show artifact templates",
                 "Tachy": "Show tachycardia templates",
                 "Brady": "Show bradycardia templates",
+                "Pause": "Show pause rate-context templates",
                 "Other": "Show uncategorized templates",
                 "unidentified": "Show the Unidentified template (signal with no readable P / QRS / T)",
             }.get(key, text))

@@ -186,11 +186,13 @@ def nn_intervals(beats: List[dict], not_sinus_spans=None) -> Dict[str, np.ndarra
     1029.61 s (RR 400 ms, QRS 112 ms like the flutter's) gave a 568 ms "NN"
     to the first sinus beat. (When the end is exact this drops one real NN.)
     Then the 20% rule (_drop_sudden_changes)."""
-    pts = sorted((float(b.get('timestamp', 0.0)), str(b.get('label', 'N'))) for b in (beats or []))
+    pts = sorted((float(b.get('timestamp', 0.0)), str(b.get('label', 'N')),
+                  bool(b.get('escape_type'))) for b in (beats or []))
     in_rhythm = _inside_spans([p[0] for p in pts], not_sinus_spans)
     if in_rhythm.size > 1:
         in_rhythm = in_rhythm | np.concatenate(([False], in_rhythm[:-1]))   # + the first beat after a span
-    normal = [lab == 'N' and not r for (_, lab), r in zip(pts, in_rhythm)]
+    normal = [lab == 'N' and not is_escape and not r
+              for (_, lab, is_escape), r in zip(pts, in_rhythm)]
     cand_t, cand_nn, cand_chain = [], [], []
     chain = 0
     for i in range(1, len(pts)):

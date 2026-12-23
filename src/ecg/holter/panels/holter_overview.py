@@ -357,13 +357,38 @@ class HolterExpertReviewPanel(QWidget):
             got = saved_beat_classes(sd)
         if got is not None:
             self._rr_trend_full.set_beats(got[0], got[1], start_epoch)
+
+            # Use the same saved beat/class source as Replay for the Lorenz
+            # scatter.  Previously Overview supplied only RR x/y values, so
+            # LorenzCanvas correctly fell back to treating every point as N
+            # (green).  Passing the classes keeps the Overview colors in sync
+            # with Replay without changing the underlying beat classification.
+            try:
+                from ..lorenz_beats import lorenz_points, plot_data
+                beat_points = lorenz_points(sd)
+                if beat_points is not None:
+                    xs, ys, classes, pts, rng, empty_text = plot_data(beat_points, "all")
+                    self._lorenz.set_data(
+                        xs, ys, x_range=rng, y_range=rng,
+                        beat_classes=classes, rr_points=pts,
+                        empty_text=empty_text,
+                    )
+                else:
+                    self._lorenz.set_data([], [], empty_text="No RR data")
+            except Exception:
+                # Keep Overview usable if a legacy/incomplete session has no
+                # Lorenz beat cache; the trend above still uses saved beats.
+                x = [p[1] for p in rr_points[:-1]] if len(rr_points) > 1 else []
+                y = [p[1] for p in rr_points[1:]] if len(rr_points) > 1 else []
+                self._lorenz.set_data(x, y)
         else:
             self._rr_trend_full.set_points(rr_points, start_epoch)
-        
-        # Update Lorenz plot with all RR intervals from the full recording
-        x = [p[1] for p in rr_points[:-1]] if len(rr_points) > 1 else []
-        y = [p[1] for p in rr_points[1:]] if len(rr_points) > 1 else []
-        self._lorenz.set_data(x, y)
+
+            # Live/legacy fallback: no saved beat classes are available yet,
+            # so preserve the existing RR-only scatter behavior.
+            x = [p[1] for p in rr_points[:-1]] if len(rr_points) > 1 else []
+            y = [p[1] for p in rr_points[1:]] if len(rr_points) > 1 else []
+            self._lorenz.set_data(x, y)
 
         tm = {}
         for m in self._metrics:
