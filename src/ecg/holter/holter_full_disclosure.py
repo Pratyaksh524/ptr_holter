@@ -6173,11 +6173,11 @@ class HolterFullDisclosureDialog(QDialog):
             else:
                 second_start = start_sec
             second_end = second_start + 1.0
-            badges = self._ectopic_window_badges(start_sec, end_sec)
+            badges = self._ectopic_window_badges(second_start, end_sec)
             if badges is None and lead_i_canvas and hasattr(lead_i_canvas, '_beat_annotations'):
                 from ecg.holter.holter_summary_calc import get_template_beats_for_badges
                 window_beats = [b for b in lead_i_canvas._beat_annotations
-                                if start_sec <= b.get('timestamp', 0.0) <= end_sec]
+                                if second_start <= b.get('timestamp', 0.0) <= end_sec]
                 badges = get_template_beats_for_badges(window_beats, [])
             at_second = sorted(
                 (b for b in badges or []
