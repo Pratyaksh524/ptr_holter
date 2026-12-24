@@ -133,6 +133,15 @@ def build_statistics_overview(
         import matplotlib.pyplot as plt
         from matplotlib.gridspec import GridSpec
 
+        # Presentation-only change: keep the existing sizes, colours and
+        # geometry, but use a heavier font weight so the exported PDF remains
+        # legible at normal zoom and when printed.
+        plt.rcParams.update({
+            'font.weight': 'bold',
+            'axes.labelweight': 'bold',
+            'axes.titleweight': 'bold',
+        })
+
         os.makedirs(session_dir, exist_ok=True)
         path = os.path.join(session_dir, 'holter_statistics_overview.png')
 
@@ -218,7 +227,11 @@ def build_statistics_overview(
         _plot_histogram(right_axes[2], nn)
         _plot_lorenz(right_axes[3], lorenz_points)
 
-        fig.savefig(path, dpi=150, bbox_inches='tight')
+        # The overview is embedded in the PDF as an image.  At 150 dpi its
+        # small labels are resampled by the PDF preview and look blurred even
+        # though the font weight is correct.  Export at print-quality density
+        # so the text remains crisp at normal zoom and on paper.
+        fig.savefig(path, dpi=300, bbox_inches='tight')
         plt.close(fig)
         return path
     except Exception as exc:

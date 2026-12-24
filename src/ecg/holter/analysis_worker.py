@@ -263,12 +263,20 @@ class HolterAnalysisWorker(threading.Thread):
         try:
             if self._calc_metrics is not None:
                 metrics = self._calc_metrics(best_signal, fs=float(fs), instance_id=f"holter_{start_sec:.0f}")
-                result["hr_mean"] = round(float(metrics.get("heart_rate", 0)), 1)
-                result["rr_ms"] = round(float(metrics.get("rr_interval", 0)), 1)
-                result["pr_ms"] = round(float(metrics.get("pr_interval", 0)), 1)
-                result["qrs_ms"] = round(float(metrics.get("qrs_duration", 0)), 1)
-                result["qt_ms"] = round(float(metrics.get("qt_interval", 0)), 1)
-                result["qtc_ms"] = round(float(metrics.get("qtc_interval", 0)), 1)
+                # Some metric calculators legitimately return None when a
+                # fiducial point is not readable in a noisy/short window.
+                # Treat that as an unavailable metric instead of calling
+                # float(None), which used to abort the complete metric block.
+                def _metric_value(name):
+                    value = metrics.get(name)
+                    return 0.0 if value is None else float(value)
+
+                result["hr_mean"] = round(_metric_value("heart_rate"), 1)
+                result["rr_ms"] = round(_metric_value("rr_interval"), 1)
+                result["pr_ms"] = round(_metric_value("pr_interval"), 1)
+                result["qrs_ms"] = round(_metric_value("qrs_duration"), 1)
+                result["qt_ms"] = round(_metric_value("qt_interval"), 1)
+                result["qtc_ms"] = round(_metric_value("qtc_interval"), 1)
             else:
                 result["hr_mean"] = 0.0
                 result["rr_ms"] = result["pr_ms"] = result["qrs_ms"] = 0.0

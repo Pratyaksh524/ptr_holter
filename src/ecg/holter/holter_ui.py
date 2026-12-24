@@ -857,7 +857,7 @@ class HolterStartDialog(QDialog):
             QPushButton:pressed {{ background: #2F2F2F; }}
         """)
         cancel_btn.clicked.connect(self.reject)
-        start_btn = QPushButton("♥  Open ECG Workspace")
+        start_btn = QPushButton("Save Recording")
         start_btn.setCursor(Qt.PointingHandCursor)
         start_btn.setStyleSheet(f"""
             QPushButton {{
