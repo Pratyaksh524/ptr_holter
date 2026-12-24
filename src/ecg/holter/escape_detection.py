@@ -4,7 +4,9 @@ Escape beats are deliberately kept separate from PVC/PAC labels.  A beat is
 an escape candidate only when it follows a locally abnormal late RR interval;
 the detector then uses QRS width and the existing 12-lead P-wave measurement
 to distinguish ventricular, atrial and junctional origin.  Ambiguous beats
-are left untouched for physician review.
+are left untouched for physician review.  The beats that carry a junctional
+escape beat on, regular and with a normal QT and T wave, are marked as its
+junctional escape rhythm (_mark_junctional_escape_rhythm).
 """
 
 from typing import Any, Dict, List, Optional
@@ -15,6 +17,18 @@ MIN_ESCAPE_PAUSE_MS = 900.0
 ESCAPE_RATIO = 1.25
 PREMATURE_RATIO = 0.85
 RHYTHM_MIN_BEATS = 3
+
+# Junctional escape rhythm (_mark_junctional_escape_rhythm; 2026-12-24, the
+# user: "QT aur T normal ... ye condition bhi honi chaiye junctional escape
+# rhythm k liye", "Rhythm regular ... ye bhi condition honi chaiye"): every
+# RR between its beats within RHYTHM_RR_TOL of their median, QTc (Bazett) at
+# most QTC_NORMAL_MAX_MS -- qt_dispersion.QT_LIMITS[0], ICH E14's first
+# limit, the QT page's; kept here, not imported, so that module stays out
+# of the detector's cache fingerprint. Its beats are P-measured
+# RHYTHM_P_BLOCK at a time while it grows.
+RHYTHM_RR_TOL = 0.10
+QTC_NORMAL_MAX_MS = 450.0
+RHYTHM_P_BLOCK = 30
 
 
 def _times(beats):
@@ -35,6 +49,17 @@ def _local_baseline(intervals, i):
     around = [intervals[j] for j in range(max(0, i - 3), min(len(intervals), i + 3))
               if j not in (i, i + 1)]
     return _median(around) or _median(intervals[:i] + intervals[i + 2:])
+
+
+def _in_bad_segment(t: float, segments) -> bool:
+    """True when `t` is inside an Artifact / Unidentified / Ventricular
+    Fibrillation / Asystole segment: a long RR there comes from the
+    unreadable stretch, not from an escape."""
+    return bool(segments) and any(
+        float(s.get('start_sec', -1)) <= t <= float(s.get('end_sec', -1))
+        and str(s.get('label', '')).lower() in
+        {'artifact', 'unidentified', 'ventricular fibrillation', 'asystole'}
+        for s in segments)
 
 
 def _p_measure(reader, t: float) -> Optional[Dict[str, Any]]:
@@ -75,7 +100,9 @@ def _sinus_p_reference(reader, beats, candidate_index: int, cache):
 
 def classify_escape_beats(reader, beats: List[Dict[str, Any]],
                           segments=None) -> List[Dict[str, Any]]:
-    """Annotate readable delayed beats with ``escape_type``.
+    """Annotate readable delayed beats with ``escape_type``, and the beats of
+    a junctional escape rhythm with ``escape_rhythm``
+    (_mark_junctional_escape_rhythm).
 
     Existing ``label`` values are never changed.  The function is therefore
     safe to run after the PVC/PAC detector and safe for existing Lorenz,
@@ -121,14 +148,8 @@ def classify_escape_beats(reader, beats: List[Dict[str, Any]],
         if prev_rr < max(MIN_ESCAPE_PAUSE_MS, baseline * ESCAPE_RATIO):
             continue
         # A long RR caused by an unreadable/artifact segment is not an escape.
-        if segments:
-            t = times[i]
-            bad = any(float(s.get('start_sec', -1)) <= t <= float(s.get('end_sec', -1))
-                      and str(s.get('label', '')).lower() in
-                      {'artifact', 'unidentified', 'ventricular fibrillation', 'asystole'}
-                      for s in segments)
-            if bad:
-                continue
+        if _in_bad_segment(times[i], segments):
+            continue
         qrs = b.get('qrs_ms')
         if qrs is None:
             continue
@@ -155,11 +176,163 @@ def classify_escape_beats(reader, beats: List[Dict[str, Any]],
         b['escape_p_present'] = p_present
         b['escape_p_retrograde'] = bool(p and p.get('p_retrograde'))
         b['escape_confidence'] = 'moderate' if p is not None else 'low'
+    _mark_junctional_escape_rhythm(reader, out, times, intervals, segments)
     return out
 
 
+def _rows_at(reader, ts: List[float]) -> List[Optional[Dict[str, Any]]]:
+    """pqrst_measure.measure_beats row (P, QT) of the beat at each time in
+    `ts` (in time order), one read for all of them; None where no measured
+    beat is within 60 ms of it or the measurement failed."""
+    try:
+        from .pqrst_measure import measure_beats
+        rows = measure_beats(reader, max(0.0, ts[0] - 0.08), ts[-1] + 0.08)
+    except Exception:
+        return [None] * len(ts)
+    out = []
+    for t in ts:
+        best = min(rows, key=lambda r: abs(float(r.get('t', -1e9)) - t)) if rows else None
+        out.append(best if best is not None and abs(float(best.get('t', -1e9)) - t) <= 0.06 else None)
+    return out
+
+
+def _regular(rrs: List[float]) -> bool:
+    """Every RR within RHYTHM_RR_TOL of their median."""
+    med = _median(rrs)
+    return bool(med) and all(abs(r - med) <= RHYTHM_RR_TOL * med for r in rrs)
+
+
+def _t_wave_normal(reader, ts: List[float]) -> Optional[bool]:
+    """True when the beats at the times `ts` have neither a T Inversion nor a
+    Tall T Wave, measured and judged as the ST / T page does
+    (ischemia_detection: _read_chunk, _chunk_t_wave on these beats,
+    _t_chunk_label, _tall_t_chunk_label); False when they have one; None
+    when it cannot be measured there -- _chunk_t_wave needs at least
+    ischemia_detection._MIN_BEATS beats of one shape, a narrow QRS and a
+    regular RR."""
+    try:
+        from . import ischemia_detection as isc
+        fs = float(getattr(reader, 'fs', 500) or 500)
+        total = float(getattr(reader, 'duration_sec', 0.0) or 0.0)
+        names = list(getattr(reader, 'lead_names', []) or [])
+        if not names or total <= 0:
+            return None
+        t0, t1 = max(0.0, ts[0] - 0.5), min(total, ts[-1] + 0.7)
+        data = isc._read_chunk(reader, t0, t1, total, fs)
+        if data is None:
+            return None
+        p0 = max(0.0, t0 - isc._CHUNK_PAD_SEC)            # where _read_chunk starts
+        peaks = [int(round((t - p0) * fs)) for t in ts]
+        ref = next((n for n in ('II', 'V5', 'I', 'V6') if n in names), names[0])   # as t_wave_chunks
+        result = isc._chunk_t_wave(data, names[:data.shape[0]], fs,
+                                   lambda _x, fs=None: peaks, names.index(ref))
+        if result is None:
+            return None
+        t_mv = result[0]
+        return isc._t_chunk_label(t_mv)[0] is None and isc._tall_t_chunk_label(t_mv)[0] is None
+    except Exception:
+        return None
+
+
+def _rhythm_continues(out, intervals, times, k: int, segments) -> bool:
+    """Beat `k` could carry a junctional escape rhythm on, before its P is
+    looked at: an N beat (not an atrial / ventricular escape), narrow
+    (< WIDE_QRS_MS), at an escape rate (its RR at least MIN_ESCAPE_PAUSE_MS),
+    outside an unreadable segment."""
+    b = out[k]
+    if str(b.get('label', 'N')) != 'N' or b.get('escape_type') in ('atrial', 'ventricular'):
+        return False
+    qrs = b.get('qrs_ms')
+    if qrs is None or float(qrs) >= WIDE_QRS_MS:
+        return False
+    return intervals[k - 1] >= MIN_ESCAPE_PAUSE_MS and not _in_bad_segment(times[k], segments)
+
+
+def _mark_junctional_escape_rhythm(reader, out, times, intervals, segments) -> None:
+    """Mark the junctional escape rhythms of `out` in place. One starts at a
+    junctional escape beat (classify_escape_beats); the beats after it carry
+    it on while each is _rhythm_continues, has a measured P that is absent or
+    retrograde, and its RR is within RHYTHM_RR_TOL of the median of the RRs
+    already in it (the first one starts them). From its end, beats come off
+    until every RR between its beats is within RHYTHM_RR_TOL of their median
+    (regular). It is a junctional escape rhythm with RHYTHM_MIN_BEATS beats
+    or more, QTc (Bazett: the median QT of its beats over the square root of
+    their median RR) at most QTC_NORMAL_MAX_MS and a normal T wave
+    (_t_wave_normal) -- a QT or T wave that cannot be measured is not called
+    normal, so a run of three beats, too few for the T wave
+    (ischemia_detection._MIN_BEATS = 4), is not one. Then every beat of it gets 'escape_rhythm' True,
+    'escape_rhythm_rr_ms' and 'escape_rhythm_qtc_ms', and the beats after
+    the first become junctional escape beats (escape_type 'junctional',
+    their own pause / QRS / P, confidence 'moderate') -- so Full Disclosure
+    marks each and the report counts them (summarize_escape_beats). Labels
+    are not changed. Was: a junctional escape rhythm only where three
+    junctional escape beats came in a row, each 1.25x its neighbours' RR,
+    which a steady rhythm never gives (12 synthetic N beats at 50/min after
+    sinus at 75/min: one escape beat, no rhythm); nothing about its
+    regularity, QT or T wave was judged."""
+    n = len(out)
+    i = 0
+    while i < n:
+        if out[i].get('escape_type') != 'junctional' or out[i].get('escape_rhythm'):
+            i += 1
+            continue
+        run, rows = [i], {}
+        k = i + 1
+        while k < n:
+            block = []
+            while (k + len(block) < n and len(block) < RHYTHM_P_BLOCK and
+                   _rhythm_continues(out, intervals, times, k + len(block), segments)):
+                block.append(k + len(block))
+            if not block:
+                break
+            grown = 0
+            for x, row in zip(block, _rows_at(reader, [times[x] for x in block])):
+                if row is None or (row.get('p_present') and not row.get('p_retrograde')):
+                    break
+                rrs = [intervals[y - 1] for y in run[1:]]
+                med = _median(rrs)
+                if med and abs(intervals[x - 1] - med) > RHYTHM_RR_TOL * med:
+                    break
+                run.append(x)
+                rows[x] = row
+                grown += 1
+            if grown < len(block) or len(block) < RHYTHM_P_BLOCK:
+                break        # a beat in the block stopped it, or the next beat is no candidate
+            k = block[-1] + 1
+        while len(run) >= RHYTHM_MIN_BEATS and not _regular([intervals[y - 1] for y in run[1:]]):
+            run.pop()
+        if len(run) < RHYTHM_MIN_BEATS:
+            i += 1
+            continue
+        rr_med = _median([intervals[y - 1] for y in run[1:]])
+        first_row = _rows_at(reader, [times[i]])[0]
+        qts = [float(r['qt_ms']) for r in [first_row] + [rows[y] for y in run[1:]]
+               if r and r.get('qt_ms')]
+        qtc = (_median(qts) / (rr_med / 1000.0) ** 0.5) if qts and rr_med else None
+        if qtc is None or qtc > QTC_NORMAL_MAX_MS or not _t_wave_normal(reader, [times[y] for y in run]):
+            i += 1
+            continue
+        for y in run:
+            b = out[y]
+            b['escape_rhythm'] = True
+            b['escape_rhythm_rr_ms'] = round(rr_med, 1)
+            b['escape_rhythm_qtc_ms'] = round(qtc, 1)
+            if y != i:
+                b['escape_type'] = 'junctional'
+                b['escape_pause_ms'] = round(intervals[y - 1], 1)
+                b['escape_qrs_ms'] = round(float(b['qrs_ms']), 1)
+                b['escape_p_present'] = bool(rows[y].get('p_present'))
+                b['escape_p_retrograde'] = bool(rows[y].get('p_retrograde'))
+                b['escape_confidence'] = 'moderate'
+        i = run[-1] + 1
+
+
 def summarize_escape_beats(beats) -> Dict[str, Any]:
-    """Return report-only counts; does not alter PVC/PAC totals."""
+    """Return report-only counts; does not alter PVC/PAC totals. An escape
+    rhythm is RHYTHM_MIN_BEATS or more escape beats of one kind in a row;
+    for junctional ones each beat must be a junctional escape rhythm's
+    (_mark_junctional_escape_rhythm: regular, QT and T normal) or the
+    doctor's escape mark (beat_label_edits, confidence 'manual')."""
     names = ('atrial', 'junctional', 'ventricular')
     counts = {f'{n}_escape': 0 for n in names}
     rhythm = {f'{n}_escape_rhythm': 0 for n in names}
@@ -170,6 +343,9 @@ def summarize_escape_beats(beats) -> Dict[str, Any]:
         kind = b.get('escape_type')
         if kind in names:
             counts[f'{kind}_escape'] += 1
+        if kind == 'junctional' and not (b.get('escape_rhythm') or b.get('escape_confidence') == 'manual'):
+            kind = None      # a junctional escape beat on its own: no rhythm run
+        if kind in names:
             if kind == prev_kind:
                 run += 1
             else:

@@ -54,7 +54,9 @@ _SAME_SEC = 0.02     # a saved change finds its beat by time within this (beats 
 _V_ONLY_KEYS = ('r_on_t', 'r_on_t_index', 'r_on_t_coupling_ms', 'r_on_t_qt_ms')
 _P_ONLY_KEYS = ('pace',)
 _ESCAPE_KEYS = ('escape_type', 'escape_pause_ms', 'escape_qrs_ms',
-                'escape_p_present', 'escape_confidence')
+                'escape_p_present', 'escape_confidence',
+                # a junctional escape rhythm's beat (escape_detection)
+                'escape_rhythm', 'escape_rhythm_rr_ms', 'escape_rhythm_qtc_ms')
 
 
 def _path(session_dir: str) -> str:

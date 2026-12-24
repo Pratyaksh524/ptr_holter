@@ -5950,6 +5950,10 @@ class HolterFullDisclosureDialog(QDialog):
                     code = {'atrial': 'AE', 'ventricular': 'VE', 'junctional': 'JE'}[escape_type]
                     name = {'atrial': 'Atrial escape', 'ventricular': 'Ventricular escape',
                             'junctional': 'Junctional escape'}[escape_type]
+                    if escape_type == 'junctional' and beat.get('escape_rhythm'):
+                        # a beat of a junctional escape rhythm (escape_detection:
+                        # regular, QT and T normal)
+                        name = 'Junctional escape rhythm'
                 self._ectopic_badges.append({'timestamp': t, 'code': code, 'name': name,
                                              'color': '#FF9100' if code == 'JE' else '#FF66CC'})
             self._ectopic_badges.sort(key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
