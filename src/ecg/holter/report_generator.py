@@ -894,6 +894,26 @@ def pause_list(beat_times: Sequence[float], no_qrs: Sequence[Tuple[float, float]
     return out
 
 
+def junctional_premature_out_of_sve(beats: Sequence[Dict[str, Any]]) -> None:
+    """Take the junctional premature beats out of the report's SVE (PAC)
+    counts, in place: a beat escape_detection marked junctional premature
+    that is 'S' after the report's relabelling (its PAC label, or an SVT
+    segment's class) gets the label 'J', the MIT-BIH code of a junctional
+    premature beat. label_beat_sequences then gives it no PAC pattern, so it
+    is in no SVE count or pattern, Longest / Fastest SV run, hourly SVE
+    column, SVE strip or SVE rate. It is still a beat (Total beats, the
+    hourly Beats column), and page 1's "Junctional premature" row
+    (summarize_escape_beats) is the only place it is counted. Full
+    Disclosure shows it the same way: JP, no PAC (2026-12-28, the user:
+    "junctional premature PAC me na gine ... uske liye alag se 1st page par
+    entry h naa toh ussi me aaye ye bss"). A beat the doctor relabelled
+    ('edited') keeps the doctor's label. Run it before
+    bridged_unreadable_beats and label_beat_sequences."""
+    for b in beats or []:
+        if b.get('junctional_premature') and b.get('label') == 'S' and not b.get('edited'):
+            b['label'] = 'J'
+
+
 def bridged_unreadable_beats(beats: Sequence[Dict[str, Any]], segments: Sequence[Dict[str, Any]]) -> set:
     """ids of the unreadable beats ('Q' after the report's relabelling) that
     do not end a V / S run: a stretch of them with a V beat on both sides
@@ -2299,6 +2319,9 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                     _b['label'] = _c
                 elif _c in ('X', 'U', 'Other') and _b.get('label') != 'P':
                     _b['label'] = 'Q'
+            # junctional premature beats: page 1's "Junctional premature"
+            # row only, not SVE (junctional_premature_out_of_sve)
+            junctional_premature_out_of_sve(_grid_beats)
         # The beats the V / S patterns (runs, couplets ...) are read from:
         # all of them, less an unreadable stretch inside one VT / SVT
         # segment between two beats of its kind (bridged_unreadable_beats)

@@ -6,7 +6,11 @@ the detector then uses QRS width and the existing 12-lead P-wave measurement
 to distinguish ventricular, atrial and junctional origin.  Ambiguous beats
 are left untouched for physician review.  The beats that carry a junctional
 escape beat on, regular and with a normal QT and T wave, are marked as its
-junctional escape rhythm (_mark_junctional_escape_rhythm).
+junctional escape rhythm (_mark_junctional_escape_rhythm).  An early N/S
+beat with a narrow QRS and no P, or a retrograde one, is marked
+junctional_premature; its P is read against the TP segment before it and
+its QRS with that P kept out of the onset (_junctional_retrograde,
+_narrow_without_p).
 """
 
 from typing import Any, Dict, List, Optional
@@ -62,17 +66,43 @@ def _in_bad_segment(t: float, segments) -> bool:
         for s in segments)
 
 
-def _p_measure(reader, t: float) -> Optional[Dict[str, Any]]:
+def _p_measure(reader, t: float, junctional: bool = False) -> Optional[Dict[str, Any]]:
     """Measure P/QRS around one candidate without making the whole recording
-    resident in memory.  Failure is intentionally treated as ambiguity."""
+    resident in memory.  Failure is intentionally treated as ambiguity.
+    ``junctional``: with pqrst_measure's junctional fields as well (the
+    junctional premature check: _junctional_retrograde, _narrow_without_p)."""
     try:
         from .pqrst_measure import measure_beats
-        rows = measure_beats(reader, max(0.0, t - 0.08), t + 0.08)
+        rows = measure_beats(reader, max(0.0, t - 0.08), t + 0.08, junctional=junctional)
         if not rows:
             return None
         return min(rows, key=lambda x: abs(float(x.get('t', t)) - t))
     except Exception:
         return None
+
+
+def _junctional_retrograde(p: Optional[Dict[str, Any]]) -> bool:
+    """The junctional premature check's retrograde P: inverted in lead II
+    and in III / aVF against the TP segment before the P, each lead only
+    where the P stands clear of that segment, PR < 120 ms (pqrst_measure
+    'p_retrograde_tp', 2026-12-28 E93). The PR-segment reading
+    ('p_retrograde', as before) where that baseline can't be read (None:
+    the window sits on the previous beat's T wave, lead II's window is not
+    flat, or no P)."""
+    if not p:
+        return False
+    tp = p.get('p_retrograde_tp')
+    return bool(tp) if tp is not None else bool(p.get('p_retrograde'))
+
+
+def _narrow_without_p(p: Optional[Dict[str, Any]]) -> bool:
+    """True when the beat's QRS onset lay inside its own P wave and, with
+    the P kept out, the QRS is under WIDE_QRS_MS (pqrst_measure
+    'qrs_onset_in_p' / 'qrs_ms_junctional', 2026-12-28 E93). Seen: the
+    inverted P's terminal limb started the QRS 28 ms early, 116-120 ms
+    where the beat's QRS is ~90 (2026-12-23_16-26-39_Unknown)."""
+    return bool(p and p.get('qrs_onset_in_p') and p.get('qrs_ms_junctional') is not None
+                and float(p['qrs_ms_junctional']) < WIDE_QRS_MS)
 
 
 def _p_shape_distance(candidate: Optional[Dict[str, Any]], reference: Optional[Dict[str, Any]]) -> Optional[float]:
@@ -123,15 +153,20 @@ def classify_escape_beats(reader, beats: List[Dict[str, Any]],
             continue
         p = None
         retrograde = False
-        # A narrow, early beat without a measurable P is a junctional
-        # premature candidate.  It remains S/N for the legacy consumers; the
-        # report gets a separate clinical count.
+        # A narrow, early beat without a measurable P, or with a retrograde
+        # one, is a junctional premature candidate.  It remains S/N for the
+        # legacy consumers; the report gets a separate clinical count.
+        # The P read against the TP segment before it, and the QRS with
+        # that P kept out of its onset (2026-12-28 E93: _junctional_retrograde,
+        # _narrow_without_p) -- so a wide S beat is measured too: its own P
+        # may be what widened it.
+        narrow = float(b.get('qrs_ms') or 999.0) < WIDE_QRS_MS
         if (str(b.get('label', 'N')) in ('N', 'S') and
-                float(b.get('qrs_ms') or 999.0) < WIDE_QRS_MS and
+                (narrow or str(b.get('label', 'N')) == 'S') and
                 prev_rr < baseline * PREMATURE_RATIO):
-            p = _p_measure(reader, times[i])
-            retrograde = bool(p and p.get('p_retrograde'))
-            if p is not None and (not p.get('p_present') or retrograde):
+            p = _p_measure(reader, times[i], junctional=True)
+            retrograde = _junctional_retrograde(p)
+            if p is not None and (narrow or _narrow_without_p(p)) and (not p.get('p_present') or retrograde):
                 b['junctional_premature'] = True
                 b['junctional_confidence'] = 'moderate'
                 b['junctional_p_retrograde'] = retrograde

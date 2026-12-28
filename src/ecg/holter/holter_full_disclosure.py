@@ -78,6 +78,15 @@ except ImportError:
 _holter_widgets.AUTO_ARTIFACT_COLOR = ARTIFACT_COLOR
 AUTO_ARTIFACT_COLOR = ARTIFACT_COLOR
 
+# A junctional premature beat's letter on lead I is "JP" (2026-12-28, the
+# user: "junctional premature ka letter JP kar do"); it was "JE", the same
+# letter as a junctional escape beat. Same orange as JE. The strip draws
+# only the codes holter_widgets.ECTOPIC_MARK_COLORS has, so JP is added to
+# it here, not in holter_widgets, for the same reason as
+# AUTO_ARTIFACT_COLOR above (Full Disclosure beats cache fingerprint).
+for _ectopic_colors in _holter_widgets.ECTOPIC_MARK_COLORS.values():
+    _ectopic_colors['JP'] = _ectopic_colors['JE']
+
 try:
     from utils.settings_manager import SettingsManager
 except ImportError:
@@ -5812,9 +5821,11 @@ class HolterFullDisclosureDialog(QDialog):
     ECTOPIC_MARK_GAP_SEC = 0.10
 
     def _ectopic_mark_spans(self):
-        """[(start_sec, end_sec, t, 'V' / 'S')] for every PVC / PAC beat
-        ectopic_beats_detector found in this recording (the doctor's beat
-        labels applied, beat_label_edits) -- the same beats as
+        """[(start_sec, end_sec, t, code)] for every PVC ('V') / PAC ('S')
+        beat ectopic_beats_detector found in this recording, and every
+        escape beat ('VE' / 'AE' / 'JE') and junctional premature beat
+        ('JP') of its escape step (escape_detection), the doctor's beat
+        labels applied (beat_label_edits) -- the same beats as
         the bottom label's PVC / PAC patterns, so independent of the "Auto
         Arrhythmia Detection" button. None while the detector has not run
         for this recording (it is then started). Built once per recording."""
@@ -5837,7 +5848,7 @@ class HolterFullDisclosureDialog(QDialog):
                 if escape_type in ('ventricular', 'atrial', 'junctional'):
                     code = {'ventricular': 'VE', 'atrial': 'AE', 'junctional': 'JE'}[escape_type]
                 elif b.get('junctional_premature'):
-                    code = 'JE'
+                    code = 'JP'
                 elif code not in ('V', 'S'):
                     continue
                 t = float(b['timestamp'])
@@ -5945,7 +5956,7 @@ class HolterFullDisclosureDialog(QDialog):
                     continue
                 t = float(beat.get('timestamp', 0.0) or 0.0)
                 if beat.get('junctional_premature'):
-                    code, name = 'JE', 'Junctional premature'
+                    code, name = 'JP', 'Junctional premature'
                 else:
                     code = {'atrial': 'AE', 'ventricular': 'VE', 'junctional': 'JE'}[escape_type]
                     name = {'atrial': 'Atrial escape', 'ventricular': 'Ventricular escape',
@@ -5955,7 +5966,7 @@ class HolterFullDisclosureDialog(QDialog):
                         # regular, QT and T normal)
                         name = 'Junctional escape rhythm'
                 self._ectopic_badges.append({'timestamp': t, 'code': code, 'name': name,
-                                             'color': '#FF9100' if code == 'JE' else '#FF66CC'})
+                                             'color': '#FF9100' if code in ('JE', 'JP') else '#FF66CC'})
             self._ectopic_badges.sort(key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
             self._ectopic_badges_path = path
         return [b for b in self._ectopic_badges if start_sec <= float(b.get('timestamp', 0.0)) <= end_sec]
@@ -6185,7 +6196,7 @@ class HolterFullDisclosureDialog(QDialog):
                 badges = get_template_beats_for_badges(window_beats, [])
             at_second = sorted(
                 (b for b in badges or []
-                 if b.get('code') in ('V', 'S', 'AF', 'P', 'VE', 'AE', 'JE')
+                 if b.get('code') in ('V', 'S', 'AF', 'P', 'VE', 'AE', 'JE', 'JP')
                  and second_start <= float(b.get('timestamp', 0.0) or 0.0) < second_end),
                 key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
             # Paced beats: where the heart is being paced the label names

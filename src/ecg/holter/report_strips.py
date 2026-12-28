@@ -639,7 +639,8 @@ def _fast_runs(session_dir: str, path: str) -> Optional[Dict[str, List[Tuple[int
     from .auto_segment_edits import apply_edits_to_segments
     from .lorenz_beats import beat_classes
     from .holter_summary_calc import label_beat_sequences
-    from .report_generator import LONGEST_RUN_MIN_BEATS, bridged_unreadable_beats, fast_run_parts
+    from .report_generator import (LONGEST_RUN_MIN_BEATS, bridged_unreadable_beats, fast_run_parts,
+                                   junctional_premature_out_of_sve)
     raw = get_cached_ectopic_beats(path)
     if raw is None:
         return None
@@ -655,6 +656,8 @@ def _fast_runs(session_dir: str, path: str) -> Optional[Dict[str, List[Tuple[int
             b['label'] = c
         elif c in ('X', 'U', 'Other') and b.get('label') != 'P':
             b['label'] = 'Q'
+    # as page 1: a junctional premature beat is no SV run beat
+    junctional_premature_out_of_sve(beats)
     seq = beats
     bridged = bridged_unreadable_beats(beats, segments)
     if bridged:

@@ -2628,7 +2628,12 @@ class HolterMainWindow(QDialog):
                     continue
                 t = float(beat.get('timestamp', 0.0) or 0.0)
                 if beat.get('junctional_premature'):
-                    name, event_code = 'Junctional Premature', 'JE'
+                    # 'JP', Full Disclosure's lead I letter for it (2026-12-28,
+                    # the user: "holter_ui event list me bhi JP kar do"); was
+                    # 'JE', a junctional escape's code. The beat_id
+                    # ('JP_<sec>') is EDIT EVENT's Event ID; a saved annotation
+                    # keeps its own id and is never matched back by it.
+                    name, event_code = 'Junctional Premature', 'JP'
                 else:
                     name = {'atrial': 'Atrial Escape', 'ventricular': 'Ventricular Escape',
                             'junctional': 'Junctional Escape'}[escape_type]
