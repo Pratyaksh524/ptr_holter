@@ -379,7 +379,7 @@ REPORT_SECTIONS = (
      "conclusion (typed below in EDIT PREVIEW)"),
     ('statistics', 'Holter Statistics Overview',
      'Hourly heart rate chart, VE / SVE overview and the hourly table'),
-    ('st', 'ST Analysis', 'ST / T trends, ST event list, T wave and the ST / T conclusion'),
+    ('st', 'ST Analysis', 'ST / T trends, Max ST strips, ST event list, T wave and the ST / T conclusion'),
     ('hrv_summary', 'HRV Summary Report',
      'HRV time / frequency domain charts, Lorenz plot, RR histogram and the HRV conclusion'),
     ('hrv_time', 'HRV Time Domain Report', 'HRV time domain table'),
@@ -391,7 +391,7 @@ REPORT_SECTIONS = (
      'QT / QTc / QTd / QTcd histograms and the hourly table (when QT dispersion was measured)'),
     ('hr_trend', 'Heart Rate Trend', 'Full-recording heart-rate trend and rhythm event lanes'),
     ('hrt', 'Heart Rate Turbulence Report', 'PVC-triggered heart-rate turbulence: RR tachogram, TO and TS'),
-    ('strips', 'Selected Events', 'Strips added in Full Disclosure and the auto strips'),
+    ('strips', 'Selected Events', 'Strips added in Full Disclosure and the auto strips (not Max ST: ST Analysis)'),
     ('full_disclosure', 'Full Disclosure', 'Every minute of the recording, 30 minutes per page'),
 )
 # In the recording folder: {"off": [keys]} -- the sections NOT ticked, so a
@@ -1668,9 +1668,11 @@ def _nn_hrv_periods(session_dir):
 def _nn_hrv_period_rows(session_dir, summary: dict) -> Optional[list]:
     """The HRV tab's HRV Event rows for the report's time-domain table:
     Entire, D1, D2 ... (calendar days), Hour (each hour from the start) --
-    [type, start 'HH:MM', duration 'HH:MM:SS', NNs, Mean NN, SDNN, SDANN,
+    [type, start 'HH:MM:SS', duration 'HH:MM:SS', NNs, Mean NN, SDNN, SDANN,
     SDNNIDX, TRIIDX, rMSSD, pNN50] -- from the NN intervals; None without
-    saved beats."""
+    saved beats. The start with its seconds, as the HRV FREQUENCY DOMAIN
+    table's (2026-12-28, the user: "start time vale column me secs nhi
+    aata ... sahi kro"; was 'HH:MM')."""
     from datetime import datetime as _dt
     from .panels.holter_hrv import hrv_figures
     got = _nn_hrv_periods(session_dir)
@@ -1683,7 +1685,7 @@ def _nn_hrv_period_rows(session_dir, summary: dict) -> Optional[list]:
     rows = []
     for name, a, b in periods:
         fig = hrv_figures(nn, a, b)
-        start = _dt.fromtimestamp(t0 + a).strftime('%H:%M') if t0 > 0 else '--'
+        start = _dt.fromtimestamp(t0 + a).strftime('%H:%M:%S') if t0 > 0 else '--'
         rows.append([name, start, _grid_hms_static(b - a), str(fig['nns']), f(fig['mean_nn']), f(fig['sdnn']),
                      f(fig['sdann']), f(fig['sdnnidx']), f(fig['triidx'], 2), f(fig['rmssd']),
                      f(fig['pnn50'], 2, '%')])
@@ -3372,18 +3374,20 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     _st_elev = [e for e in _st_episodes if e.get('label') == 'ST Elevation']
     _st_channel = '12'
 
-    def _st_group_summary(eps, elevation):
+    def _st_group_summary(eps):
         """[episodes, total duration, max (mV), start time of the episode
-        holding that max] for one ST type."""
+        holding that max] for one ST type. The max as the Max ST strip
+        below, page 1 and the findings page print it (report_strips.
+        _st_pick; 2026-12-28, E94: was the first episode reaching the
+        largest 0.1 mm value, another episode than the strip's when two
+        rounded the same)."""
         if not eps:
             return ['0', '-', '-', '-']
         total = sum(max(0.0, float(e['end_sec']) - float(e['start_sec'])) for e in eps)
-        best_val, best_ep = None, None
-        for e in eps:
-            for mm in (e.get('st_lead_max_mm') or e.get('st_lead_mm') or {}).values():
-                mv = float(mm) / 10.0
-                if best_val is None or (mv > best_val if elevation else mv < best_val):
-                    best_val, best_ep = mv, e
+        from .report_strips import _st_pick
+        picked = _st_pick(eps)
+        best_ep = picked[0][1] if picked else None
+        best_val = best_ep['_max_mv'] if best_ep is not None else None
         return [
             str(len(eps)),
             _sec_to_hms(total),
@@ -3395,7 +3399,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         ['Lead', 'ST Depression', '', '', '', 'ST Elevation', '', '', ''],
         ['', 'Episodes', 'Duration', 'Max (mV)', 'Start Time',
          'Episodes', 'Duration', 'Max (mV)', 'Start Time'],
-        [_st_channel] + _st_group_summary(_st_dep, False) + _st_group_summary(_st_elev, True),
+        [_st_channel] + _st_group_summary(_st_dep) + _st_group_summary(_st_elev),
     ]
     _st_summary_table = Table(_st_summary_data,
                               colWidths=[15*mm, 15*mm, 20*mm, 17*mm, 23*mm,
@@ -3413,8 +3417,27 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         ('PADDING', (0, 0), (-1, -1), 4),
     ]))
     story.append(_st_summary_table)
-    story.append(Spacer(1, 8*mm))
-    story.append(Paragraph("ST Event list", h2_style))
+
+    try:
+        from .report_strips import st_strip_flowables
+        _st_strips = st_strip_flowables(session_dir, _st_episodes, body_style)
+    except Exception as _st_strips_e:
+        print(f"[HolterReport] Max ST strips skipped: {_st_strips_e}")
+        _st_strips = []
+    # this page's headings 2 mm under what is above them (h2_style's 4 mm):
+    # room for a Max ST strip, the ST Event list, T wave and the Conclusion
+    _st_h2_style = ParagraphStyle('H2ST', parent=h2_style, spaceBefore=2*mm)
+    if _st_strips:
+        story.append(Paragraph("Max ST Strips", _st_h2_style))
+        story.extend(_st_strips)
+    else:
+        story.append(Spacer(1, 8*mm))
+    # the heading not alone at a page's foot: with it the table's header
+    # and two rows, else the next page (with both Max ST strips the list
+    # starts on the next page)
+    from reportlab.platypus import CondPageBreak
+    story.append(CondPageBreak(30*mm))
+    story.append(Paragraph("ST Event list", _st_h2_style))
 
     # One row per lead of each episode that met the criteria: its value in
     # mV, the lead name (At), the episode's start - end system time, and
@@ -3447,8 +3470,12 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                 str(_st_idx), _st_channel, '12 lead', f"{float(_dep_mm[_lead]) / 10.0:+.2f}",
                 _lead, _span, _ST_DEP_KIND_SHORT.get(_dep_kind.get(_lead), 'Depression'),
             ])
-    # 20 rows (was 28) so the T wave section below fits on this page
-    for _ in range(max(0, 20 - _st_idx)):
+    # at least 5 rows (was 20, 2026-12-28, E94, the user: "20 rows ki
+    # jagah 10 rows ho default me ... usse jyada hone par next page pe chla
+    # jaega", then "toh 5 rows kar do fir"; 28 before that) so one Max ST
+    # strip above and the T wave section and Conclusion below fit on this
+    # page; more rows run on to the next page (its header row repeated)
+    for _ in range(max(0, 5 - _st_idx)):
         _st_event_rows.append([''] * 7)
     _st_event_table = Table(_st_event_rows,
                             colWidths=[12*mm, 16*mm, 22*mm, 20*mm,
@@ -3473,8 +3500,8 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     # value (mm), Duration = the episode's start - end system time, T wave =
     # Inversion / Tall.
     _t_episodes = _load_t_episodes(session_dir)
-    story.append(Spacer(1, 5*mm))
-    story.append(Paragraph("T wave", h2_style))
+    story.append(Spacer(1, 2*mm))         # was 5 mm (E94: room for the Max ST strip)
+    _t_head = Paragraph("T wave", _st_h2_style)   # kept with its table (below)
     _t_cell_style = ParagraphStyle('TWaveCell', parent=styles['Normal'], fontSize=7, leading=8.5,
                                    alignment=TA_CENTER)
     _t_rows = [['Index', 'Lead', 'Type', 'Max (mV)', 'At', 'Duration', 'T wave']]
@@ -3506,7 +3533,10 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
         ('PADDING', (0, 0), (-1, -1), 3),
     ]))
-    story.append(_t_table)
+    # heading and table on one page (2026-12-28, E94: with a Max ST strip
+    # above, the heading was left alone at the page's foot)
+    from reportlab.platypus import KeepTogether as _KeepTogether
+    story.append(_KeepTogether([_t_head, _t_table]))
 
     # the ST TENDENCY tab's Conclusion (panels.holter_st, the recording's
     # st_tendency.json) in a box, as the HRV SUMMARY page's Conclusion
@@ -3522,7 +3552,7 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         _st_conclusion = ''
     from reportlab.platypus import KeepTogether
     from xml.sax.saxutils import escape as _xml_escape
-    story.append(Spacer(1, 3*mm))
+    story.append(Spacer(1, 2*mm))         # was 3 mm (E94: room for the Max ST strip)
     _st_concl_p = Paragraph(_xml_escape(_st_conclusion).replace('\n', '<br/>'), body_style)
     _st_concl_h = _st_concl_p.wrap(175*mm - 8*mm, 1000*mm)[1]
     _st_concl_t = Table([[_st_concl_p]], colWidths=[175*mm], rowHeights=[max(16*mm, _st_concl_h + 6*mm)])
@@ -4416,8 +4446,9 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         print(f"[HolterReport] HRT REPORT page skipped: {_hrt_e}")
 
     #    ECG STRIPS (2026-12-11, the user): the strips added in Full Disclosure
-    #    (Add Event) and the auto strips (Max / Min HR, pause, V / SV runs, AF,
-    #    ST) on the pages just above Full Disclosure -- report_strips.py
+    #    (Add Event) and the auto strips (Max / Min HR, pause, V / SV runs, AF;
+    #    the Max ST strips are on the ST ANALYSIS pages since 2026-12-28, E94)
+    #    on the pages just above Full Disclosure -- report_strips.py
     #    (strip_flowables); no strips, no pages. Not drawn when unticked in
     #    EDIT PREVIEW. A horizontal strip on landscape pages (page template
     #    'Landscape', _build_with_page1_frame; 2026-12-18, E82).
@@ -5304,8 +5335,10 @@ def _page1_events_cells(session_dir: str, beats, raw_beats, hr, longest_rr, long
             leads = leads3 if lead in leads3 else leads3[:-1] + [lead]
             kind = 'Elevation' if 'elev' in str(st.get('label', '')).lower() else 'Depression'
             # inside the episode: from its start, as much of it as fits
+            # the value as the ST ANALYSIS table / Max ST strip print it
+            # ('_max_mv', report_strips._st_pick; was 'st_mv', E94)
             cells['st'] = strip('ST Segment', s0, s0 + min(P1_EV_SEC, max(0.0, s1 - s0)) / 2.0, 0.0,
-                                f"{kind} {float(st.get('st_mv', 0.0) or 0.0):+.2f} mV ({lead})", leads=leads)
+                                f"{kind} {float(st['_max_mv']):+.2f} mV ({lead})", leads=leads)
         else:
             cells['st'] = empty('ST Segment', 'No ST episode')
     finally:
@@ -5792,22 +5825,20 @@ def _findings_rank(label: str) -> tuple:
     return (2, 2) if 'sinus' in low else (2, 1)
 
 
-def _st_type_figures(episodes, elevation: bool, wall) -> Optional[tuple]:
+def _st_type_figures(episodes, wall) -> Optional[tuple]:
     """(episodes, total s, largest mV or None, its episode's start as
     wall(s) prints it) of one ST type (ST Elevation or ST Depression), as
     the ST ANALYSIS page's table works them out (_st_group_summary there:
-    the leads' values, 'st_lead_max_mm' else 'st_lead_mm', / 10 -- the
-    highest for elevation, the lowest for depression); None without an
+    report_strips._st_pick -- the highest for elevation, the lowest for
+    depression, as the Max ST strip and page 1; E94); None without an
     episode."""
     if not episodes:
         return None
     total = sum(max(0.0, float(e['end_sec']) - float(e['start_sec'])) for e in episodes)
-    best_val, best_ep = None, None
-    for e in episodes:
-        for v in (e.get('st_lead_max_mm') or e.get('st_lead_mm') or {}).values():
-            mv = float(v) / 10.0
-            if best_val is None or (mv > best_val if elevation else mv < best_val):
-                best_val, best_ep = mv, e
+    from .report_strips import _st_pick
+    picked = _st_pick(episodes)
+    best_ep = picked[0][1] if picked else None
+    best_val = best_ep['_max_mv'] if best_ep is not None else None
     at = wall(float(best_ep['start_sec'])) if best_ep is not None else None
     return len(episodes), total, best_val, at
 
@@ -5945,7 +5976,7 @@ def _findings_facts(L: dict, session_dir: str, summary: dict, duration_text: str
 
     # the ST ANALYSIS page's episodes
     st = _load_st_episodes(session_dir)
-    f['st'] = {key: _st_type_figures([e for e in st if e.get('label') == label], label == 'ST Elevation', wall)
+    f['st'] = {key: _st_type_figures([e for e in st if e.get('label') == label], wall)
                for key, label in (('depression', 'ST Depression'), ('elevation', 'ST Elevation'))}
 
     # the Heart Rate Variability box (LF/HF "--" there when the frequency

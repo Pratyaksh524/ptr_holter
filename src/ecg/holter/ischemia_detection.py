@@ -58,12 +58,14 @@ ST Elevation / ST Depression (detect_st_episodes), frame by frame:
      (10 s) joined, kept when the qualifying frames add up to >= 30 s.
      Per event and per lead that qualified: the average over all frames of
      the event, and the largest value in the frames in which it qualified
-     (max elevation / deepest depression).
+     (max elevation / deepest depression). Also the lead and the frame of
+     the event's largest change (_st_max_frame) -- where the report's Max
+     ST strip goes (2026-12-28, E94).
   7. A recording shorter than 30 s can't hold an event; the Overview says
      so instead of "None".
 """
 
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.signal import savgol_filter
@@ -532,6 +534,35 @@ def _chunk_all_leads_mm(st: Dict[str, Dict[str, Any]]) -> Dict[str, float]:
     return out
 
 
+def _st_max_frame(frames: List[tuple], elevation: bool) -> Tuple[Optional[str], Optional[float]]:
+    """(lead, middle of its frame in s) of one ST event's largest change,
+    from its frames [(start, end, {qualifying lead: mm})] in time order:
+    the lead as 'st_lead_max_mm' names it (each lead's largest value in the
+    frames it qualified in -- lowest for ST Depression -- rounded to 0.1
+    mm; of equal ones the first in _lead_order, as report_strips.
+    _st_extremes picks it), the first frame where that lead had its value.
+    The report's Max ST strip shows that frame (2026-12-28, E94: was the
+    event's start). (None, None) without frames. Shared by detect_st_episodes
+    and panels.holter_st.st_event_dicts_from_frames."""
+    peak: Dict[str, float] = {}
+    for _s, _e, lead_mm in frames:
+        for lead, v in lead_mm.items():
+            if lead not in peak or (v > peak[lead] if elevation else v < peak[lead]):
+                peak[lead] = v
+    if not peak:
+        return None, None
+    best = None
+    for lead in sorted(peak, key=_lead_order):
+        r = round(float(peak[lead]), 1)
+        if best is None or (r > best[1] if elevation else r < best[1]):
+            best = (lead, r)
+    lead = best[0]
+    for s, e, lead_mm in frames:
+        if lead_mm.get(lead) == peak[lead]:
+            return lead, (float(s) + float(e)) / 2.0
+    return lead, None
+
+
 def detect_st_episodes(
     reader,
     make_time_strs: Optional[Callable[[float, float], tuple]] = None,
@@ -544,7 +575,9 @@ def detect_st_episodes(
     'st_mv' = the largest value in mV, 'st_all_mm' = every lead, average
     over the event's frames; ST Elevation events also 'st_dep_kind' /
     'st_dep_mm' / 'st_dep_max_mm' = the depressed leads with their kind
-    (_depression_kinds), average and deepest value). Graph-paper mm. When `info` is given it is filled with 'duration_sec', 'start_time',
+    (_depression_kinds), average and deepest value; 'st_max_lead' /
+    'st_max_sec' = the lead of the largest change and the middle of the
+    frame it is in, _st_max_frame). Graph-paper mm. When `info` is given it is filled with 'duration_sec', 'start_time',
     'frames' and 'measured' (frames that could be read). See the module
     docstring."""
     try:
@@ -598,9 +631,10 @@ def detect_st_episodes(
         ev = events[-1] if events else None
         if ev is None or ev['label'] != label or s_sec - ev['end_sec'] > _ST_EVENT_GAP_SEC + 1e-6:
             ev = {'start_sec': s_sec, 'end_sec': e_sec, 'label': label,
-                  'qual_sec': 0.0, 'lead': {}, 'all': {}, 'dep_frames': []}
+                  'qual_sec': 0.0, 'lead': {}, 'all': {}, 'dep_frames': [], 'frames': []}
             events.append(ev)
         ev['dep_frames'].append(dep_mm)
+        ev['frames'].append((s_sec, e_sec, lead_mm))
         ev['end_sec'] = e_sec
         ev['qual_sec'] += e_sec - s_sec
         for lead, v in lead_mm.items():
@@ -613,6 +647,7 @@ def detect_st_episodes(
         if ev['qual_sec'] < _ST_MIN_EVENT_SEC - 1e-6:
             continue
         elevation = ev['label'] == ST_ELEVATION
+        max_lead, max_sec = _st_max_frame(ev['frames'], elevation)
         s_str, e_str = make_time_strs(ev['start_sec'], ev['end_sec'])
         leads = sorted(ev['lead'], key=_lead_order)
         peak = {lead: (max(v) if elevation else min(v)) for lead, v in ev['lead'].items()}
@@ -640,6 +675,8 @@ def detect_st_episodes(
             'st_dep_kind': {lead: dep_kind[lead] for lead in dep_leads},
             'st_dep_mm': {lead: round(float(np.mean(ev['all'][lead])), 1) for lead in dep_leads},
             'st_dep_max_mm': {lead: round(float(dep_deepest[lead]), 1) for lead in dep_leads},
+            'st_max_lead': max_lead,
+            'st_max_sec': round(float(max_sec), 3) if max_sec is not None else None,
         })
     return out
 

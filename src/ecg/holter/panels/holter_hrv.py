@@ -3,7 +3,9 @@
   left:  one row per period -- D1, D2 ... (each calendar day of the
          recording), Entire, Hour (each hour from the start), and periods the
          doctor inserted -- with Start at, Duration, Mean NN, SDNN, SDANN,
-         TRIIDX, pNN50, Status; Insert / Reset / Remove under it;
+         TRIIDX, pNN50, Status; Insert / Reset / Remove under it; every
+         column as wide as its header and text, on a narrow screen the
+         table scrolls sideways (_FitColumns, the HRV-FD table's too);
   right: the selected period's NN histogram (0-2.0 s), its figures (NNs,
          Mean NN, TRIIDX, SDNN, SDANN, SDNNIDX, rMSSD, pNN50) and the
          Conclusion box with Save as conclusion (saves the Conclusion for the
@@ -51,7 +53,7 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
-from PyQt5.QtCore import QDateTime, QRectF, QTimer, Qt
+from PyQt5.QtCore import QDateTime, QEvent, QObject, QRectF, QTimer, Qt
 from PyQt5.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import (
     QDateTimeEdit, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
@@ -434,9 +436,64 @@ def _fmt(v, nd=2, unit=''):
 
 
 def _fmt_dur(sec: float) -> str:
-    """HH:MM, as the clinical Holter's table."""
-    m = int(round(max(0.0, sec) / 60.0))
-    return f"{m // 60:02d}:{m % 60:02d}"
+    """HH:MM:SS -- the HRV-TD / HRV-FD tables' Duration, as the report's HRV
+    tables (report_generator._grid_hms_static; 2026-12-28, the user:
+    "Duration me bhi seconds jod do"; was HH:MM, rounded to the minute)."""
+    s = int(round(max(0.0, sec)))
+    return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+# room kept in each column beyond its header / text size hint (px), so no
+# text is cut short by a pixel of rounding
+_FIT_SPARE_PX = 8
+
+
+class _FitColumns(QObject):
+    """The columns of the HRV-TD / HRV-FD table: each at least as wide as its
+    header and its widest cell (+ _FIT_SPARE_PX), the room left shared
+    equally among them; when the table is narrower than that, the columns
+    keep those widths and the table scrolls sideways (its horizontal scroll
+    bar, _table_style) -- nothing cut short on any screen (2026-12-28, the
+    user: "different types ki screen par bhi sahi chlna chaiye"). Equal
+    shares (QHeaderView.Stretch, until 2026-12-28) cut "Start at" to
+    "2026-12-..." even on a 1920 px screen, and on a 1366 px one the
+    headers too. Fits again when the table's viewport changes size (the
+    panel resized or shown, a scroll bar come or gone) and when its rows
+    are filled (fit(): _rebuild / _rebuild_fd)."""
+
+    def __init__(self, table: QTableWidget):
+        super().__init__(table)
+        self._table = table
+        self._busy = False
+        hdr = table.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.Fixed)      # set here, not by dragging
+        hdr.setStretchLastSection(False)
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        table.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Resize:
+            self.fit()
+        return False
+
+    def fit(self):
+        t = self._table
+        if self._busy:
+            return
+        self._busy = True
+        try:
+            need = []
+            for c in range(t.columnCount()):
+                t.resizeColumnToContents(c)               # max(header, cells) size hint
+                need.append(t.columnWidth(c) + _FIT_SPARE_PX)
+            if not need:
+                return
+            share, rest = divmod(max(0, t.viewport().width() - sum(need)), len(need))
+            for c, w in enumerate(need):
+                t.setColumnWidth(c, w + share + (1 if c < rest else 0))
+        finally:
+            self._busy = False
 
 
 # ---------------------------------------------------------------------------
@@ -1019,7 +1076,10 @@ class HolterHRVPanel(QWidget):
         ll.addWidget(ttl)
         self._table = QTableWidget(0, len(self.COLS))
         self._table.setHorizontalHeaderLabels(self.COLS)
-        self._table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        # every column as wide as its header and text, the room left shared;
+        # on a narrow screen the table scrolls sideways (_FitColumns,
+        # 2026-12-28; equal shares cut "Start at" to "2026-12-...")
+        self._table_fit = _FitColumns(self._table)
         self._table.horizontalHeader().setDefaultAlignment(Qt.AlignCenter)
         self._table.setAlternatingRowColors(True)
         self._table.setShowGrid(False)
@@ -1218,7 +1278,8 @@ class HolterHRVPanel(QWidget):
         ll.addWidget(ttl)
         self._fd_table = QTableWidget(0, len(self.FD_COLS))
         self._fd_table.setHorizontalHeaderLabels(self.FD_COLS)
-        self._fd_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        # columns fitted as the HRV-TD table's (_FitColumns, 2026-12-28)
+        self._fd_table_fit = _FitColumns(self._fd_table)
         self._fd_table.horizontalHeader().setDefaultAlignment(Qt.AlignCenter)
         self._fd_table.setAlternatingRowColors(True)
         self._fd_table.setShowGrid(False)
@@ -1308,7 +1369,10 @@ class HolterHRVPanel(QWidget):
             fd = hrv_frequency(self._nn, r['start'], r['end']) if self._nn is not None else None
             r['fd'] = fd
             ok = fd is not None and fd['valid']
-            start_txt = (datetime.fromtimestamp(self._rec_start + r['start']).strftime('%Y-%m-%d %H:%M')
+            # with its seconds, as the report's HRV tables (2026-12-28, the
+            # user: "HRV tab me bhi seconds jod do, TD and FD dono me"; was
+            # 'YYYY-MM-DD HH:MM')
+            start_txt = (datetime.fromtimestamp(self._rec_start + r['start']).strftime('%Y-%m-%d %H:%M:%S')
                          if self._rec_start > 0 else '-')
             vals = [r['type'], start_txt, _fmt_dur(r['end'] - r['start']),
                     _fmt_ms(fd['mean_nn']) if ok else '--',
@@ -1326,6 +1390,7 @@ class HolterHRVPanel(QWidget):
                     item.setFont(f)
                 self._fd_table.setItem(i, j, item)
         self._fd_table.blockSignals(False)
+        self._fd_table_fit.fit()                         # the new texts' widths
         if rows:
             idx = next((i for i, r in enumerate(rows) if r['key'] == select_key), 0)
             self._fd_table.selectRow(idx)
@@ -1471,7 +1536,10 @@ class HolterHRVPanel(QWidget):
         for i, r in enumerate(rows):
             fig = hrv_figures(self._nn, r['start'], r['end']) if self._nn is not None else {}
             r['fig'] = fig
-            start_txt = (datetime.fromtimestamp(self._rec_start + r['start']).strftime('%Y-%m-%d %H:%M')
+            # with its seconds, as the report's HRV TIME DOMAIN table
+            # (2026-12-28, the user: "HRV tab me bhi seconds jod do, TD and
+            # FD dono me"; was 'YYYY-MM-DD HH:MM')
+            start_txt = (datetime.fromtimestamp(self._rec_start + r['start']).strftime('%Y-%m-%d %H:%M:%S')
                          if self._rec_start > 0 else '-')
             vals = [r['type'], start_txt, _fmt_dur(r['end'] - r['start']),
                     _fmt_ms(fig.get('mean_nn')), _fmt_ms(fig.get('sdnn')), _fmt_ms(fig.get('sdann')),
@@ -1487,6 +1555,7 @@ class HolterHRVPanel(QWidget):
                     item.setFont(f)
                 self._table.setItem(i, j, item)
         self._table.blockSignals(False)
+        self._table_fit.fit()                            # the new texts' widths
         if rows:
             idx = next((i for i, r in enumerate(rows) if r['key'] == select_key), 0)
             self._table.selectRow(idx)

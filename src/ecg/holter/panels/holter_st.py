@@ -495,7 +495,8 @@ def st_event_dicts_from_frames(frames) -> list:
     ('start_sec', 'end_sec', 'label', 'color', 'start_time_str' /
     'end_time_str' (from the recording start), 'st_leads', 'st_mv',
     'st_lead_mm', 'st_lead_max_mm', 'st_all_mm', 'st_dep_kind' / 'st_dep_mm'
-    / 'st_dep_max_mm'): _chunk_label per frame, frames of one label with
+    / 'st_dep_max_mm', 'st_max_lead' / 'st_max_sec' (isch._st_max_frame)):
+    _chunk_label per frame, frames of one label with
     gaps up to one frame joined, kept from 30 s -- for the doctor's I / J / K,
     whose ST the saved events were not made from."""
     from .. import ischemia_detection as isch
@@ -516,9 +517,10 @@ def st_event_dicts_from_frames(frames) -> list:
         ev = events[-1] if events else None
         if ev is None or ev['label'] != label or s_sec - ev['end_sec'] > isch._ST_EVENT_GAP_SEC + 1e-6:
             ev = {'start_sec': s_sec, 'end_sec': e_sec, 'label': label,
-                  'qual_sec': 0.0, 'lead': {}, 'all': {}, 'dep_frames': []}
+                  'qual_sec': 0.0, 'lead': {}, 'all': {}, 'dep_frames': [], 'frames': []}
             events.append(ev)
         ev['dep_frames'].append(dep_mm)
+        ev['frames'].append((s_sec, e_sec, lead_mm))
         ev['end_sec'] = e_sec
         ev['qual_sec'] += e_sec - s_sec
         for lead, v in lead_mm.items():
@@ -539,6 +541,7 @@ def st_event_dicts_from_frames(frames) -> list:
         dep_kind = isch._depression_kinds(leads, ev['dep_frames']) if elevation else {}
         dep_leads = sorted(dep_kind, key=isch._lead_order)
         dep_deepest = {lead: min(d[lead] for d in ev['dep_frames'] if lead in d) for lead in dep_leads}
+        max_lead, max_sec = isch._st_max_frame(ev['frames'], elevation)
         out.append({
             'start_sec': float(ev['start_sec']), 'end_sec': float(ev['end_sec']),
             'label': ev['label'], 'color': isch.ST_COLORS[ev['label']],
@@ -552,6 +555,8 @@ def st_event_dicts_from_frames(frames) -> list:
             'st_dep_kind': {lead: dep_kind[lead] for lead in dep_leads},
             'st_dep_mm': {lead: round(float(np.mean(ev['all'][lead])), 1) for lead in dep_leads},
             'st_dep_max_mm': {lead: round(float(dep_deepest[lead]), 1) for lead in dep_leads},
+            'st_max_lead': max_lead,
+            'st_max_sec': round(float(max_sec), 3) if max_sec is not None else None,
         })
     return out
 
