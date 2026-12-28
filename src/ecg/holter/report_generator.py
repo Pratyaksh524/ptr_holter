@@ -383,7 +383,7 @@ REPORT_SECTIONS = (
     ('hrv_summary', 'HRV Summary Report',
      'HRV time / frequency domain charts, Lorenz plot, RR histogram and the HRV conclusion'),
     ('hrv_time', 'HRV Time Domain Report', 'HRV time domain table'),
-    ('hrv_freq', 'HRV Frequency Domain Report', 'HRV frequency domain table'),
+    ('hrv_freq', 'HRV Frequency Domain Report', 'Max / Min LF/HF spectra and the HRV frequency domain table'),
     ('numerical', 'Numerical Summary Table', 'Arrhythmia summary and the event timeline'),
     ('hrv_qt', 'HRV and QT / QTc Analysis',
      'HRV table, ECG interval statistics, QRS axis and R-on-T PVC'),
@@ -3685,12 +3685,23 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     story.append(_hrv_time_table)
 
     # -------------------------------------------------------------------------
-    # PAGE 6: HRV FREQUENCY DOMAIN REPORT
+    # PAGE 6: HRV FREQUENCY DOMAIN REPORT -- the spectra of the 5 min segments
+    # with the highest and the lowest LF/HF side by side (as a clinical
+    # 12-lead Holter's page; 2026-12-28), then the table
     # -------------------------------------------------------------------------
     _section('hrv_freq')
     story.append(PageBreak())
     story.append(Paragraph("HRV FREQUENCY DOMAIN REPORT", title_style))
     story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=4*mm))
+    _lf_hf_charts = _generate_lf_hf_extreme_plots(session_dir) if summary.get('hrv_source') == 'nn' else None
+    if _lf_hf_charts:
+        _lf_hf_table = Table([_lf_hf_charts], colWidths=[87.5*mm, 87.5*mm])
+        _lf_hf_table.setStyle(TableStyle([('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                                          ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                                          ('BOX', (0, 0), (-1, -1), 0, colors.white),
+                                          ('TOPPADDING', (0, 0), (-1, -1), 0),
+                                          ('BOTTOMPADDING', (0, 0), (-1, -1), 2)]))
+        story.append(_lf_hf_table)
 
     _vlf = float(summary.get('vlf_power', 0) or 0)
     _lf = float(summary.get('lf_power', 0) or 0)
@@ -3717,7 +3728,10 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             'Entire', _hrv_start_display, _hrv_duration, '--', f"{_vlf:.3f}",
             f"{_lf:.3f}", f"{_hf:.3f}", '--', '--', f"{_lf_hf:.3f}"
         ]]
-    for _ in range(27):
+    # the empty rows of the reference layout: 23 rows in all under the
+    # Max / Min LF/HF spectra (as the HRV TIME DOMAIN page under its
+    # histograms -- one page), 27 empty ones without them
+    for _ in range(max(0, 23 - len(_hrv_freq_rows)) if _lf_hf_charts else 27):
         _hrv_freq_rows.append([''] * 10)
     _hrv_freq_table = Table(
         _hrv_freq_rows,
@@ -3726,7 +3740,10 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         repeatRows=1,
     )
     _hrv_freq_table.setStyle(TableStyle([
-        ('BACKGROUND', (0, 0), (-1, 0), TEAL),
+        # the header navy, as the HRV TIME DOMAIN table's (2026-12-28, the
+        # user: "jo 1st image ka bg color hai, labels ka vahi 2nd image ka bhi
+        # kr do"; was TEAL)
+        ('BACKGROUND', (0, 0), (-1, 0), NAVY),
         ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
         ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
         ('FONTNAME', (0, 1), (0, -1), 'Helvetica-Bold'),
@@ -4792,8 +4809,9 @@ def _hrv_period_span(t0: float, a: float, b: float) -> str:
 
 
 # ---------------------------------------------------------------------------
-# HRV charts -- the HRV SUMMARY page's four and the HRV TIME DOMAIN page's day
-# histograms -- drawn by the report itself (_HrvChart, a reportlab
+# HRV charts -- the HRV SUMMARY page's four, the HRV TIME DOMAIN page's day
+# histograms and the HRV FREQUENCY DOMAIN page's Max / Min LF/HF spectra
+# (2026-12-28) -- drawn by the report itself (_HrvChart, a reportlab
 # flowable), so every word on them is the report's own Helvetica, the same
 # as the ST Event list (2026-12-07, the user: "Helvetica hi rakho, same"):
 # the title Helvetica-Bold 10 pt teal (the pages' h2 headings, "ST Event
@@ -4811,6 +4829,8 @@ except Exception:                  # no reportlab: the text report, no charts
     _Flowable = object
 
 _HRV_TD_PAGE_MM = (64.0, 73.0)     # the HRV TIME DOMAIN page's day histograms, as printed
+_HRV_FD_PAGE_MM = (84.0, 73.0)     # the HRV FREQUENCY DOMAIN page's Max / Min LF/HF spectra, as printed
+                                   # (the day histograms' height; wider for the ten figures)
 _HRV_SUMMARY_MM = (84.0, 96.0)     # the HRV SUMMARY page's four charts, as printed
 _HRV_FONT, _HRV_FONT_BOLD = 'Helvetica-Bold', 'Helvetica-Bold'
 _HRV_FS = 7.5                      # the ST Event list's text size
@@ -5117,6 +5137,87 @@ def _psd_chart(fd: dict, title: str, span: str, size_mm=_HRV_SUMMARY_MM) -> _Hrv
     ch.vlines = [0.04, 0.15, 0.40]
     ch.bands = [(0.02, 'VLF'), (0.095, 'LF'), (0.275, 'HF')]
     return ch
+
+
+def _lf_hf_extremes(nn, t0: float, dur: float) -> list:
+    """[(title, start s, end s, fd)]: the 5 min segments of the recording with
+    the highest and the lowest LF/HF -- "Max LF/HF", "Min LF/HF", as a
+    clinical 12-lead Holter's HRV frequency domain page. The segments are
+    the clock's whole 5 minutes inside the recording (16:55:00~17:00:00,
+    17:00:00~17:05:00 ...; the minutes before the first such boundary and
+    after the last whole one are in none), as the clinical Holter's page
+    (2026-12-28, the user: "haa ghadi ke hisaab se 5 min segments kar do";
+    the same day, before: 5 min from the recording's start); no start time
+    (`t0` <= 0): from the recording's start. Each analysed alone
+    (holter_hrv.hrv_frequency of its 5 min: its NNs must cover 80% of it);
+    a segment that does not qualify or has no LF/HF (HF 0) is left out. The
+    first of equal values; one qualifying segment is both. [] when none
+    qualifies. (The table's Entire averages the 5 min segments from the
+    recording's start: nn_summary.)"""
+    from datetime import timedelta
+    from .panels.holter_hrv import _FD_SEG_SEC, hrv_frequency
+    first = 0.0
+    if t0 > 0:
+        d0 = datetime.fromtimestamp(t0)
+        b0 = d0.replace(second=0, microsecond=0) - timedelta(minutes=d0.minute % 5)
+        if b0 < d0:
+            b0 += timedelta(minutes=5)
+        first = b0.timestamp() - t0                   # the first clock 5 min boundary, s
+    segs = []
+    for k in range(int(max(0.0, float(dur) - first) // _FD_SEG_SEC)):
+        a = first + k * _FD_SEG_SEC
+        fd = hrv_frequency(nn, a, a + _FD_SEG_SEC)
+        if fd.get('valid') and fd.get('lf_hf') is not None:
+            segs.append((a, a + _FD_SEG_SEC, fd))
+    if not segs:
+        return []
+    hi = max(segs, key=lambda s: s[2]['lf_hf'])      # max / min keep the first of equals
+    lo = min(segs, key=lambda s: s[2]['lf_hf'])
+    return [('Max LF/HF',) + hi, ('Min LF/HF',) + lo]
+
+
+LF_HF_NO_SEGMENT_TEXT = 'No 5 min segment with enough normal beats'
+
+
+def _generate_lf_hf_extreme_plots(session_dir: str) -> Optional[list]:
+    """The HRV FREQUENCY DOMAIN page's two spectra, side by side above its
+    table (2026-12-28, the user, with a clinical 12-lead Holter's page:
+    "jaise time domain vale graph hai, vaise frequency domain page me bhi ye
+    2 graphs dedo"): the 5 min segment of the highest and of the lowest
+    LF/HF (_lf_hf_extremes), each as _psd_chart draws a period -- its
+    spectrum 0 - 0.5 Hz (ms^2/Hz) with the VLF / LF / HF band edges dashed,
+    its start and end date and clock time above, Analysis Dur, RRs, Mean NN,
+    Total Power, VLF, LF, HF, LF/HF, LFnu, HFnu under it (the table's
+    decimals; the times to the whole second: the clock's 5 minutes). No
+    qualifying segment (the table's "Data invalid" -- for these the clock's
+    5 minutes): the two empty charts (no band edges) with
+    LF_HF_NO_SEGMENT_TEXT and "--". [chart, chart]; None without saved
+    beats -- the page then has its table only."""
+    got = _nn_hrv_periods(session_dir)
+    if got is None:
+        return None
+    nn, t0, dur, _ = got
+    try:
+        ext = _lf_hf_extremes(nn, t0, dur)
+    except Exception as exc:
+        print(f"[HolterReport] Max / Min LF/HF spectra unavailable: {exc}")
+        return None
+    if not ext:
+        out = []
+        for title in ('Max LF/HF', 'Min LF/HF'):
+            ch = _psd_chart(None, title, '', size_mm=_HRV_FD_PAGE_MM)
+            ch.note = LF_HF_NO_SEGMENT_TEXT
+            ch.vlines, ch.bands = [], []           # no dashed band edges through the note
+            out.append(ch)
+        return out
+    def span(a, b):
+        if t0 <= 0:
+            return _hrv_period_span(t0, a, b)
+        # rounded to the second: t0 + a is the clock boundary to a float's
+        # error (16:54:59.9999999 would print 16:54:59)
+        return (f"{datetime.fromtimestamp(round(t0 + a)).strftime('%d-%m-%Y %H:%M:%S')}~"
+                f"{datetime.fromtimestamp(round(t0 + b)).strftime('%d-%m-%Y %H:%M:%S')}")
+    return [_psd_chart(fd, title, span(a, b), size_mm=_HRV_FD_PAGE_MM) for title, a, b, fd in ext]
 
 
 def _lorenz_chart(points, title: str, span: str, size_mm=_HRV_SUMMARY_MM) -> _HrvChart:
