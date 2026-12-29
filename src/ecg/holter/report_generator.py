@@ -730,6 +730,28 @@ def _hr_min_avg_max(pairs):
     if not pairs:
         return None
     total = sum(rr for _t0, _t1, rr in pairs)
+    slow = fast = None
+    for cs, mean_rr, t_first in _hr_windows(pairs):
+        if slow is None or cs > slow[0]:
+            slow = (cs, mean_rr, t_first)
+        if fast is None or cs < fast[0]:
+            fast = (cs, mean_rr, t_first)
+    return {'avg': 60.0 * len(pairs) / total,
+            'min': 60.0 / slow[1], 'min_t': slow[2],
+            'max': 60.0 / fast[1], 'max_t': fast[2]}
+
+
+def _hr_windows(pairs):
+    """Every stretch _hr_min_avg_max reads Min / Max from, in time order:
+    (its mean RR in centiseconds, rounded -- RRs equal to 10 ms count as
+    equal --, its mean RR s, its first beat's time s). A stretch is
+    HR_AVG_BEATS beats in a row (HR_AVG_BEATS - 1 pairs of hr_beat_pairs
+    sharing their beats), the longest one there when none has that many.
+    Shared by _hr_min_avg_max (page 1) and hourly_hr (the HEART RATE TREND
+    page's hourly rows), so the two read the same stretches (2026-12-29,
+    E98: moved out of _hr_min_avg_max, its results unchanged)."""
+    if not pairs:
+        return
     # stretches of pairs sharing their beats (one pair's end is the next one's start)
     runs, run = [], []
     for p in pairs:
@@ -739,18 +761,46 @@ def _hr_min_avg_max(pairs):
         run.append(p)
     runs.append(run)
     width = max(1, min(HR_AVG_BEATS - 1, max(len(r) for r in runs)))
-    slow = fast = None
     for run in runs:
         for k in range(len(run) - width + 1):
             mean_rr = sum(rr for _t0, _t1, rr in run[k:k + width]) / width
-            cs = int(round(mean_rr * 100.0))
-            if slow is None or cs > slow[0]:
-                slow = (cs, mean_rr, run[k][0])
-            if fast is None or cs < fast[0]:
-                fast = (cs, mean_rr, run[k][0])
-    return {'avg': 60.0 * len(pairs) / total,
-            'min': 60.0 / slow[1], 'min_t': slow[2],
-            'max': 60.0 / fast[1], 'max_t': fast[2]}
+            yield int(round(mean_rr * 100.0)), mean_rr, run[k][0]
+
+
+def hourly_hr(pairs) -> Dict[int, Dict[str, Optional[float]]]:
+    """Page 1's Heart Rate (_hr_min_avg_max) hour by hour: {k: {'avg',
+    'min', 'min_t', 'max', 'max_t'}} for every hour k (k h from the
+    recording start, as the hourly statistics sheet's rows) with a pair of
+    `pairs` (hr_beat_pairs, time order) starting in it.
+      Min / Max -- the slowest / fastest stretch of _hr_windows whose first
+        beat is in the hour (the first one with that value), so the slowest
+        of all the hours is page 1's Min, the fastest page 1's Max; None
+        when no stretch starts in the hour.
+      Avg -- the pairs starting in the hour / their time.
+    The HEART RATE TREND page's hourly table (hr_trend.calculate_hr_trend;
+    2026-12-29, E98)."""
+    acc: Dict[int, Dict[str, Any]] = {}
+
+    def row(hour):
+        return acc.setdefault(hour, {'slow': None, 'fast': None, 'n': 0, 'rr': 0.0})
+
+    for t0, _t1, rr in pairs or []:
+        r = row(int(t0 // 3600))
+        r['n'] += 1
+        r['rr'] += rr
+    for cs, mean_rr, t_first in _hr_windows(pairs or []):
+        r = row(int(t_first // 3600))
+        if r['slow'] is None or cs > r['slow'][0]:
+            r['slow'] = (cs, mean_rr, t_first)
+        if r['fast'] is None or cs < r['fast'][0]:
+            r['fast'] = (cs, mean_rr, t_first)
+    out: Dict[int, Dict[str, Optional[float]]] = {}
+    for hour, r in acc.items():
+        slow, fast = r['slow'], r['fast']
+        out[hour] = {'avg': (60.0 * r['n'] / r['rr']) if r['rr'] > 0 else None,
+                     'min': 60.0 / slow[1] if slow else None, 'min_t': slow[2] if slow else None,
+                     'max': 60.0 / fast[1] if fast else None, 'max_t': fast[2] if fast else None}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -997,25 +1047,322 @@ def fast_run_parts(run: Sequence[Dict[str, Any]], grid_pos: Dict[int, int]) -> L
     return out
 
 
-def rate_time(pairs: Sequence[Tuple[float, float, float]]) -> Tuple[float, float]:
-    """(tachy s, brady s) from the HR beat pairs (t0, t1, RR s;
-    hr_beat_pairs, skipped beats and stretches already out): the RRs of
-    runs of at least RATE_RUN_BEATS beats in a row (pairs sharing a beat)
-    all faster than TACHY_BPM, or all slower than BRADY_BPM."""
-    totals = {'tachy': 0.0, 'brady': 0.0}
-    run_kind, run_rr, last_t1 = None, [], None
+def rate_episodes(pairs: Sequence[Tuple[float, float, float]]) -> List[Dict[str, Any]]:
+    """The tachycardia / bradycardia episodes of the HR beat pairs (t0, t1,
+    RR s; hr_beat_pairs, skipped beats and stretches already out), in time
+    order: every run of at least RATE_RUN_BEATS beats in a row (pairs
+    sharing a beat) all faster than TACHY_BPM ('tachy'), or all slower than
+    BRADY_BPM ('brady') -- {'kind', 'start' (s, its first beat), 'end' (s,
+    its last beat), 'beats', 'avg' (bpm: its pairs / their time), 'rrs'
+    [(t0, RR s)]}. rate_time (page 1's Tachy / Brady time) adds them up;
+    the HEART RATE TREND page lists them (hr_trend.calculate_hr_trend;
+    2026-12-29, E98: moved out of rate_time, its results unchanged)."""
+    out: List[Dict[str, Any]] = []
+    run_kind, run, last_t1 = None, [], None
     for t0, t1, rr in list(pairs) + [(None, None, None)]:
         hr = 60.0 / rr if rr else None
         kind = ('tachy' if hr is not None and hr > TACHY_BPM else
                 'brady' if hr is not None and hr < BRADY_BPM else None)
         if kind is not None and kind == run_kind and last_t1 is not None and abs(t0 - last_t1) < 1e-6:
-            run_rr.append(rr)
+            run.append((t0, t1, rr))
         else:
-            if run_kind is not None and len(run_rr) + 1 >= RATE_RUN_BEATS:
-                totals[run_kind] += sum(run_rr)
-            run_kind, run_rr = kind, ([rr] if kind is not None else [])
+            if run_kind is not None and len(run) + 1 >= RATE_RUN_BEATS:
+                total = sum(p[2] for p in run)
+                out.append({'kind': run_kind, 'start': run[0][0], 'end': run[-1][1],
+                            'beats': len(run) + 1, 'avg': 60.0 * len(run) / total,
+                            'rrs': [(p[0], p[2]) for p in run]})
+            run_kind, run = kind, ([(t0, t1, rr)] if kind is not None else [])
         last_t1 = t1
+    return out
+
+
+def rate_time(pairs: Sequence[Tuple[float, float, float]]) -> Tuple[float, float]:
+    """(tachy s, brady s) from the HR beat pairs (t0, t1, RR s;
+    hr_beat_pairs, skipped beats and stretches already out): the RRs of
+    runs of at least RATE_RUN_BEATS beats in a row (pairs sharing a beat)
+    all faster than TACHY_BPM, or all slower than BRADY_BPM -- the
+    rate_episodes added up."""
+    totals = {'tachy': 0.0, 'brady': 0.0}
+    for episode in rate_episodes(pairs):
+        totals[episode['kind']] += sum(rr for _t0, rr in episode['rrs'])
     return totals['tachy'], totals['brady']
+
+
+def report_count_beats(raw, segments, live_beats=None) -> Dict[str, Any]:
+    """The beats the report reads its VE / SVE counts, patterns, runs and
+    pauses from -- page 1, the hourly statistics sheet (hourly_report_counts)
+    and the REPORT TABLE tab (report_table_rows), one way for all:
+      `raw` -- the PVC / PAC detector's beats with the doctor's labels
+        (beat_label_edits: apply_beat_edits / edited_cached_beats), or None
+        when they cannot be read; then `live_beats` (the live 5 s chunks'
+        all_beats) as they are;
+      `segments` -- the auto segments that detection ran with (with the
+        doctor's changes).
+    {'from_detector', 'beats' (time order; from the detector: pattern_beats
+    with the report's labels -- a beat of a VT / SVT segment 'V' / 'S', an
+    X / U / VFib one 'Q', a detector V / S under Artifact kept; junctional
+    premature beats out of SVE), 'seq' (the beats the V / S patterns are
+    read from, label_beat_sequences run on them: all, less an unreadable
+    stretch bridged inside one VT / SVT segment -- bridged_unreadable_beats),
+    'escape' (summarize_escape_beats)}. (2026-12-29, E20: moved out of the
+    report's page 1, its results unchanged.)"""
+    from .holter_summary_calc import label_beat_sequences
+    from_detector = raw is not None
+    if from_detector:
+        from .ectopic_beats_detector import pattern_beats
+        beats = pattern_beats(raw)
+        # the 'edited' mark carried over to the pattern beats (same order),
+        # for beat_classes below
+        for g, r in zip(beats, raw):
+            if r.get('edited'):
+                g['edited'] = True
+    else:
+        beats = list(live_beats or [])
+    beats.sort(key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
+    try:
+        from .escape_detection import summarize_escape_beats
+        escape = summarize_escape_beats(raw if from_detector else beats)
+    except Exception as e:
+        print(f"[HolterReport] escape detection summary unavailable: {e}")
+        escape = {}
+    if from_detector:
+        # Report count policy: the detector's confidently labelled V/S
+        # beats are retained even when an auto Artifact layer overlaps
+        # them.  Full Disclosure already shows those detector markings,
+        # and the VE/SVE hourly table must use the same beat source.  A
+        # normal beat under Artifact is still excluded, as are Q beats,
+        # Unidentified beats and VFib waves.  This keeps the Artifact
+        # quality layer separate from a detector-confirmed ectopic beat.
+        from .lorenz_beats import beat_classes
+        for b, c in zip(beats, beat_classes(beats, segments)):
+            raw_label = str(b.get('label', '') or '')
+            if raw_label in ('V', 'S') and c == 'X':
+                # Artifact is a parallel quality layer.  Do not erase a
+                # V/S label that the ectopic detector itself produced.
+                b['label'] = raw_label
+            elif c in ('V', 'S') and raw_label in ('N', 'S', 'V'):
+                b['label'] = c
+            elif c in ('X', 'U', 'Other') and b.get('label') != 'P':
+                b['label'] = 'Q'
+        # junctional premature beats: page 1's "Junctional premature" row
+        # only, not SVE (junctional_premature_out_of_sve)
+        junctional_premature_out_of_sve(beats)
+    # The beats the V / S patterns (runs, couplets ...) are read from: all
+    # of them, less an unreadable stretch inside one VT / SVT segment
+    # between two beats of its kind (bridged_unreadable_beats) -- the run
+    # goes on through it, one episode. Those beats keep 'Q' (no count) and
+    # the pattern fields every other 'Q' beat gets.
+    seq = beats
+    if from_detector:
+        bridged = bridged_unreadable_beats(beats, segments)
+        if bridged:
+            seq = [b for b in beats if id(b) not in bridged]
+            for b in beats:
+                if id(b) in bridged:
+                    b['short_code'] = 'Q'
+                    b['rhythm_pattern'] = b.get('rhythm_pattern', 'Normal')
+    label_beat_sequences(seq)
+    return {'from_detector': from_detector, 'beats': beats, 'seq': seq, 'escape': escape}
+
+
+def hourly_report_counts(metrics, detector_beats=None, pauses=None) -> Dict[int, Dict[str, Any]]:
+    """The hourly statistics sheet's counts (report page 2; the REPORT TABLE
+    tab shows the same, report_table_rows): {k: row} for every hour k (k h
+    from the recording start) with a live chunk, a beat or a pause; row:
+    'beats', 've', 'sve', 've_' / 'sve_' + 'single' / 'couplet' / 'triplet'
+    / 'quadruplet' / 'run' / 'bigeminy' / 'trigeminy', 'pauses', and the
+    live chunks' 'hr_min' / 'hr_avg' / 'hr_max' lists.
+      `metrics` -- the live 5 s chunks (metrics.jsonl): their beats / VE /
+        SVE / pauses count only without the detector / page 1's pauses;
+      `detector_beats` -- report_count_beats 'seq' (None without the
+        detector's beats);
+      `pauses` -- page 1's pause_list (None: the live chunks' tally).
+    Every hour's row comes from _new_hour_row, with every key the table
+    reads. Was: two literal dicts without the VE / SVE pattern keys -- an
+    hour with PVC / PAC beats but no live 5 s chunk (no live data at all:
+    Dummy_72h, 2026-11-16_14-56-18; or an hour the live pass missed) got a
+    row without 've_single', and its first PVC raised KeyError: the PDF
+    failed and a .txt report was written instead. (2026-12-29, E20: moved
+    out of the report's page 2, its results unchanged.)"""
+    _hour_count_keys = ['beats', 've', 'sve'] + [
+        _p + _k for _p in ('ve_', 'sve_')
+        for _k in ('single', 'couplet', 'triplet', 'quadruplet', 'run', 'bigeminy', 'trigeminy')]
+
+    def _new_hour_row():
+        _r = {_k: 0 for _k in _hour_count_keys}
+        _r.update({'hr_min': [], 'hr_avg': [], 'hr_max': [], 'pauses': 0})
+        return _r
+
+    _hourly_stats = {}
+    for _metric in metrics or []:
+        try:
+            _hour = int(float(_metric.get('t', 0.0) or 0.0) // 3600)
+        except (TypeError, ValueError):
+            continue
+        _row = _hourly_stats.setdefault(_hour, _new_hour_row())
+        _row['beats'] += int(_metric.get('beat_count', _metric.get('n_beats', 0)) or 0)
+        for _key, _field in (('hr_min', 'hr_min'), ('hr_avg', 'hr_mean'), ('hr_max', 'hr_max')):
+            try:
+                _value = float(_metric.get(_field, 0.0) or 0.0)
+                if _value > 0:
+                    _row[_key].append(_value)
+            except (TypeError, ValueError):
+                pass
+        _row['ve'] += int(_metric.get('ve_beats', 0) or 0)
+        _row['sve'] += int(_metric.get('sve_beats', 0) or 0)
+        _row['pauses'] += int(_metric.get('pauses', 0) or 0)
+
+    # Replace the legacy chunk beat/ectopy totals with the detector's
+    # timestamped whole-recording beats when available -- the same beats as
+    # the overview VE/SVE rows (the Full Disclosure strip finds its own beats
+    # for its RR / HR numbers; the two counts can differ).
+    if detector_beats is not None:
+        for _row in _hourly_stats.values():
+            for _key in _hour_count_keys:
+                _row[_key] = 0
+        _prev_detector_code = None
+        # as page 1: a bridged unreadable stretch (all 'Q', in no count)
+        # does not end an episode (bridged_unreadable_beats)
+        for _b in detector_beats:
+            try:
+                _ts = float(_b.get('timestamp', 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            _hour = int(_ts // 3600)
+            _row = _hourly_stats.setdefault(_hour, _new_hour_row())
+            if _b.get('label') != 'Q':          # an unreadable complex is no beat (page 1's total)
+                _row['beats'] += 1
+            _code = str(_b.get('short_code', '') or '')
+            if _code == 'V':
+                _row['ve'] += 1
+            elif _code == 'S':
+                _row['sve'] += 1
+            if _code in ('V', 'S'):
+                _prefix = 've_' if _code == 'V' else 'sve_'
+                _pattern = str(_b.get('rhythm_pattern', '') or '').lower()
+                _first_episode = _code != _prev_detector_code
+                if 'run' in _pattern:
+                    if _first_episode: _row[_prefix + 'run'] += 1
+                elif 'trigeminy' in _pattern or 'quadrigeminy' in _pattern:
+                    _row[_prefix + 'trigeminy'] += 1
+                elif 'bigeminy' in _pattern:
+                    _row[_prefix + 'bigeminy'] += 1
+                elif 'couplet' in _pattern:
+                    if _first_episode: _row[_prefix + 'couplet'] += 1
+                elif 'triplet' in _pattern:
+                    if _first_episode: _row[_prefix + 'triplet'] += 1
+                elif 'quadruplet' in _pattern:
+                    # once per episode, as page 1; each of its 4 beats went
+                    # to Single before (2026-11-04 16:06:13: 4 PACs, SVE
+                    # Single 4 here, Quadruplet 1 on page 1)
+                    if _first_episode: _row[_prefix + 'quadruplet'] += 1
+                else:
+                    _row[_prefix + 'single'] += 1
+            _prev_detector_code = _code
+
+    # Pauses: page 1's (the detector's beats, RR >= 2.0 s, Unidentified /
+    # VFib left out), each in the hour of its first beat -- the column adds
+    # up to page 1's count. Was the live 5 s chunks' tally: an RR across two
+    # chunks, a chunk with under 3 RRs or a long RR dropped as an outlier
+    # (clean_rr) counted none, and RR > 2000 ms left 2.00 s out (2026-11-28
+    # 15:04:51: 1 in this column, 31 on page 1). The live tally stays only
+    # when the detector could not run (as page 1's).
+    if pauses is not None:
+        for _row in _hourly_stats.values():
+            _row['pauses'] = 0
+        for _pause_s, _pause_rr in pauses:
+            _row = _hourly_stats.setdefault(int(_pause_s // 3600), _new_hour_row())
+            _row['pauses'] += 1
+    return _hourly_stats
+
+
+def report_table_rows(session_dir: str, metrics=None, duration_sec: float = 0.0) -> Dict[str, Any]:
+    """The REPORT TABLE tab's hour-by-hour table, as a clinical Holter's
+    hourly summary and the report's own numbers:
+      - Beats, VE / SVE (Single, Couplets, Triplets / Quadruplets, Runs,
+        Bigeminy, Trigeminy, Total, %) and Pauses -- the hourly statistics
+        sheet's (report page 2: hourly_report_counts of report_count_beats'
+        beats, page 1's pauses);
+      - HR Min / Avg / Max -- the HEART RATE TREND page's hourly heart rate
+        (hourly_hr of page 1's HR beat pairs, saved_hr_pairs);
+      - the Total row: the hours added up (= page 1's Total beats, VE / SVE
+        counts and pauses), page 1's Min / Avg / Max HR.
+    One row per hour of the recording (k h from its start, as page 2; the
+    recording's length `duration_sec`, the .ecgh's without it).
+    {'hours': [row], 'total': row, 'from_detector': bool}; a row: 'start' /
+    'end' (s), 'has_beats' (page 2 leaves an hour without beats blank),
+    'beats', 'hr_min' / 'hr_avg' / 'hr_max' (bpm, None without a beat pair
+    there), 've_*' / 'sve_*' (hourly_report_counts' keys), 'pauses'.
+    Reads saved results only (edited_cached_beats); without the detector's
+    saved beats the live chunks' counts and no heart rate, as the report.
+    (2026-12-29, E20, the user: "isko sahi kro standard 12 lead holter or
+    mere software k according" -- the tab's VE / SVE were "0" in the code,
+    its HR the live chunks' (HR Max 30000), the Total row HR "-".)"""
+    path = os.path.join(session_dir or '', 'recording.ecgh')
+    raw, segments = None, []
+    if session_dir and os.path.exists(path):
+        try:
+            from .beat_label_edits import edited_cached_beats
+            raw = edited_cached_beats(path)
+        except Exception as e:
+            print(f"[ReportTable] detector beats unavailable: {e}")
+            raw = None
+        if raw is not None:
+            try:
+                from .auto_segment_arrthymia_detection import get_cached_detection
+                from .auto_segment_edits import apply_edits_to_segments
+                segments = apply_edits_to_segments(get_cached_detection(path), session_dir) or []
+            except Exception as e:
+                print(f"[ReportTable] auto segments unavailable: {e}")
+    live = [dict(b) for m in metrics or [] for b in (m.get('all_beats') or []) if isinstance(b, dict)]
+    counted = report_count_beats(raw, segments, live)
+    beats = counted['beats']
+    pauses = None
+    if counted['from_detector'] and len(beats) >= 2:
+        # page 1's pauses: Unidentified / VFib stretches of the detection
+        # the beats came from (the report's auto segments without them)
+        no_qrs = _stat_spans(segments or _load_auto_segment_events(session_dir), STATS_NO_QRS_LABELS)
+        pauses = pause_list([float(b.get('timestamp', 0.0) or 0.0) for b in beats], no_qrs)
+    hourly = hourly_report_counts(metrics or [], counted['seq'] if counted['from_detector'] else None, pauses)
+    pairs = None
+    if counted['from_detector']:
+        try:
+            pairs = saved_hr_pairs(session_dir)
+        except Exception as e:
+            print(f"[ReportTable] heart rate unavailable: {e}")
+    hr_hours = hourly_hr(pairs or [])
+    duration = float(duration_sec or 0.0)
+    if duration <= 0 and os.path.exists(path):
+        try:
+            from .file_format import ECGHFileReader
+            reader = ECGHFileReader(path)
+            try:
+                duration = float(reader.duration_sec)
+            finally:
+                reader.close()
+        except Exception:
+            duration = 0.0
+    if duration <= 0:
+        duration = 3600.0 * (max(hourly) + 1) if hourly else 0.0
+    count_keys = ['beats', 've', 'sve'] + [p + k for p in ('ve_', 'sve_')
+                                          for k in ('single', 'couplet', 'triplet', 'quadruplet',
+                                                    'run', 'bigeminy', 'trigeminy')] + ['pauses']
+    rows = []
+    for k in range(max(1, int(np.ceil(duration / 3600.0))) if duration > 0 else 0):
+        got = hourly.get(k, {})
+        hr = hr_hours.get(k) or {}
+        row = {key: int(got.get(key, 0) or 0) for key in count_keys}
+        row.update({'start': k * 3600.0, 'end': min((k + 1) * 3600.0, duration),
+                    'has_beats': bool(row['beats']),
+                    'hr_min': hr.get('min'), 'hr_avg': hr.get('avg'), 'hr_max': hr.get('max')})
+        rows.append(row)
+    total = {key: sum(r[key] for r in rows) for key in count_keys}
+    page1_hr = _hr_min_avg_max(pairs) if pairs else None
+    total.update({'start': 0.0, 'end': duration, 'has_beats': bool(total['beats']),
+                  'hr_min': page1_hr['min'] if page1_hr else None,
+                  'hr_avg': page1_hr['avg'] if page1_hr else None,
+                  'hr_max': page1_hr['max'] if page1_hr else None})
+    return {'hours': rows, 'total': total, 'from_detector': counted['from_detector']}
 
 
 def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
@@ -2266,21 +2613,15 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         _ectopic_raw = []        # the detector's own beats (R-on-T index, coupling, QT)
         _grid_segments = []
         try:
-            from .ectopic_beats_detector import detect_ectopic_beats, pattern_beats
+            from .ectopic_beats_detector import detect_ectopic_beats
             from .file_format import ECGHFileReader
             _ecgh = os.path.join(session_dir, 'recording.ecgh')
             if os.path.exists(_ecgh):
                 _rd = ECGHFileReader(_ecgh)
                 try:
-                    # with the doctor's beat labels (beat_label_edits); the
-                    # 'edited' mark carried over to the pattern beats (same
-                    # order), for beat_classes below
+                    # with the doctor's beat labels (beat_label_edits)
                     from .beat_label_edits import apply_beat_edits
                     _ectopic_raw = apply_beat_edits(detect_ectopic_beats(_rd), session_dir)
-                    _grid_beats = pattern_beats(_ectopic_raw, _grid_metrics)
-                    for _g, _r in zip(_grid_beats, _ectopic_raw):
-                        if _r.get('edited'):
-                            _g['edited'] = True
                     _grid_beats_from_detector = True
                     # the auto segments that detection ran with (cached by it),
                     # whether or not "Auto Arrhythmia Detection" was clicked:
@@ -2295,50 +2636,16 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
                         pass
         except Exception as _e:
             print(f"[HolterReport] ectopic beats unavailable, live labels used: {_e}")
-        _grid_beats.sort(key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
-        try:
-            from .escape_detection import summarize_escape_beats
-            _escape_summary = summarize_escape_beats(_ectopic_raw if _grid_beats_from_detector else _grid_beats)
-        except Exception as _escape_e:
-            print(f"[HolterReport] escape detection summary unavailable: {_escape_e}")
-            _escape_summary = {}
-        if _grid_beats_from_detector:
-            # Report count policy: the detector's confidently labelled V/S
-            # beats are retained even when an auto Artifact layer overlaps
-            # them.  Full Disclosure already shows those detector markings,
-            # and the VE/SVE hourly table must use the same beat source.  A
-            # normal beat under Artifact is still excluded, as are Q beats,
-            # Unidentified beats and VFib waves.  This keeps the Artifact
-            # quality layer separate from a detector-confirmed ectopic beat.
-            from .lorenz_beats import beat_classes
-            for _b, _c in zip(_grid_beats, beat_classes(_grid_beats, _grid_segments)):
-                _raw_label = str(_b.get('label', '') or '')
-                if _raw_label in ('V', 'S') and _c == 'X':
-                    # Artifact is a parallel quality layer.  Do not erase a
-                    # V/S label that the ectopic detector itself produced.
-                    _b['label'] = _raw_label
-                elif _c in ('V', 'S') and _raw_label in ('N', 'S', 'V'):
-                    _b['label'] = _c
-                elif _c in ('X', 'U', 'Other') and _b.get('label') != 'P':
-                    _b['label'] = 'Q'
-            # junctional premature beats: page 1's "Junctional premature"
-            # row only, not SVE (junctional_premature_out_of_sve)
-            junctional_premature_out_of_sve(_grid_beats)
-        # The beats the V / S patterns (runs, couplets ...) are read from:
-        # all of them, less an unreadable stretch inside one VT / SVT
-        # segment between two beats of its kind (bridged_unreadable_beats)
-        # -- the run goes on through it, one episode. Those beats keep 'Q'
-        # (no count) and the pattern fields every other 'Q' beat gets.
-        _seq_beats = _grid_beats
-        if _grid_beats_from_detector:
-            _bridged = bridged_unreadable_beats(_grid_beats, _grid_segments)
-            if _bridged:
-                _seq_beats = [_b for _b in _grid_beats if id(_b) not in _bridged]
-                for _b in _grid_beats:
-                    if id(_b) in _bridged:
-                        _b['short_code'] = 'Q'
-                        _b['rhythm_pattern'] = _b.get('rhythm_pattern', 'Normal')
-        label_beat_sequences(_seq_beats)
+        # The beats every VE / SVE count, pattern, run and pause below is read
+        # from, and the hourly statistics sheet's (report_count_beats; the
+        # REPORT TABLE tab counts the same -- report_table_rows): the
+        # detector's beats with the report's labels (_grid_beats) and the
+        # ones the V / S patterns are read from (_seq_beats); the live labels
+        # (_grid_beats above) only when the recording file cannot be read.
+        _counted = report_count_beats(_ectopic_raw if _grid_beats_from_detector else None,
+                                      _grid_segments, _grid_beats)
+        _grid_beats, _seq_beats = _counted['beats'], _counted['seq']
+        _escape_summary = _counted['escape']
         # index of each beat in _grid_beats: two beats of a run next to each
         # other there have an RR of the run (none across a bridged stretch)
         _grid_pos = {id(_b): _k for _k, _b in enumerate(_grid_beats)}
@@ -3107,102 +3414,13 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         ('SPAN', (1, 3), (9, 3)),
     ]))
     # Detailed hourly statistics sheet. This mirrors the reference Holter
-    # statistic layout: HR min/average/max plus VE/SVE breakdown and pauses.
-    # Every hour's row comes from _new_hour_row, with every key the table
-    # reads. Was: two literal dicts without the VE / SVE pattern keys -- an
-    # hour with PVC / PAC beats but no live 5 s chunk (no live data at all:
-    # Dummy_72h, 2026-11-16_14-56-18; or an hour the live pass missed) got a
-    # row without 've_single', and its first PVC raised KeyError: the PDF
-    # failed and a .txt report was written instead.
-    _hour_count_keys = ['beats', 've', 'sve'] + [
-        _p + _k for _p in ('ve_', 'sve_')
-        for _k in ('single', 'couplet', 'triplet', 'quadruplet', 'run', 'bigeminy', 'trigeminy')]
-
-    def _new_hour_row():
-        _r = {_k: 0 for _k in _hour_count_keys}
-        _r.update({'hr_min': [], 'hr_avg': [], 'hr_max': [], 'pauses': 0})
-        return _r
-
-    _hourly_stats = {}
-    for _metric in _report_metrics:
-        try:
-            _hour = int(float(_metric.get('t', 0.0) or 0.0) // 3600)
-        except (TypeError, ValueError):
-            continue
-        _row = _hourly_stats.setdefault(_hour, _new_hour_row())
-        _row['beats'] += int(_metric.get('beat_count', _metric.get('n_beats', 0)) or 0)
-        for _key, _field in (('hr_min', 'hr_min'), ('hr_avg', 'hr_mean'), ('hr_max', 'hr_max')):
-            try:
-                _value = float(_metric.get(_field, 0.0) or 0.0)
-                if _value > 0:
-                    _row[_key].append(_value)
-            except (TypeError, ValueError):
-                pass
-        _row['ve'] += int(_metric.get('ve_beats', 0) or 0)
-        _row['sve'] += int(_metric.get('sve_beats', 0) or 0)
-        _row['pauses'] += int(_metric.get('pauses', 0) or 0)
-
-    # Replace the legacy chunk beat/ectopy totals with the detector's
-    # timestamped whole-recording beats when available -- the same beats as
-    # the overview VE/SVE rows (the Full Disclosure strip finds its own beats
-    # for its RR / HR numbers; the two counts can differ).
-    if locals().get('_grid_beats_from_detector'):
-        for _row in _hourly_stats.values():
-            for _key in _hour_count_keys:
-                _row[_key] = 0
-        _prev_detector_code = None
-        # as page 1: a bridged unreadable stretch (all 'Q', in no count)
-        # does not end an episode (bridged_unreadable_beats)
-        for _b in locals().get('_seq_beats', _grid_beats):
-            try:
-                _ts = float(_b.get('timestamp', 0.0) or 0.0)
-            except (TypeError, ValueError):
-                continue
-            _hour = int(_ts // 3600)
-            _row = _hourly_stats.setdefault(_hour, _new_hour_row())
-            if _b.get('label') != 'Q':          # an unreadable complex is no beat (page 1's total)
-                _row['beats'] += 1
-            _code = str(_b.get('short_code', '') or '')
-            if _code == 'V':
-                _row['ve'] += 1
-            elif _code == 'S':
-                _row['sve'] += 1
-            if _code in ('V', 'S'):
-                _prefix = 've_' if _code == 'V' else 'sve_'
-                _pattern = str(_b.get('rhythm_pattern', '') or '').lower()
-                _first_episode = _code != _prev_detector_code
-                if 'run' in _pattern:
-                    if _first_episode: _row[_prefix + 'run'] += 1
-                elif 'trigeminy' in _pattern or 'quadrigeminy' in _pattern:
-                    _row[_prefix + 'trigeminy'] += 1
-                elif 'bigeminy' in _pattern:
-                    _row[_prefix + 'bigeminy'] += 1
-                elif 'couplet' in _pattern:
-                    if _first_episode: _row[_prefix + 'couplet'] += 1
-                elif 'triplet' in _pattern:
-                    if _first_episode: _row[_prefix + 'triplet'] += 1
-                elif 'quadruplet' in _pattern:
-                    # once per episode, as page 1; each of its 4 beats went
-                    # to Single before (2026-11-04 16:06:13: 4 PACs, SVE
-                    # Single 4 here, Quadruplet 1 on page 1)
-                    if _first_episode: _row[_prefix + 'quadruplet'] += 1
-                else:
-                    _row[_prefix + 'single'] += 1
-            _prev_detector_code = _code
-
-    # Pauses: page 1's (the detector's beats, RR >= 2.0 s, Unidentified /
-    # VFib left out), each in the hour of its first beat -- the column adds
-    # up to page 1's count. Was the live 5 s chunks' tally: an RR across two
-    # chunks, a chunk with under 3 RRs or a long RR dropped as an outlier
-    # (clean_rr) counted none, and RR > 2000 ms left 2.00 s out (2026-11-28
-    # 15:04:51: 1 in this column, 31 on page 1). The live tally stays only
-    # when the detector could not run (as page 1's).
-    if locals().get('_report_pause_list') is not None:
-        for _row in _hourly_stats.values():
-            _row['pauses'] = 0
-        for _pause_s, _pause_rr in _report_pause_list:
-            _row = _hourly_stats.setdefault(int(_pause_s // 3600), _new_hour_row())
-            _row['pauses'] += 1
+    # statistic layout: VE/SVE breakdown and pauses per hour.
+    # the counts: hourly_report_counts (the REPORT TABLE tab shows the same,
+    # report_table_rows)
+    _hourly_stats = hourly_report_counts(
+        _report_metrics,
+        locals().get('_seq_beats', _grid_beats) if locals().get('_grid_beats_from_detector') else None,
+        locals().get('_report_pause_list'))
 
     # Graphical overview: all values are supplied by the existing Holter
     # analysis pipeline.  This module only draws the reference-style figure;
@@ -4344,9 +4562,20 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     '''
 
     #    HEART RATE TREND REPORT: the Utilities > HR Trend page, with the
-    #    full-recording rate and rhythm lanes.
+    #    full-recording rate and rhythm lanes (hr_trend.calculate_hr_trend:
+    #    the app's HR trend minutes, page 1's Min / Max / Avg HR and pauses;
+    #    _HrTrendReportChart), as a clinical Holter's heart-rate section:
+    #    Min / Max / Avg and Sinus Min / Max HR, the trend (one row per day
+    #    on a multi-day recording), one summary row per kind of event
+    #    (hr_trend.lane_summary) and the hourly heart rate. Every time with
+    #    its day on a multi-day recording (hr_trend.clock_text). (2026-12-29,
+    #    E98, the user: "all implement kr do as per standard 12 lead holter
+    #    reports ke according" -- was one table row per event and pause,
+    #    times without a day, the Bradycardia / Tachycardia episodes in the
+    #    top table, no Sinus Min / Max, no hourly heart rate.)
     try:
-        from .hr_trend import calculate_hr_trend
+        from reportlab.platypus import KeepTogether
+        from .hr_trend import calculate_hr_trend, clock_text
         _hr_trend = calculate_hr_trend(session_dir) if 'hr_trend' in _sections_on else None
         if _hr_trend is not None:
             _section('hr_trend')
@@ -4354,13 +4583,21 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             story.append(Paragraph("HEART RATE TREND", title_style))
             story.append(HRFlowable(width="100%", thickness=2, color=ORANGE, spaceAfter=2*mm))
             story.append(Spacer(1, 2*mm))
+            _hr_start = _report_recording_start_time(session_dir) or _hr_trend.get('start_epoch')
+            _hr_multi = bool(_hr_trend.get('multi_day'))
+            _hr_clock = lambda sec: clock_text(_hr_start, float(sec), _hr_multi)
             _hr_fmt = lambda value: '--' if value is None else f"{float(value):.0f} bpm"
+            # Min / Max with the time of the stretch, as page 1 prints them
+            # (2026-12-28, E98)
+            _hr_at = lambda value, at: (_hr_fmt(value) if value is None or at is None
+                                        else f"{_hr_fmt(value)} @ {_hr_clock(at)}")
+            _hr_point = lambda point: _hr_at(*point) if point else '--'     # hr_focus's (bpm, s)
             _hr_summary = Table([
-                ['Min HR', 'Max HR', 'Avg HR', 'Bradycardia Episode Count', 'Tachycardia Episode Count'],
-                [_hr_fmt(_hr_trend.get('min_hr')), _hr_fmt(_hr_trend.get('max_hr')), _hr_fmt(_hr_trend.get('avg_hr')),
-                 f"{_hr_trend.get('brady_count', 0)} ({float(_hr_trend.get('brady_percent', 0.0)):.2f}%)",
-                 f"{_hr_trend.get('tachy_count', 0)} ({float(_hr_trend.get('tachy_percent', 0.0)):.2f}%)"],
-            ], colWidths=[30*mm, 30*mm, 30*mm, 48*mm, 48*mm])
+                ['Min HR', 'Max HR', 'Avg HR', 'Sinus Min HR', 'Sinus Max HR'],
+                [_hr_at(_hr_trend.get('min_hr'), _hr_trend.get('min_hr_t')),
+                 _hr_at(_hr_trend.get('max_hr'), _hr_trend.get('max_hr_t')), _hr_fmt(_hr_trend.get('avg_hr')),
+                 _hr_point(_hr_trend.get('sinus_min')), _hr_point(_hr_trend.get('sinus_max'))],
+            ], colWidths=[36*mm] * 5)
             _hr_summary.setStyle(TableStyle([
                 ('BACKGROUND', (0, 0), (-1, 0), GRAY), ('TEXTCOLOR', (0, 0), (-1, 0), DARK),
                 ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'), ('FONTNAME', (0, 1), (-1, 1), 'Helvetica-Bold'),
@@ -4369,26 +4606,91 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             ]))
             story.append(_hr_summary)
             story.append(Spacer(1, 2*mm))
-            story.append(_HrTrendReportChart(_hr_trend))
-            story.append(Spacer(1, 2*mm))
-            _hr_events = [['Lane', 'Start time', 'End time', 'Detected label']]
-            for _event in _hr_trend.get('events', []):
-                _hr_events.append([_event['lane'], _format_system_time(session_dir, _event['start']),
-                                   _format_system_time(session_dir, _event['end']), _event['label']])
-            if len(_hr_events) == 1:
-                _hr_events.append(['--', '--', '--', 'No rhythm events detected'])
-            _hr_event_table = Table(_hr_events, colWidths=[38*mm, 38*mm, 38*mm, 61*mm], repeatRows=1)
+            if _hr_multi:
+                # one 24 h row per day, all on the same scale (each its own
+                # flowable: the rows run on to the next page)
+                for _w0, _w1, _day in _hr_trend_day_windows(_hr_start, _hr_trend.get('recording_sec', 0.0)):
+                    story.append(_HrTrendReportChart(_hr_trend, _hr_start, window=(_w0, _w1),
+                                                     title=f"Heart Rate Trend - {_day}",
+                                                     height_mm=HR_TREND_DAY_ROW_MM))
+                    story.append(Spacer(1, 1.5*mm))
+            else:
+                story.append(_HrTrendReportChart(_hr_trend, _hr_start))
+                story.append(Spacer(1, 2*mm))
+
+            # the event summary: one row per kind (hr_trend.lane_summary);
+            # every event stays in the lanes above and in the app
+            def _hr_span_text(span):
+                if not span:
+                    return '--'
+                return f"{_hr_duration_text(span[0])}\n{_hr_clock(span[1])} - {_hr_clock(span[2])}"
+
+            def _hr_rate_text(point):
+                return '--' if not point else f"{point[0]:.0f} bpm\n{_hr_clock(point[1])}"
+
+            _hr_rows = [['Event', 'Episodes', 'Total time', '% of\nrecording', 'Longest episode',
+                         'Fastest\n(mean HR)', 'Slowest\n(mean HR)', 'First onset']]
+            for _row in _hr_trend.get('summary', []):
+                _pause_row = _row['total_sec'] is None
+                _longest = _row['longest']
+                _hr_rows.append([
+                    _row['name'], str(_row['episodes']),
+                    '--' if _pause_row else _hr_duration_text(_row['total_sec']),
+                    '--' if _pause_row else f"{_row['percent']:.2f}%",
+                    (f"{_longest[0]:.2f} s\n{_hr_clock(_longest[1])}" if _pause_row and _longest
+                     else _hr_span_text(_longest)),
+                    _hr_rate_text(_row['fastest']), _hr_rate_text(_row['slowest']),
+                    '--' if _row['first'] is None else _hr_clock(_row['first']),
+                ])
+            _hr_event_table = Table(_hr_rows, colWidths=[24*mm, 15*mm, 19*mm, 16*mm, 39*mm, 22*mm, 22*mm, 22*mm],
+                                    repeatRows=1)
             _hr_event_table.setStyle(TableStyle([
                 ('BACKGROUND', (0, 0), (-1, 0), GRAY), ('TEXTCOLOR', (0, 0), (-1, 0), DARK),
-                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'), ('GRID', (0, 0), (-1, -1), 0.4, BORDER),
-                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, GRAY]), ('FONTSIZE', (0, 0), (-1, -1), 7.2),
-                ('ALIGN', (0, 0), (-1, -1), 'CENTER'), ('PADDING', (0, 0), (-1, -1), 3),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'), ('FONTNAME', (0, 1), (0, -1), 'Helvetica-Bold'),
+                ('GRID', (0, 0), (-1, -1), 0.4, BORDER),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, GRAY]), ('FONTSIZE', (0, 0), (-1, -1), 7),
+                ('LEADING', (0, 0), (-1, -1), 8.4), ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('ALIGN', (0, 1), (0, -1), 'LEFT'), ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('PADDING', (0, 0), (-1, -1), 2.5),
             ]))
-            story.append(_hr_event_table)
+            story.append(KeepTogether([Paragraph("Event summary", h2_style), _hr_event_table]))
             story.append(Spacer(1, 2*mm))
-            story.append(Paragraph(
-                "Heart-rate values are derived from readable RR intervals. Rhythm event lanes use the analysed 12-lead rhythm classification; "
-                "the page is for clinical review and does not replace physician interpretation.", small_style))
+
+            # the hourly heart rate: the hourly statistics sheet's rows (k h
+            # from the start), page 1's Min / Max / Avg rule hour by hour
+            # (report_generator.hourly_hr) and the hour's part of the
+            # Tachycardia / Bradycardia episodes
+            _hr_rec_sec = float(_hr_trend.get('recording_sec', 0.0) or 0.0)
+            _hr_hours = [['Hour', 'Min HR', 'Min HR time', 'Avg HR', 'Max HR', 'Max HR time',
+                          f"Tachycardia\n(> {TACHY_BPM:.0f} bpm)", f"Bradycardia\n(< {BRADY_BPM:.0f} bpm)"]]
+            for _hour in _hr_trend.get('hourly', []):
+                _label = _hr_clock(_hour['start'])
+                if _hour['end'] < _hour['start'] + 3600.0 - 1e-6:   # a last, partial hour: "start -" over its end
+                    _label += ' -\n' + _hr_clock(_hr_rec_sec)
+                if _hour['avg'] is None:                          # no readable beat pair in it: blank, as the sheet
+                    _hr_hours.append([_label] + [''] * 7)
+                    continue
+                _hr_hours.append([
+                    _label, _hr_fmt(_hour['min']), '--' if _hour['min_t'] is None else _hr_clock(_hour['min_t']),
+                    _hr_fmt(_hour['avg']), _hr_fmt(_hour['max']),
+                    '--' if _hour['max_t'] is None else _hr_clock(_hour['max_t']),
+                    _hr_duration_text(_hour['tachy_sec']), _hr_duration_text(_hour['brady_sec']),
+                ])
+            _hr_hour_table = Table(_hr_hours, colWidths=[26*mm, 18*mm, 24*mm, 18*mm, 18*mm, 24*mm, 26*mm, 26*mm],
+                                   repeatRows=1)
+            _hr_hour_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), GRAY), ('TEXTCOLOR', (0, 0), (-1, 0), DARK),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'), ('FONTNAME', (0, 1), (0, -1), 'Helvetica-Bold'),
+                ('GRID', (0, 0), (-1, -1), 0.4, BORDER),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, GRAY]), ('FONTSIZE', (0, 0), (-1, -1), 7),
+                ('LEADING', (0, 0), (-1, -1), 8.4), ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'), ('PADDING', (0, 0), (-1, -1), 2.5),
+            ]))
+            story.append(Paragraph("Hourly heart rate", h2_style))
+            story.append(_hr_hour_table)
+            # no explanatory note under the tables (2026-12-29, E98, the
+            # user: "ye paragrapgh mt do" -- was a paragraph on how the
+            # values are read)
     except Exception as _hr_e:
         print(f"[HolterReport] HEART RATE TREND page skipped: {_hr_e}")
 
@@ -6661,41 +6963,221 @@ class _QtHistRow(_Flowable):
 # ---------------------------------------------------------------------------
 # HEART RATE TREND REPORT page
 # ---------------------------------------------------------------------------
+# The chart's clock time axis (_hr_trend_ticks): ticks on whole steps of the
+# shortest of these (minutes) that gives at most HR_TREND_MAX_TICKS ticks.
+HR_TREND_TICK_MINUTES = (1, 2, 5, 10, 15, 30, 60, 120, 180, 240, 360, 720)
+HR_TREND_MAX_TICKS = 12
+# A multi-day recording's trend (hr_trend.MULTI_DAY_SEC): one row this tall
+# (mm) per day (_hr_trend_day_windows), ticks every HR_TREND_DAY_TICK_HOURS.
+HR_TREND_DAY_ROW_MM = 72
+HR_TREND_DAY_TICK_HOURS = 2
+
+
+def _hr_duration_text(sec) -> str:
+    """A time span as the HEART RATE TREND tables print it: "0 s" (none),
+    "4.2 s" (under 10 s), "42 s", "3 m 12 s", "1 h 02 m"."""
+    sec = max(0.0, float(sec or 0.0))
+    if sec <= 0.0:
+        return "0 s"
+    if sec < 10.0:
+        return f"{sec:.1f} s"
+    if sec < 59.5:
+        return f"{sec:.0f} s"
+    minutes, s = divmod(int(round(sec)), 60)
+    if minutes < 60:
+        return f"{minutes} m {s:02d} s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes:02d} m"
+
+
+def _hr_trend_day_windows(start_epoch, rec_sec: float) -> List[Tuple[float, float, str]]:
+    """[(from s, to s from the recording start, name)] of a multi-day
+    recording's trend rows: one per calendar day it touches, midnight to
+    midnight ("D2, 2026-10-26"; D1 the start's date, as hr_trend.clock_text),
+    so every row has the same 24 h scale and the same clock times line up
+    (day / night); without a start time one per 24 h from the start
+    ("D2")."""
+    from datetime import timedelta
+    rec_sec = max(0.0, float(rec_sec or 0.0))
+    try:
+        t0 = float(start_epoch) if start_epoch and float(start_epoch) > 1e9 else None
+    except (TypeError, ValueError):
+        t0 = None
+    out = []
+    if t0 is None:
+        k = 0
+        while k == 0 or k * 86400.0 < rec_sec:
+            out.append((k * 86400.0, (k + 1) * 86400.0, f"D{k + 1}"))
+            k += 1
+        return out
+    day = datetime.fromtimestamp(t0).replace(hour=0, minute=0, second=0, microsecond=0)
+    n = 1
+    while True:
+        nxt = day + timedelta(days=1)
+        a, b = day.timestamp() - t0, nxt.timestamp() - t0
+        out.append((a, b, f"D{n}, {day:%Y-%m-%d}"))
+        if b >= rec_sec:
+            return out
+        day, n = nxt, n + 1
+
+
+def _hr_trend_day_ticks(w0: float, w1: float) -> List[Tuple[float, str]]:
+    """[(s, label)] of one day row (_hr_trend_day_windows, from midnight or
+    a 24 h block's start): every HR_TREND_DAY_TICK_HOURS, "00:00" ...
+    "24:00"."""
+    step = HR_TREND_DAY_TICK_HOURS * 3600.0
+    out, k = [], 0
+    while w0 + k * step <= w1 + 1e-6:
+        out.append((w0 + k * step, f"{k * HR_TREND_DAY_TICK_HOURS:02d}:00"))
+        k += 1
+    return out
+
+
+def _hr_trend_ticks(start_epoch, duration: float) -> List[Tuple[float, str]]:
+    """[(s from the recording start, label)] of the HEART RATE TREND chart's
+    time axis, as a clinical Holter's trend: clock times on whole steps of
+    the shortest HR_TREND_TICK_MINUTES with at most HR_TREND_MAX_TICKS ticks
+    over `duration` s (5 min for a 26 min recording, 10 min for 1 h 45 min,
+    2 h for 24 h), "HH:MM", a midnight after the first day "D2 00:00";
+    without a start time the time from the start ("01:30") on the same
+    steps from 0."""
+    import math
+    from datetime import timedelta
+    duration = max(0.0, float(duration or 0.0))
+    step = next((m for m in HR_TREND_TICK_MINUTES if duration / 60.0 / m <= HR_TREND_MAX_TICKS),
+                HR_TREND_TICK_MINUTES[-1])
+    step_sec = step * 60.0
+    try:
+        t0 = float(start_epoch) if start_epoch and float(start_epoch) > 1e9 else None
+    except (TypeError, ValueError):
+        t0 = None
+    ticks = []
+    if t0 is None:
+        k = 0
+        while k * step_sec <= duration + 1e-6:
+            s = k * step_sec
+            ticks.append((s, f"{int(s // 3600):02d}:{int(s % 3600 // 60):02d}"))
+            k += 1
+        return ticks
+    d0 = datetime.fromtimestamp(t0)
+    midnight = d0.replace(hour=0, minute=0, second=0, microsecond=0)
+    k = int(math.ceil((d0 - midnight).total_seconds() / step_sec - 1e-9))
+    while True:
+        tick = midnight + timedelta(seconds=k * step_sec)
+        s = tick.timestamp() - t0
+        if s > duration + 1e-6:
+            break
+        day = (tick.date() - d0.date()).days + 1
+        label = f"D{day} 00:00" if day > 1 and tick.hour == 0 and tick.minute == 0 else tick.strftime('%H:%M')
+        ticks.append((s, label))
+        k += 1
+    return ticks
+
+
 class _HrTrendReportChart(_Flowable):
-    def __init__(self, result):
+    """The HEART RATE TREND page's chart, as a clinical Holter's heart-rate
+    trend (hr_trend.calculate_hr_trend, the app's HR trend minutes):
+      - each counted clock minute's mean heart rate as a line that breaks
+        at the gaps (hr_trend.trend_minutes 'run'; a lone minute a short
+        dash) over a grey bar of its longest - shortest R-R's rate,
+        0 - 250 bpm, the y axis labelled "bpm";
+      - under it one lane per hr_trend.EVENT_LANES name (AFib / Flutter,
+        Other SVT, Pause, AV Block, VT, VFib), its name left of a light track and
+        each event a bar from its start to its end (at least 2 pt wide);
+      - under the lanes the clock time axis (_hr_trend_ticks), its dotted
+        lines running up through the lanes and the chart.
+    The x axis is the recording from its start to its last beat; all of it
+    inside the flowable. `start_epoch`: the report's start time
+    (_report_recording_start_time, as the tables' times); the result's own
+    without it. `window` (from s, to s from the start): one day row of a
+    multi-day recording instead (_hr_trend_day_windows; its ticks
+    _hr_trend_day_ticks), the part of it outside the recording shaded;
+    `title` over the chart, `height_mm` its height. (2026-12-28, E98, the
+    user: "iss text ko htao ... standard 12 lead holter k according" -- was
+    a "Start" and an "End" word for the axis, drawn in among the lane
+    names, no lane tracks, the line straight across gaps. 2026-12-29: the
+    day rows.)"""
+
+    LANE_ROW = 8.0                   # pt per lane
+
+    def __init__(self, result, start_epoch=None, window=None, title='Heart Rate Trend', height_mm=105):
         super().__init__()
-        self.width, self.height = 180 * 72.0 / 25.4, 105 * 72.0 / 25.4
+        self.width, self.height = 180 * 72.0 / 25.4, float(height_mm) * 72.0 / 25.4
         self.result = result or {}
+        self.start_epoch = start_epoch or self.result.get('start_epoch')
+        self.window = window
+        self.title = title
 
     def wrap(self, avail_w, avail_h):
         return self.width, self.height
 
     def draw(self):
         from reportlab.lib import colors
+        from .hr_trend import EVENT_LANES
         c = self.canv
-        x0, x1 = 42.0, self.width - 8.0
-        top, bottom = self.height - 12.0, 18.0
-        chart_top, chart_bottom = top - 4.0, bottom + 22.0
+        c.saveState()
+        x0, x1 = 52.0, self.width - 8.0
+        top = self.height - 12.0
+        axis_label_y = 3.0                              # the time labels' baseline
+        lanes_bottom = 13.0                             # the time axis line
+        lane_names = [name for name, _words in EVENT_LANES]
+        lanes_top = lanes_bottom + len(lane_names) * self.LANE_ROW
+        chart_bottom, chart_top = lanes_top + 6.0, top - 4.0
+        rec_sec = float(self.result.get('duration_sec', 0.0) or 0.0)
+        if self.window:
+            w0, w1 = float(self.window[0]), float(self.window[1])
+            ticks = _hr_trend_day_ticks(w0, w1)
+        else:
+            w0, w1 = 0.0, max(1.0, rec_sec)
+            ticks = _hr_trend_ticks(self.start_epoch, rec_sec)
+        span = max(1.0, w1 - w0)
+
+        def px(sec):
+            return x0 + min(max((float(sec) - w0) / span, 0.0), 1.0) * (x1 - x0)
+
+        def py(bpm):
+            return chart_bottom + min(max(float(bpm) / 250.0, 0.0), 1.0) * (chart_top - chart_bottom)
+
         c.setFont('Helvetica-Bold', 8)
         c.setFillColor(colors.black)
-        c.drawString(x0, top + 1.0, 'Heart Rate Trend')
+        c.drawString(x0, top + 1.0, self.title)
+        if self.window:
+            # a day row: the part of the day outside the recording shaded
+            rec_end = float(self.result.get('recording_sec', rec_sec) or rec_sec)
+            c.setFillColor(colors.HexColor('#EEF1F4'))
+            for a, b in ((w0, min(0.0, w1)), (max(rec_end, w0), w1)):
+                if b > a:
+                    c.rect(px(a), lanes_bottom, px(b) - px(a), chart_top - lanes_bottom, stroke=0, fill=1)
+            c.setFillColor(colors.black)
+        c.setFont('Helvetica-Bold', 6.5)
+        c.drawRightString(x0 - 4, top + 1.0, 'bpm')
         c.setStrokeColor(colors.HexColor('#C9D3DC'))
+        c.setLineWidth(1.0)
         c.rect(x0, chart_bottom, x1 - x0, chart_top - chart_bottom, stroke=1, fill=0)
         for bpm in (50, 100, 150, 200, 250):
-            y = chart_bottom + bpm / 250.0 * (chart_top - chart_bottom)
+            y = py(bpm)
             c.setDash(2, 2)
             c.line(x0, y, x1, y)
             c.setDash()
-            c.setFont('Helvetica-Bold', 6.5)
             c.drawRightString(x0 - 4, y - 2, str(bpm))
+        # the time grid: a dotted line per tick up through the lanes and the chart
+        c.setStrokeColor(colors.HexColor('#D5DCE3'))
+        c.setLineWidth(0.4)
+        c.setDash(1, 2)
+        for sec, _label in ticks:
+            c.line(px(sec), lanes_bottom, px(sec), chart_top)
+        c.setDash()
         minute = self.result.get('minute') or {}
         t = np.asarray(minute.get('t', []), dtype=float)
         mean = np.asarray(minute.get('mean', []), dtype=float)
         lo = np.asarray(minute.get('lo', []), dtype=float)
         hi = np.asarray(minute.get('hi', []), dtype=float)
-        duration = max(1.0, float(self.result.get('duration_sec', 0.0) or 0.0))
-        def px(sec): return x0 + np.clip(float(sec) / duration, 0.0, 1.0) * (x1 - x0)
-        def py(bpm): return chart_bottom + np.clip(float(bpm) / 250.0, 0.0, 1.0) * (chart_top - chart_bottom)
+        run = np.asarray(minute.get('run', []), dtype=float)
+        if run.size != t.size:
+            run = np.ones(t.size)
+        if self.window and t.size:   # this day's minutes only
+            keep = (t >= w0) & (t <= w1)
+            t, mean, lo, hi, run = t[keep], mean[keep], lo[keep], hi[keep], run[keep]
         if t.size:
             c.setStrokeColor(colors.HexColor('#9AA4AE'))
             c.setLineWidth(0.5)
@@ -6703,28 +7185,47 @@ class _HrTrendReportChart(_Flowable):
                 c.line(px(tt), py(low), px(tt), py(high))
             c.setStrokeColor(colors.HexColor('#111111'))
             c.setLineWidth(1.1)
-            last = None
-            for tt, value in zip(t, mean):
-                point = (px(tt), py(value))
-                if last is not None:
-                    c.line(last[0], last[1], point[0], point[1])
-                last = point
-        lane_names = ('AFib / Flutter', 'Other SVT', 'Pause', 'AV Block', 'VT')
-        lane_y = chart_bottom - 8.0
+            first = 0
+            for k in range(1, t.size + 1):
+                if k < t.size and run[k] == run[first]:
+                    continue
+                if k - first == 1:          # a lone minute: a short dash
+                    x, y = px(t[first]), py(mean[first])
+                    c.line(x - 1.0, y, x + 1.0, y)
+                else:
+                    path = c.beginPath()
+                    path.moveTo(px(t[first]), py(mean[first]))
+                    for j in range(first + 1, k):
+                        path.lineTo(px(t[j]), py(mean[j]))
+                    c.drawPath(path, stroke=1, fill=0)
+                first = k
+        # the lanes
         c.setFont('Helvetica-Bold', 6.2)
         for lane_index, name in enumerate(lane_names):
-            y = lane_y - lane_index * 8.0
+            yc = lanes_top - (lane_index + 0.5) * self.LANE_ROW
             c.setFillColor(colors.HexColor('#555555'))
-            c.drawString(2, y - 2, name)
+            c.drawRightString(x0 - 4, yc - 2.2, name)
+            c.setStrokeColor(colors.HexColor('#C9D3DC'))
+            c.setLineWidth(0.4)
+            c.line(x0, yc, x1, yc)
+            c.setFillColor(colors.HexColor('#4CAF50' if name == 'Other SVT' else '#D81B60'))
             for event in self.result.get('events', []):
-                if event.get('lane') != name:
+                if event.get('lane') != name or event['end'] < w0 or event['start'] > w1:
                     continue
-                c.setFillColor(colors.HexColor('#4CAF50' if name == 'Other SVT' else '#D81B60'))
-                c.rect(px(event['start']), y - 3, max(2.0, px(event['end']) - px(event['start'])), 3.0, stroke=0, fill=1)
+                a = px(event['start'])
+                c.rect(a, yc - 2.0, max(2.0, px(event['end']) - a), 4.0, stroke=0, fill=1)
+        # the clock time axis
+        c.setStrokeColor(colors.HexColor('#9AA4AE'))
+        c.setLineWidth(0.6)
+        c.line(x0, lanes_bottom, x1, lanes_bottom)
         c.setFillColor(colors.black)
         c.setFont('Helvetica-Bold', 6.5)
-        for sec, label in ((0.0, 'Start'), (duration, 'End')):
-            c.drawCentredString(px(sec), bottom, label)
+        for sec, label in ticks:
+            x = px(sec)
+            c.line(x, lanes_bottom, x, lanes_bottom - 2.5)
+            half = c.stringWidth(label, 'Helvetica-Bold', 6.5) / 2.0
+            c.drawCentredString(min(max(x, half), self.width - half), axis_label_y, label)
+        c.restoreState()
 
 
 class _HrtReportChart(_Flowable):

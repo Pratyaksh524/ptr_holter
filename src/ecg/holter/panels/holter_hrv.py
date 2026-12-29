@@ -449,7 +449,8 @@ _FIT_SPARE_PX = 8
 
 
 class _FitColumns(QObject):
-    """The columns of the HRV-TD / HRV-FD table: each at least as wide as its
+    """The columns of the HRV-TD / HRV-FD table (and the REPORT TABLE tab's,
+    panels.holter_report_table, 2026-12-29): each at least as wide as its
     header and its widest cell (+ _FIT_SPARE_PX), the room left shared
     equally among them; when the table is narrower than that, the columns
     keep those widths and the table scrolls sideways (its horizontal scroll
