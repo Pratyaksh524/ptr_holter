@@ -479,8 +479,12 @@ class HolterInsightPanel(QFrame):
         # above; 2026-12-16: page 1's "Arrhythmias detected" list without
         # Artifact / Unidentified, then the ARRHYTHMIA SUMMARY table without
         # their rows, then the COMPREHENSIVE ECG SUMMARY page before it --
-        # the findings in words and the doctor's Conclusion box) builds
-        # every kept preview again once.
+        # the findings in words and the doctor's Conclusion box; 2026-12-29:
+        # the HEART RATE TREND page's Sinus Min / Max HR read as its Min / Max
+        # -- the mean of 5 beats, sinus stretches only, hr_focus -- which also
+        # brings in the report changes made since 2026-12-16 without a bump:
+        # the strips, Max ST, junctional, HRV and HEART RATE TREND pages)
+        # builds every kept preview again once.
         # (The Conclusions' own changes need no bump: hrv_events.json,
         # st_tendency.json and report_conclusion.json -- EDIT PREVIEW's
         # Conclusion -- are among the files above; so are qt_dispersion_cache.json,
@@ -489,7 +493,7 @@ class HolterInsightPanel(QFrame):
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'findings-page-2026-12-16'
+    _REPORT_CONTENT_VERSION = 'sinus-hr-2026-12-29'
 
     def _finish_build(self):
         self._building = False

@@ -111,8 +111,13 @@ class RRTrendCanvas(HolterRRTrendCanvas):
     a longer recording up to its last hour. Clock labels every 4 h, D2 / D3
     at midnight; hours from the start without a start time. The parent's
     plot area; _nearest_index / clicked give the nearest minute, time_of
-    its time. set_cursor: the replay position as a line (the ST tab; the
+    its time; time_clicked the clicked time itself (OVERVIEW, 2026-12-29).
+    set_cursor: the replay position as a line (the ST tab and OVERVIEW; the
     other tabs set none)."""
+
+    # a left click inside the recording's part of the axis: that time, s
+    # from the start (no minute snapping; outside the recording: nothing)
+    time_clicked = pyqtSignal(float)
 
     LINE = QColor(COL_GREEN)
     _BAND_ALPHA = 70
@@ -211,6 +216,19 @@ class RRTrendCanvas(HolterRRTrendCanvas):
         a0, length = self._axis()
         t = a0 + (x_pos - rect.left()) / rect.width() * length
         return int(np.argmin(np.abs(self._minutes['t'] - t)))
+
+    def mousePressEvent(self, event):
+        """time_clicked with the clicked time when it is inside the plot and
+        the recording (0 .. the last beat), then the parent's (clicked)."""
+        if event.button() == Qt.LeftButton:
+            rect = self._plot_rect()
+            x = float(event.pos().x())
+            if rect.width() > 0 and rect.left() <= x <= rect.right():
+                a0, length = self._axis()
+                t = a0 + (x - rect.left()) / rect.width() * length
+                if 0.0 <= t <= self._t_end:
+                    self.time_clicked.emit(float(t))
+        super().mousePressEvent(event)
 
     def time_of(self, index: int):
         """The time (s from the start) of minute `index` of clicked: the

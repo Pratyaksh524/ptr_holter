@@ -1184,6 +1184,11 @@ def _ask_item(parent, title: str, label: str, items: List[str]):
 
 class HolterBeatTemplatePanel(QWidget):
     seek_requested = pyqtSignal(float)
+    # The cards (a copy of the rows) every time they change -- built, rebuilt
+    # when the detection is done, renamed, given another class, merged,
+    # deleted (all through _refresh_stats). The OVERVIEW tab's Templates
+    # table shows these same cards (holter_overview.set_template_rows).
+    templates_changed = pyqtSignal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1499,6 +1504,9 @@ class HolterBeatTemplatePanel(QWidget):
         return filtered
 
     def _refresh_stats(self):
+        """The stat cards and the filter buttons' counts from the cards; then
+        templates_changed with the cards (every change of the cards ends
+        here, so the OVERVIEW Templates table follows each one)."""
         total_beats = sum(int(row.get("count", 0) or 0) for row in self._template_rows)
         unidentified = sum(int(row.get("count", 0) or 0) for row in self._template_rows
                            if str(row.get("label", "")).strip() == "Unidentified")
@@ -1537,6 +1545,7 @@ class HolterBeatTemplatePanel(QWidget):
             _n = sum(int(r.get("count", 0) or 0) for r in self._filtered_rows())
             _btn.setText(f"{_names.get(_k, _k)}  {_n:,}")
         self._current_filter = _saved_filter
+        self.templates_changed.emit([dict(row) for row in self._template_rows])
 
     def _set_selected_keys(self, keys):
         ordered = []

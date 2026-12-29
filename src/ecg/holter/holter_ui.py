@@ -2082,6 +2082,9 @@ class HolterMainWindow(QDialog):
 
         # Beat Templates
         self._template_panel = HolterBeatTemplatePanel()
+        # the OVERVIEW Templates table shows these cards (connected before
+        # the first build below, so it gets that one too)
+        self._template_panel.templates_changed.connect(self._expert_panel.set_template_rows)
         if self._replay_engine:
             try:
                 self._template_panel.set_replay_engine(self._replay_engine)

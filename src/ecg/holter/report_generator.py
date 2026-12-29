@@ -741,27 +741,46 @@ def _hr_min_avg_max(pairs):
             'max': 60.0 / fast[1], 'max_t': fast[2]}
 
 
-def _hr_windows(pairs):
+def _hr_runs(pairs):
+    """`pairs` (hr_beat_pairs, time order) cut into stretches of pairs
+    sharing their beats (one pair's end is the next one's start)."""
+    runs, run = [], []
+    for p in pairs or []:
+        if run and abs(p[0] - run[-1][1]) > 1e-6:
+            runs.append(run)
+            run = []
+        run.append(p)
+    if run:
+        runs.append(run)
+    return runs
+
+
+def _hr_window_width(pairs) -> int:
+    """Pairs per stretch _hr_windows reads `pairs` in: HR_AVG_BEATS - 1
+    (HR_AVG_BEATS beats), the longest stretch of pairs sharing their beats
+    when none is that long; 0 without a pair. hr_focus reads Sinus Max / Min
+    with the width of all the pairs (2026-12-29), so each sinus stretch is
+    one of Max / Min's."""
+    runs = _hr_runs(pairs)
+    return max(1, min(HR_AVG_BEATS - 1, max(len(r) for r in runs))) if runs else 0
+
+
+def _hr_windows(pairs, width=None):
     """Every stretch _hr_min_avg_max reads Min / Max from, in time order:
     (its mean RR in centiseconds, rounded -- RRs equal to 10 ms count as
     equal --, its mean RR s, its first beat's time s). A stretch is
     HR_AVG_BEATS beats in a row (HR_AVG_BEATS - 1 pairs of hr_beat_pairs
-    sharing their beats), the longest one there when none has that many.
+    sharing their beats), the longest one there when none has that many
+    (_hr_window_width); `width` pairs instead when given (hr_focus, Sinus
+    Max / Min: the width of all the pairs, 2026-12-29).
     Shared by _hr_min_avg_max (page 1) and hourly_hr (the HEART RATE TREND
     page's hourly rows), so the two read the same stretches (2026-12-29,
     E98: moved out of _hr_min_avg_max, its results unchanged)."""
     if not pairs:
         return
-    # stretches of pairs sharing their beats (one pair's end is the next one's start)
-    runs, run = [], []
-    for p in pairs:
-        if run and abs(p[0] - run[-1][1]) > 1e-6:
-            runs.append(run)
-            run = []
-        run.append(p)
-    runs.append(run)
-    width = max(1, min(HR_AVG_BEATS - 1, max(len(r) for r in runs)))
-    for run in runs:
+    if width is None:
+        width = _hr_window_width(pairs)
+    for run in _hr_runs(pairs):
         for k in range(len(run) - width + 1):
             mean_rr = sum(rr for _t0, _t1, rr in run[k:k + width]) / width
             yield int(round(mean_rr * 100.0)), mean_rr, run[k][0]
@@ -816,7 +835,8 @@ def hourly_hr(pairs) -> Dict[int, Dict[str, Optional[float]]]:
 #     with an unreadable 'Q' beat or touching Unidentified, Ventricular
 #     Fibrillation or Asystole left out); Max / Min the mean of HR_AVG_BEATS
 #     beats in a row (_hr_min_avg_max) -- report page 1 (hr_focus too);
-#   - Sinus Max / Min HR: hr_focus (the detector's sinus N-N intervals);
+#   - Sinus Max / Min HR: hr_focus (the same mean of HR_AVG_BEATS beats as
+#     Max / Min, of stretches of the detector's sinus N-N intervals only);
 #   - Longest RR and the pauses (>= PAUSE_SEC): the detector's beats,
 #     Unidentified / VFib stretches left out;
 #   - Tachy / Brady time: the same beat pairs, runs of RATE_RUN_BEATS beats
@@ -844,7 +864,8 @@ PACING_RECENT = 8
 TACHY_BPM = 100.0
 BRADY_BPM = 60.0
 RATE_RUN_BEATS = 5
-# Max / Min HR (report page 1, OVERVIEW / REPLAY, EDIT STRIPS): the mean RR
+# Max / Min HR (report page 1, OVERVIEW / REPLAY, EDIT STRIPS) and, since
+# 2026-12-29, Sinus Max / Min HR (hr_focus, sinus stretches only): the mean RR
 # of this many beats in a row (_hr_min_avg_max), as the Tachy / Brady runs --
 # one RR alone is no heart rate: a PVC's short coupling, one beat put a
 # little off or one extra / missed beat made it. 2026-12-09 (the user, E58):
@@ -1379,7 +1400,8 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
       'tachy', 'brady': {'sec', 'pct'} (rate_time()),
       'x_total': beats under an Artifact label (50 / 60 Hz; the Lorenz X
       class), 'u_total': unreadable 'Q' / Unidentified ones (Lorenz U),
-      'af': {'episodes', 'total_sec', 'pct', 'longest_sec', 'avg_hr'},
+      'af': {'episodes', 'total_sec', 'pct', 'longest_sec', 'avg_hr',
+      'spans': [(start s, end s, label)] in time order (OVERVIEW's row click)},
       'paced': paced_stats().
     Times are seconds from the recording start. Reads saved results only."""
     path = os.path.join(session_dir or '', 'recording.ecgh')
@@ -1473,7 +1495,9 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
     out['af'] = {'episodes': len(af), 'total_sec': sum(lens),
                  'pct': (100.0 * sum(lens) / duration) if duration > 0 else 0.0,
                  'longest_sec': max(lens, default=0.0),
-                 'avg_hr': (60.0 * len(af_pairs) / af_rr) if af_rr > 0 else None}
+                 'avg_hr': (60.0 * len(af_pairs) / af_rr) if af_rr > 0 else None,
+                 'spans': sorted((float(e.get('start_sec', 0.0) or 0.0), float(e.get('end_sec', 0.0) or 0.0),
+                                  str(e.get('label', ''))) for e in af)}
 
     out['paced'] = paced_stats(beats)
     return out
