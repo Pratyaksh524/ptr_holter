@@ -10,7 +10,11 @@ Allows users to add custom events with:
   orientation keeps the number of rows (7 <-> 10, 70 <-> 100)
   (report_strips.ROW_SEC / print_lengths; 2026-12-18, E82; was 3, 5, 7,
   10, 15, 30 s)
-- Strip label (event type)
+- Strip label (event type): EVENT_LABELS (53 names, no "Custom" / "ECG" /
+  "User Event" since 2026-12-28), an open list of LABEL_VISIBLE_ROWS rows
+  with a vertical scroll bar; printed as the strip's label on its report
+  page. A new strip starts at DEFAULT_LABEL "PVC", the first name in the
+  list (2026-12-28; was "Ventricular fusion", still in the list)
 - Strip note
 - Print orientation: Vertical = upright A4 pages, rows of 7 s; Horizontal
   = landscape A4 pages, rows of 10 s -- the strip's report page, "Export
@@ -88,8 +92,19 @@ class AddEventDialog(QDialog):
     LEADS = ["I", "II", "III", "aVR", "aVL", "aVF", "V1", "V2", "V3", "V4", "V5", "V6"]
     CHEST_LEADS = ["V1", "V2", "V3", "V4", "V5", "V6"]     # the chest lead exchange's lists
     
-    # Event/Strip label options
+    # Event/Strip label options: the strip's label on its report page and
+    # Full Disclosure tag (report_strips). 2026-12-28 (the user, with another
+    # Holter system's list): "Custom" taken out, and that list's names this
+    # one did not have added after the first nine, in its order --
+    # "Rythm" written "Rhythm", "Bundle Branch Blocked" "Bundle Branch
+    # Block". That list's "ECG" left out too (the user: "ECG vala option
+    # hta do"), and its "User Event" (the user: "User Event vale option ko
+    # hta do"). "PVC" first, the default (DEFAULT_LABEL; the user: "PVC vale
+    # option ko sabse uper laake default me dikh do"). A strip saved with a
+    # label not here (e.g. "Custom", "User Event") keeps it when edited
+    # (load_strip).
     EVENT_LABELS = [
+        "PVC",
         "Ventricular fusion",
         "Atrial Fibrillation",
         "Atrial Flutter",
@@ -97,10 +112,63 @@ class AddEventDialog(QDialog):
         "Ventricular Tachycardia",
         "Bradycardia",
         "Pause",
-        "PVC",
         "PAC",
-        "Custom"
+        "Ventricular R on T",
+        "Atrial Isolated",
+        "Atrial Bigeminy",
+        "Atrial Trigeminy",
+        "Atrial Quadrigeminy",
+        "Atrial Couplet",
+        "Atrial Tachycardia/Run",
+        "Ventricular Isolated",
+        "Ventricular Interpolated",
+        "Ventricular Bigeminy",
+        "Ventricular Trigeminy",
+        "Ventricular Quadrigeminy",
+        "Ventricular Couplet",
+        "Sinus Tachycardia",
+        "Sinus Bradycardia",
+        "ST Depression",
+        "ST Elevation",
+        "Atrial Fibrillation/Flutter",
+        "Junctional Isolated",
+        "Junctional Bigeminy",
+        "Junctional Trigeminy",
+        "Junctional Quadrigeminy",
+        "Junctional Couplet",
+        "Junctional Tachycardia",
+        "Blocked PAC",
+        "Sinus Max. HR",
+        "Sinus Min. HR",
+        "2nd deg. type I AV block",
+        "2nd deg. type II AV block",
+        "3rd deg. AV block",
+        "Atrial Escape Couplet",
+        "Atrial Escape Rhythm",
+        "Ventricular Escape",
+        "Ventricular Escape Couplet",
+        "Ventricular Escape Rhythm",
+        "Junctional Escape",
+        "Junctional Escape Couplet",
+        "Junctional Escape Rhythm",
+        "PAC With Aberrancy",
+        "Aberrant Conduction",
+        "Bundle Branch Block",
+        "AF with Aberrancy",
+        "Persistent supraventricular tachycardia",
+        "Persistent ventricular tachycardia",
     ]
+    # rows the open Strip label list shows at once; the rest by its vertical
+    # scroll bar (2026-12-28, the user: "dropdown me bhi vertical scroll
+    # aana chaiye")
+    LABEL_VISIBLE_ROWS = 15
+    # the Strip label a new strip starts with: "PVC", the first name in
+    # EVENT_LABELS (2026-12-28, the user: "PVC vale option ko sabse uper
+    # laake default me dikh do"; before that "User Event", now out of the
+    # list, and first "Ventricular fusion", which stays in the list). A
+    # strip whose label is not changed prints "PVC" on its report page. An
+    # edited strip shows its own saved label (load_strip).
+    DEFAULT_LABEL = "PVC"
     
     # Hidden event labels (not shown in dropdown)
     HIDDEN_LABELS = [
@@ -187,7 +255,11 @@ class AddEventDialog(QDialog):
         label_lbl.setStyleSheet("color:#E5E7EB;font-size:12px;font-weight:700;background:transparent;")
         self.label_combo = QComboBox()
         self.label_combo.addItems(self.EVENT_LABELS)
-        self.label_combo.setCurrentText("Ventricular fusion")
+        self.label_combo.setCurrentText(self.DEFAULT_LABEL)
+        # a list of LABEL_VISIBLE_ROWS rows with a vertical scroll bar, not
+        # the whole list at once
+        self.label_combo.setMaxVisibleItems(self.LABEL_VISIBLE_ROWS)
+        self.label_combo.view().setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         label_group.addWidget(label_lbl)
         label_group.addWidget(self.label_combo)
         layout.addLayout(label_group)
@@ -583,7 +655,14 @@ class AddEventDialog(QDialog):
                 f" padding:0px; }}"
                 f"QAbstractItemView::item {{ color:{text}; padding:6px 8px; margin:0px; border:0px; }}"
                 f"QAbstractItemView::item:hover, QAbstractItemView::item:selected "
-                f"{{ background:#1E3A5F; color:#FFFFFF; padding:6px 8px; margin:0px; border:0px; }}")
+                f"{{ background:#1E3A5F; color:#FFFFFF; padding:6px 8px; margin:0px; border:0px; }}"
+                # a list longer than its rows (the Strip label list): its
+                # vertical scroll bar in the navy palette, a light handle
+                f"QScrollBar:vertical {{ background:{bg}; width:12px; margin:0px; border:0px; }}"
+                f"QScrollBar::handle:vertical {{ background:#3A5378; min-height:28px; border-radius:5px; }}"
+                f"QScrollBar::handle:vertical:hover {{ background:{accent}; }}"
+                f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height:0px; border:0px; }}"
+                f"QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background:none; }}")
             # an open list at least as wide as its longest row + the scroll
             # bar: the narrow chest lead boxes read "..." for aVR / aVL / aVF.
             # Measured once the stylesheet (bold rows, padding) is on them.

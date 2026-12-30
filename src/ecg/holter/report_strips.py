@@ -54,26 +54,51 @@ PART 2 -- the auto strips, one per finding, where the report prints it:
   fastest_v_run   Fastest V run <n>, <bpm>    the same runs, the highest rate
   longest_sv_run  Longest SV run ...          page 1 SVE box, the same rules for S beats
   fastest_sv_run  Fastest SV run ...
-  af              <AF / Flutter label> onset  the longest AF / Flutter episode (only when
-                                              "Auto Arrhythmia Detection" was clicked: the
-                                              report counts AF only then)
-  st_elevation    ST Elevation <mV>           ST ANALYSIS page: the episode with the highest
-                                              ST (the doctor's ST TENDENCY changes applied)
-  st_depression   ST Depression <mV>          the lowest
+  af              Atrial Fibrillation onset   page 1 AF / Flutter box's episodes
+                  (longest episode <time>)    (report_generator.af_episodes): the
+                                              longest Atrial Fibrillation one
+  afl             Atrial Flutter onset        the longest Atrial Flutter one -- each
+                  (longest episode <time>)    type its own strip since 2026-12-30 (the
+                                              user: "AF and AFL ki alag strips kr do";
+                                              was one strip, the longest of the two)
+  st_elevation    Max ST Elevation <mV>       ST ANALYSIS page: the episode with the highest
+                  (<lead>)                    ST (the doctor's ST TENDENCY changes applied),
+                                              at the 10 s frame of its largest change
+  st_depression   Max ST Depression <mV>      the lowest
+                  (<lead>)
+  The two ST strips are printed on the ST ANALYSIS pages, not the ECG
+  STRIPS pages (st_strip_flowables; 2026-12-28, E94, the user: "ST
+  analysis me hi rhega ye").
   When the longest and the fastest run are the same run, one strip carries
   both names. A finding the recording does not have gives no strip.
-  * Every rule follows the report (the user: "usi niyam par"): Max / Min HR,
-    Longest RR, the V / SV runs and ST are printed whether or not "Auto
-    Arrhythmia Detection" was clicked (the report prints those numbers
-    either way); AF / Flutter only after the click.
-  * The event sits EVENT_AT_SEC (2 s) after the strip's start. The strip is
+  * Every rule follows the report (the user: "usi niyam par"): every strip
+    is printed whether or not "Auto Arrhythmia Detection" was clicked (the
+    report prints those numbers either way) -- AF / Flutter too since
+    2026-12-30 (E100 (6): the report reads the rhythms without the click;
+    before, AF / Flutter only after it).
+  * The strip starts on the event's own second: the whole second of
+    system time at or before the event (the finding's first beat / the
+    episode's start), so the event sits 0-1 s after the strip's start and
+    the strip's printed start is the time Full Disclosure shows for the
+    event (2026-12-30, the user: Full Disclosure shows AF from 12:26:20,
+    "saari auto strips ko Fd me dashed vala bhi sahi start time k
+    according bnao or auto strip vala report me bhi"; before, the strip
+    started 2 s before the event -- 2026-12-23_12-22-57 AF strip from
+    12:26:18). Its printed start, its first second mark and its dashed
+    box in Full Disclosure are the same second, as a manual strip's
+    (make_strip, the popup's whole seconds). Only an ST strip keeps
+    ST_EVENT_AT_SEC (2 s) before its event: its event is not a start but
+    the middle of the frame with the episode's largest ST
+    change (ischemia_detection 'st_max_sec'; was the episode's start until
+    2026-12-28, E94), so the 7 s lie inside that frame. The strip is
     7 s (DEFAULT_STRIP_SEC), longer when the finding itself is longer (the 5
     beats of a slow Min HR, a long pause, a run) so it ends AFTER_SEC after
     it. A longer auto strip is printed in continuous rows; it is not cut to
     an arbitrary maximum. At the recording's end the strip is moved back so
     it keeps its length when possible.
   * Leads II + V1 + V5; an ST strip adds the lead with the episode's largest
-    ST change when it is not one of them.
+    ST change as a 4th row only when it is not one of them (E94, the user:
+    "4th row me max wali lead agar II, V1, V5 me se koi nhi ho toh hi").
   * Worked out again from the saved results every time (the report, Full
     Disclosure), so re-running a detection or relabelling beats moves the
     auto strips with it; the doctor's own strips are never touched. A
@@ -90,7 +115,22 @@ PART 3 -- what the ECG STRIPS pages print (strip_flowables):
     length, label, leads, Manual / Auto, note. The auto strips not deleted
     first, then the doctor's strips (strips_for_report), each in start-time
     order (2026-12-18, E82, the user: "phele auto strips fir manual marked
-    strips"; were all in start-time order).
+    strips"; were all in start-time order). Not the two Max ST strips: they
+    are on the ST ANALYSIS pages (st_strip_flowables, below; E94).
+  * The ST ANALYSIS page's Max ST strips (st_strip_flowables; 2026-12-28,
+    E94, the user: "naya page mat jodna, jo table hai ST vali ussi k uper
+    daal do"): above the ST Event list, the Max ST Elevation strip and the
+    Max ST Depression strip -- both when the recording has both kinds of
+    episode, else the one it has -- 7 s, leads II + V1 + V5 (+ the
+    episode's largest-change lead as a 4th row when not one of them), as
+    tall as the ECG STRIPS pages' strips (_row_height_mm), each with a
+    one-line header (no episode span: the ST Event list has it) and no
+    context line. One strip, the ST Event list's 5 rows, T wave and the
+    Conclusion fit the page; with both strips the list goes on to the next.
+    No ST episode: one empty strip (paper, the three lead names) with a
+    faded "No Max ST episode" across it; ST episodes but the doctor deleted
+    their strips in Full Disclosure: the same, "Max ST strip deleted in
+    Full Disclosure". Images report_st_strip_<n>.png next to the recording.
   * Each strip: a header (label, start - end, length, leads, average HR,
     Manual / Auto, note) and the strip on ECG paper at true size -- 25 mm/s,
     each lead at its own gain from the Add Event popup (10 mm/mV unless
@@ -176,6 +216,8 @@ Who calls what:
                                      -> strip_flowables(landscape_template='Landscape')
                                         (its page templates:
                                         _build_with_page1_frame)
+  report_generator._generate_pdf_report (ST ANALYSIS, after the ST / T
+  Conclusion)                        -> st_strip_flowables()
   panels.holter_edit_preview          prints a landscape page on a landscape sheet
                                         (_paint_pages)
 """
@@ -294,8 +336,20 @@ def save_strips(session_dir: str, strips: List[dict], deleted_auto: Optional[Lis
 
 
 def clock_text(recording_start_epoch: float, sec: float) -> str:
-    """HH:MM:SS system time of `sec` seconds into the recording."""
-    return datetime.fromtimestamp(float(recording_start_epoch) + float(sec)).strftime('%H:%M:%S')
+    """HH:MM:SS system time of `sec` seconds into the recording. To the
+    millisecond first: a strip starting on a whole second (start - the
+    recording's start, saved to 3 decimals) can add up to 0.9996 of the
+    second before, which the cut to HH:MM:SS would print one second early."""
+    return datetime.fromtimestamp(round(float(recording_start_epoch) + float(sec), 3)).strftime('%H:%M:%S')
+
+
+def system_second_floor(recording_start_epoch: float, sec: float) -> float:
+    """Seconds into the recording of the whole second of system time at or
+    before `sec` (a recording rarely starts on a whole second:
+    2026-12-23_12-22-57 started at 12:22:57.716). 1 ms of slack for the
+    3 decimals strips are saved with."""
+    t0 = float(recording_start_epoch)
+    return math.floor(t0 + float(sec) + 1e-3) - t0
 
 
 def make_strip(data: dict, recording_start_epoch: float, duration_sec: float,
@@ -406,23 +460,28 @@ def save_dialog_defaults(data: dict) -> bool:
 # ======================================================================
 # PART 2  Auto strips (where each one goes)
 # ======================================================================
-EVENT_AT_SEC = 2.0          # the event this far into its strip
+ST_EVENT_AT_SEC = 2.0       # a Max ST strip only: its event (the middle of the largest-change frame) this far into it; every other strip starts on its event's own second
 AFTER_SEC = 1.0             # a longer finding: the strip ends this far after it
 SAME_EVENT_SEC = 1.0        # a deleted auto strip: the same kind within this of its event
 
 # The order the kinds are listed in (and their strips made in).
 AUTO_KINDS = ('max_hr', 'min_hr', 'longest_rr', 'longest_v_run', 'fastest_v_run',
               'longest_sv_run', 'fastest_sv_run', 'sinus_brady', 'sinus_tachy',
-              'af', 'st_elevation', 'st_depression')
+              'af', 'afl', 'st_elevation', 'st_depression')
+# The Max ST strips: printed on the ST ANALYSIS pages (st_strip_flowables),
+# not the ECG STRIPS pages (2026-12-28, E94).
+ST_STRIP_KINDS = ('st_elevation', 'st_depression')
 
 # The saved results the auto strips come from: a change to one of these
-# files (a re-analysis, a beat relabelled, a segment edited / deleted, the
-# Auto Arrhythmia button, an ST TENDENCY change) works them out again.
+# files (a re-analysis, a beat relabelled, a segment edited / deleted, an AF
+# episode marked by hand, an ST TENDENCY change) works them out again. The
+# Auto Arrhythmia button's file is not one since 2026-12-30: the segments
+# are read without it (report_generator._load_auto_segment_events).
 _INPUT_FILES = ('recording.ecgh', 'analysis_done.json',
                 'ectopic_beats_cache.json', 'beat_label_edits.json',
                 'auto_segments_cache.json', 'relabeled_auto_segments.json',
                 'deleted_auto_segments.json', 'asystole_segments_cache.json',
-                'auto_arrhythmia_marking_enabled.json',
+                'manual_segments.json',
                 'ischemia_cache.json', 'st_tendency.json')
 
 _auto_cache: Dict[str, Tuple[tuple, List[dict]]] = {}      # session dir -> (fingerprint, strips)
@@ -445,14 +504,26 @@ def input_fingerprint(session_dir: str) -> tuple:
     return tuple(out)
 
 
+def _deleted_kind(d: dict):
+    """The kind of a "deleted_auto" entry. One saved before AF and Flutter
+    had their own strips (2026-12-30) says 'af' for a Flutter strip too --
+    its label tells ("Atrial Flutter onset ..."): 'afl', so that strip
+    stays deleted."""
+    kind = d.get('kind')
+    if kind == 'af' and 'flutter' in str(d.get('label', '') or '').lower():
+        return 'afl'
+    return kind
+
+
 def is_deleted(strip: dict, deleted: Sequence[dict]) -> bool:
     """True when the doctor deleted this auto strip (report_strips.json
-    "deleted_auto": the same kind, its event within SAME_EVENT_SEC)."""
+    "deleted_auto": the same kind (_deleted_kind), its event within
+    SAME_EVENT_SEC)."""
     kinds = set(strip.get('auto_kinds') or [])
     ev = float(strip.get('event_sec', 0.0) or 0.0)
     for d in deleted or []:
         try:
-            if d.get('kind') in kinds and abs(float(d.get('event_sec', 0.0)) - ev) <= SAME_EVENT_SEC:
+            if _deleted_kind(d) in kinds and abs(float(d.get('event_sec', 0.0)) - ev) <= SAME_EVENT_SEC:
                 return True
         except (TypeError, ValueError, AttributeError):
             continue
@@ -558,29 +629,51 @@ def _work_out(session_dir: str, path: str) -> List[dict]:
         found.append(([kind], f"{label} episode ({_dur_text(a1 - a0)})",
                       a0, max(0.0, a1 - a0), None, []))
 
-    af = _longest_af(session_dir)
-    if af is not None:
-        a0, a1, label = af
-        found.append((['af'], f"{label} onset (longest episode {_dur_text(a1 - a0)})", a0, 0.0, None, []))
+    # one strip per type: the longest Atrial Fibrillation and the longest
+    # Atrial Flutter episode (2026-12-30, the user: "AF and AFL ki alag
+    # strips kr do"; was one strip, the longest of the two together)
+    for kind, episode in _longest_af_by_type(session_dir).items():
+        if episode is None:
+            continue
+        a0, a1, label = episode
+        found.append(([kind], f"{label} onset (longest episode {_dur_text(a1 - a0)})", a0, 0.0, None, []))
 
-    for kind, ep in _st_extremes(path, session_dir):
-        found.append(([kind], f"{ep['label']} {float(ep.get('st_mv', 0.0)):+.2f} mV ({ep['_lead']})",
-                      float(ep['start_sec']), 0.0, None, [ep['_lead']]))
+    found += _st_found(_st_extremes(path, session_dir))
 
     return [_strip(kinds, label, ev, span, hr_val, extra, rec_start, duration)
             for kinds, label, ev, span, hr_val, extra in found]
 
 
+def _st_found(extremes: List[Tuple[str, dict]]) -> list:
+    """_work_out's entries of the Max ST strips (_st_extremes' episodes):
+    "Max ST Elevation +0.25 mV (V2)" (the value '_max_mv', as the ST
+    ANALYSIS table prints it), the event at the middle of the frame
+    of the largest change ('_max_sec'), the largest-change lead added to
+    II / V1 / V5 when not one of them (_strip)."""
+    return [([kind], f"Max {ep['label']} {float(ep['_max_mv']):+.2f} mV ({ep['_lead']})",
+             float(ep['_max_sec']), 0.0, None, [ep['_lead']]) for kind, ep in extremes]
+
+
 def _strip(kinds: List[str], label: str, event_sec: float, span_sec: float, hr_val,
            extra_leads: List[str], rec_start: float, duration: float) -> dict:
     """One auto strip in make_strip()'s shape (PART 1), plus 'auto_kinds'
-    and 'event_sec'."""
+    and 'event_sec'. Start: the event's own second -- the whole second of
+    system time at or before the event (system_second_floor), the second
+    Full Disclosure shows for it; a Max ST strip (ST_STRIP_KINDS, event =
+    the middle of a frame) ST_EVENT_AT_SEC before its event instead (the
+    recording's first sample when that is before it). Length: DEFAULT_STRIP_SEC (7 s),
+    or longer -- whole seconds -- to AFTER_SEC (1 s) after the finding's
+    end (event + `span_sec`). At the recording's end moved back (on a
+    whole second), the same length."""
     event_sec = float(event_sec or 0.0)
+    span_sec = max(0.0, float(span_sec or 0.0))
+    lead_in = ST_EVENT_AT_SEC if set(kinds) & set(ST_STRIP_KINDS) else 0.0
+    start = max(0.0, system_second_floor(rec_start, event_sec - lead_in))
     length = float(max(DEFAULT_STRIP_SEC,
-                       math.ceil(EVENT_AT_SEC + max(0.0, span_sec) + AFTER_SEC)))
-    start = max(0.0, event_sec - EVENT_AT_SEC)
+                       math.ceil(event_sec + span_sec + AFTER_SEC - start - 1e-3)))
     if start + length > duration:
-        start = max(0.0, duration - length)       # at the end: moved back, same length
+        # at the end: moved back, same length
+        start = max(0.0, system_second_floor(rec_start, duration - length))
     end = min(duration, start + length)
     leads = list(DEFAULT_STRIP_LEADS) + [l for l in extra_leads if l and l not in DEFAULT_STRIP_LEADS]
     return {
@@ -591,7 +684,7 @@ def _strip(kinds: List[str], label: str, event_sec: float, span_sec: float, hr_v
         'start_sec': round(start, 3),
         'end_sec': round(end, 3),
         'length_sec': round(end - start, 3),
-        'start_epoch': int(rec_start + start),
+        'start_epoch': int(math.floor(rec_start + start + 1e-3)),   # whole second (Edit popup)
         'print_length_sec': int(round(length)),
         'start_time': clock_text(rec_start, start),
         'end_time': clock_text(rec_start, end),
@@ -639,7 +732,8 @@ def _fast_runs(session_dir: str, path: str) -> Optional[Dict[str, List[Tuple[int
     from .auto_segment_edits import apply_edits_to_segments
     from .lorenz_beats import beat_classes
     from .holter_summary_calc import label_beat_sequences
-    from .report_generator import LONGEST_RUN_MIN_BEATS, bridged_unreadable_beats, fast_run_parts
+    from .report_generator import (LONGEST_RUN_MIN_BEATS, bridged_unreadable_beats, fast_run_parts,
+                                   junctional_premature_out_of_sve)
     raw = get_cached_ectopic_beats(path)
     if raw is None:
         return None
@@ -655,6 +749,8 @@ def _fast_runs(session_dir: str, path: str) -> Optional[Dict[str, List[Tuple[int
             b['label'] = c
         elif c in ('X', 'U', 'Other') and b.get('label') != 'P':
             b['label'] = 'Q'
+    # as page 1: a junctional premature beat is no SV run beat
+    junctional_premature_out_of_sve(beats)
     seq = beats
     bridged = bridged_unreadable_beats(beats, segments)
     if bridged:
@@ -694,28 +790,37 @@ def _longest_and_fastest(runs):
 
 
 # ----------------------------------------------------------------------
-# Auto strips: AF / Flutter and ST, as the report lists them
+# Auto strips: AF, Flutter and ST, as the report lists them
 # ----------------------------------------------------------------------
-def _longest_af(session_dir: str) -> Optional[Tuple[float, float, str]]:
-    """(start s, end s, label) of the longest AF / Flutter episode among the
-    report's auto segments (report_generator._load_auto_segment_events:
-    only when "Auto Arrhythmia Detection" was clicked, deleted segments left
-    out, the doctor's label changes in), the first of equal ones; None
-    without one."""
-    from .report_generator import _load_auto_segment_events
+# strip kind -> report_generator.af_type_of's type
+AF_STRIP_KINDS = (('af', 'Atrial Fibrillation'), ('afl', 'Atrial Flutter'))
 
-    def is_af(label: str) -> bool:          # as recording_stats counts AF / Flutter
-        lbl = str(label or '').lower()
-        return ('fibrillation' in lbl or 'flutter' in lbl) and 'ventricular' not in lbl
 
-    best = None
-    for e in _load_auto_segment_events(session_dir):
-        if not is_af(e.get('label', '')):
+def _longest_af_by_type(session_dir: str) -> Dict[str, Optional[Tuple[float, float, str]]]:
+    """{'af': (start s, end s, 'Atrial Fibrillation') of the longest Atrial
+    Fibrillation episode, 'afl': the same of the longest Atrial Flutter
+    episode}, the first of equal ones; None for a type the recording does
+    not have. The episodes are page 1's AF / Flutter box's
+    (report_generator.af_episodes: the auto segments, read without the
+    "Auto Arrhythmia Detection" button, deleted ones left out, the doctor's
+    label changes in, and the ones marked by hand).
+    Each type its own strip since 2026-12-30 (the user: "AF and AFL ki alag
+    strips kr do"): before, one strip went to the longest of the two
+    together, so a shorter Flutter next to a longer AF had none
+    (2026-12-23_12-22-57: AF 12:26:20, 4 min 12 s; Flutter 12:30:33,
+    21 s)."""
+    from .report_generator import af_episodes
+
+    kind_of = {t: k for k, t in AF_STRIP_KINDS}
+    best: Dict[str, Optional[Tuple[float, float, str]]] = {k: None for k, _ in AF_STRIP_KINDS}
+    for e in af_episodes(session_dir):
+        kind = kind_of.get(e['type'])
+        if kind is None:
             continue
-        a0 = float(e.get('start_sec', 0.0) or 0.0)
-        a1 = float(e.get('end_sec', 0.0) or 0.0)
-        if best is None or (a1 - a0) > (best[1] - best[0]):
-            best = (a0, a1, str(e.get('label', '')))
+        a0, a1 = e['start_sec'], e['end_sec']
+        cur = best[kind]
+        if cur is None or (a1 - a0) > (cur[1] - cur[0]):
+            best[kind] = (a0, a1, e['type'])
     return best
 
 
@@ -749,17 +854,32 @@ def _longest_sinus_rate_episodes(session_dir: str) -> Dict[str, Optional[Tuple[f
 
 
 def _st_extremes(path: str, session_dir: str) -> List[Tuple[str, dict]]:
-    """[('st_elevation', the ST Elevation episode with the highest ST),
-    ('st_depression', the ST Depression episode with the lowest)] of the
-    ST ANALYSIS page's episodes (report_generator._load_st_episodes, the
-    doctor's ST TENDENCY changes applied), each with '_lead': its lead with
-    the largest ST change. Only when the ST measurement is saved (it is not
-    run here)."""
-    from .ischemia_detection import ST_DEPRESSION, ST_ELEVATION, get_cached_ischemia
+    """_st_pick of the ST ANALYSIS page's episodes
+    (report_generator._load_st_episodes, the doctor's ST TENDENCY changes
+    applied). Only when the ST measurement is saved (it is not run here)."""
+    from .ischemia_detection import get_cached_ischemia
     if get_cached_ischemia(path) is None:
         return []
     from .report_generator import _load_st_episodes
-    episodes = _load_st_episodes(session_dir)
+    return _st_pick(_load_st_episodes(session_dir))
+
+
+def _st_pick(episodes: List[dict]) -> List[Tuple[str, dict]]:
+    """[('st_elevation', the ST Elevation episode with the highest ST),
+    ('st_depression', the ST Depression episode with the lowest)] of
+    `episodes` (a kind the recording has not: left out; by 'st_mv', the
+    finest value saved, the first of equal ones), each a copy with
+    '_lead': its lead with the largest ST change, '_max_sec': the middle
+    of the frame of that change (ischemia_detection 'st_max_sec'; the
+    episode's start when the episode has none or it is outside the episode
+    -- a result of older code), and '_max_mv': the value to print (below).
+    The one max of the report: the ST ANALYSIS table, the Max ST strips,
+    page 1's ST cell and the findings page all take it from here
+    (2026-12-28, E94: the table and the findings page picked the first
+    episode reaching the largest 0.1 mm value -- another episode than the
+    strip's when two rounded the same -- and page 1 / the strip printed
+    'st_mv')."""
+    from .ischemia_detection import ST_DEPRESSION, ST_ELEVATION
     out = []
     for kind, label, pick in (('st_elevation', ST_ELEVATION, max), ('st_depression', ST_DEPRESSION, min)):
         eps = [e for e in episodes if e.get('label') == label]
@@ -768,10 +888,24 @@ def _st_extremes(path: str, session_dir: str) -> List[Tuple[str, dict]]:
         # the first of equal ones (max / min keep the first)
         ep = dict(pick(eps, key=lambda e: float(e.get('st_mv', 0.0) or 0.0)))
         per_lead = ep.get('st_lead_max_mm') or {}
-        if per_lead:
+        if ep.get('st_max_lead'):           # the same lead, picked by ischemia_detection._st_max_frame
+            ep['_lead'] = ep['st_max_lead']
+        elif per_lead:
             ep['_lead'] = pick(per_lead, key=lambda n: float(per_lead[n]))
         else:
             ep['_lead'] = (ep.get('st_leads') or ['II'])[0]
+        s0, s1 = float(ep.get('start_sec', 0.0) or 0.0), float(ep.get('end_sec', 0.0) or 0.0)
+        try:
+            at = float(ep.get('st_max_sec'))
+        except (TypeError, ValueError):
+            at = None
+        ep['_max_sec'] = at if at is not None and s0 <= at <= s1 else s0
+        # printed: the lead's largest value rounded once, to 0.1 mm = 0.01
+        # mV ('st_lead_max_mm' / 10). 'st_mv' is that value rounded to
+        # 0.001 mV; printed with 2 decimals it was rounded twice (2026-10-30
+        # _14-30-07: 3.349 mm -> 0.335 -> "+0.34" where the table had +0.33)
+        lead_mm = per_lead.get(ep['_lead'])
+        ep['_max_mv'] = float(lead_mm) / 10.0 if lead_mm is not None else float(ep.get('st_mv', 0.0) or 0.0)
         out.append((kind, ep))
     return out
 
@@ -1033,11 +1167,13 @@ def _paper(ax, x0: float, x1: float, y0: float, y1: float):
 
 def _render_piece(path: str, p0: float, p1: float, leads: List[str], sig: Dict[str, np.ndarray],
                   sig_t0: float, fs: float, gains: Dict[str, str], beats: List[dict], clock,
-                  context: Optional[dict] = None, orientation: str = 'vertical') -> Tuple[float, float]:
+                  context: Optional[dict] = None, orientation: str = 'vertical',
+                  rec_start: float = 0.0) -> Tuple[float, float]:
     """One printed piece (row) [p0, p1] of a strip (all its leads, true
     size), with the context line under it when `context` is given. As wide
     as a full row of `orientation` (_row_width_mm: 175 mm vertical, 250 mm
-    horizontal), the leads' rows as tall as _row_height_mm. Saves `path`;
+    horizontal), the leads' rows as tall as _row_height_mm. `rec_start`:
+    the recording's start (epoch s), for the second marks. Saves `path`;
     returns its (width, height) in mm."""
     import matplotlib
     matplotlib.use('Agg')
@@ -1116,12 +1252,19 @@ def _render_piece(path: str, p0: float, p1: float, leads: List[str], sig: Dict[s
         ax.text(L + 0.6, H - 5.2, 'ms', ha='left', va='center',
                 fontsize=BEAT_TEXT_PT, fontweight='bold', color='black', zorder=3)
 
-    # the system time of each second (moved in at the piece's edges)
-    for s in np.arange(np.ceil(p0), p1 + 1e-6, 1.0):
+    # each whole second of system time, under that second (moved in at the
+    # piece's edges). Were the recording's whole seconds with the system
+    # time cut to the second -- each mark as late as the recording's start
+    # was past a whole second (2026-12-23_12-22-57, start 12:22:57.716:
+    # "12:26:20" stood at 12:26:20.716; 2026-12-30, the user: "strips ko
+    # time k sath ache se waveform k according lagao")
+    t0 = float(rec_start)
+    for wall in range(int(math.ceil(t0 + p0 - 1e-3)), int(math.floor(t0 + p1 + 1e-3)) + 1):
+        s = wall - t0
         sx = L + (s - p0) * MM_PER_SEC
         sx = min(max(sx, L + EDGE_TIME_MM), L + paper_w - EDGE_TIME_MM)
-        ax.text(sx, y_bottom - TIME_BAND_MM / 2.0, clock(s), ha='center', va='center', fontsize=4.5,
-                color='#37474F')
+        ax.text(sx, y_bottom - TIME_BAND_MM / 2.0, datetime.fromtimestamp(wall).strftime('%H:%M:%S'),
+                ha='center', va='center', fontsize=4.5, color='#37474F')
 
     # the 1 minute context line
     if context:
@@ -1182,7 +1325,10 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
         # the auto strips first, then the doctor's, each in start-time order
         # (2026-12-18, E82, the user: "phele auto strips fir manual marked
         # strips"; were all in start-time order)
-        strips = sorted(strips_for_report(session_dir),
+        # the Max ST strips not: they are on the ST ANALYSIS pages
+        # (st_strip_flowables; 2026-12-28, E94)
+        strips = sorted((s for s in strips_for_report(session_dir)
+                         if not set(s.get('auto_kinds') or ()) & set(ST_STRIP_KINDS)),
                         key=lambda s: (0 if s.get('source') == 'auto' else 1, float(s.get('start_sec', 0.0))))
     ecgh = os.path.join(session_dir, 'recording.ecgh')
     if not strips or not os.path.exists(ecgh):
@@ -1209,7 +1355,7 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
         dur = float(reader.duration_sec)
 
         def clock(sec: float) -> str:
-            return datetime.fromtimestamp(rec_start + float(sec)).strftime('%H:%M:%S')
+            return clock_text(rec_start, sec)      # to the ms: no second lost at a whole one
 
         beats = _beats(session_dir, ecgh)
         if only is not None:            # one strip on its own (strip_pdf)
@@ -1249,7 +1395,10 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
                 continue
             leads = [l for l in (s.get('leads') or []) if l in reader.lead_names] or \
                     [l for l in ('II', 'V1', 'V5') if l in reader.lead_names]
-            c0 = max(0.0, min((s0 + s1) / 2.0 - CONTEXT_SEC / 2.0, dur - CONTEXT_SEC))
+            # on a whole second of system time, as the strip (its start / end
+            # times then the line's own ends)
+            c0 = max(0.0, min(system_second_floor(rec_start, (s0 + s1) / 2.0 - CONTEXT_SEC / 2.0),
+                              dur - CONTEXT_SEC))
             c1 = min(dur, c0 + CONTEXT_SEC)
             r0, r1 = min(s0, c0), max(s1, c1)
             sig, fs = _read_mv(reader, r0, r1, _pvc_spans(beats, r0, r1))
@@ -1293,7 +1442,8 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
                 path = os.path.join(png_dir, f"{_PNG_PREFIX}{i}_{k}.png")
                 context = ({'t0': c0, 't1': c1, 's0': s0, 's1': s1, 'signal': ctx_sig, 'lead': ctx_lead}
                            if last else None)
-                w, h = _render_piece(path, p0, p1, leads, sig, r0, fs, gains, beats, clock, context, orient)
+                w, h = _render_piece(path, p0, p1, leads, sig, r0, fs, gains, beats, clock, context, orient,
+                                     rec_start=rec_start)
                 images.append(Image(path, width=w*mm, height=h*mm))
             parts = [KeepTogether(block + images[:1] + [Spacer(1, 4*mm)])]
             for img in images[1:]:
@@ -1312,6 +1462,127 @@ def strip_flowables(session_dir: str, title_style, body_style, small_style,
             out += parts
         if on_landscape:
             out.append(NextPageTemplate(portrait_template))     # the next section upright
+        return out
+    finally:
+        reader.close()
+
+
+# ----------------------------------------------------------------------
+# ST ANALYSIS pages: the Max ST strips (2026-12-28, E94)
+# ----------------------------------------------------------------------
+_ST_PNG_PREFIX = 'report_st_strip_'
+ST_NO_EPISODE_TEXT = 'No Max ST episode'
+ST_DELETED_TEXT = 'Max ST strip deleted in Full Disclosure'
+_FADED_TEXT = '#8A97A5'             # page 1's empty Significant ECG Events cell text
+
+
+def _render_empty_piece(path: str, leads: List[str], text: str,
+                        orientation: str = 'vertical') -> Tuple[float, float]:
+    """An empty strip as large as _render_piece's without a context line:
+    ECG paper, the lead names, and `text` faded (page 1's empty cell
+    colour, bold) across its middle. Saves `path`; returns (width, height)
+    in mm."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+
+    n = max(1, len(leads))
+    rh = _row_height_mm(n, orientation)
+    full_w = _row_width_mm(orientation)
+    W = LABEL_COL_MM + full_w
+    H = TIME_BAND_MM + n * rh + HR_BAND_MM
+    fig = plt.figure(figsize=(W / 25.4, H / 25.4), dpi=STRIP_DPI)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, W)
+    ax.set_ylim(0, H)
+    ax.axis('off')
+    L = LABEL_COL_MM
+    y_top = TIME_BAND_MM + n * rh
+    _paper(ax, L, L + full_w, TIME_BAND_MM, H)
+    for k, name in enumerate(leads):
+        ax.text(L + 0.8, y_top - k * rh - 1.0, name, ha='left', va='top', fontsize=5.5, fontweight='bold',
+                zorder=4, bbox=dict(boxstyle='square,pad=0.15', facecolor='white', edgecolor='none', alpha=0.8))
+    ax.text(L + full_w / 2.0, TIME_BAND_MM + n * rh / 2.0, text, ha='center', va='center',
+            fontsize=13, fontweight='bold', color=_FADED_TEXT, zorder=4,
+            bbox=dict(boxstyle='square,pad=0.5', facecolor='white', edgecolor='none', alpha=0.85))
+    fig.savefig(path, dpi=STRIP_DPI)
+    plt.close(fig)
+    return W, H
+
+
+def st_strip_flowables(session_dir: str, episodes: List[dict], body_style,
+                       png_dir: Optional[str] = None) -> list:
+    """The Max ST strips for the ST ANALYSIS page (report_generator, above
+    the ST Event list): one block per strip -- a header line as the ECG
+    STRIPS pages' (label, start - end, length, leads, average HR, speed and
+    gain; one line, so not the episode's start - end) and the strip as tall
+    as theirs, 7 s, II + V1 + V5 and
+    the episode's largest-change lead as a 4th row only when not one of
+    them, no context line. `episodes`: the ST ANALYSIS page's
+    (report_generator._load_st_episodes). Max ST Elevation then Max ST
+    Depression, the one the recording has when only one (_st_pick); the
+    strips are the auto strips Full Disclosure boxes (_st_found, _strip),
+    so one the doctor deleted there is left out. No ST episode: one empty
+    strip with a faded ST_NO_EPISODE_TEXT; episodes but every strip
+    deleted: ST_DELETED_TEXT. [] when the recording cannot be read.
+    `png_dir`: where the images go -- by default the recording folder,
+    whose old ones (report_st_strip_*.png) are removed first."""
+    ecgh = os.path.join(session_dir or '', 'recording.ecgh')
+    if not session_dir or not os.path.exists(ecgh):
+        return []
+    from xml.sax.saxutils import escape
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Image, KeepTogether, Paragraph, Spacer
+    from .file_format import ECGHFileReader
+
+    if png_dir is None:
+        png_dir = session_dir
+        for old in glob.glob(os.path.join(session_dir, _ST_PNG_PREFIX + '*.png')):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+
+    reader = ECGHFileReader(ecgh)
+    try:
+        rec_start = float(getattr(reader, 'start_time', 0.0) or 0.0)
+        dur = float(reader.duration_sec)
+
+        def clock(sec: float) -> str:
+            return clock_text(rec_start, sec)      # to the ms: no second lost at a whole one
+
+        extremes = _st_pick(list(episodes or []))
+        deleted = load_deleted_auto(session_dir)
+        strips = [s for s in (_strip(kinds, label, ev, span, hr_val, extra, rec_start, dur)
+                              for kinds, label, ev, span, hr_val, extra in _st_found(extremes))
+                  if not is_deleted(s, deleted)]
+        defaults = [l for l in DEFAULT_STRIP_LEADS if l in reader.lead_names] or list(DEFAULT_STRIP_LEADS)
+        if not strips:
+            path = os.path.join(png_dir, f"{_ST_PNG_PREFIX}0.png")
+            w, h = _render_empty_piece(path, defaults, ST_DELETED_TEXT if extremes else ST_NO_EPISODE_TEXT)
+            return [Image(path, width=w*mm, height=h*mm)]
+
+        beats = _beats(session_dir, ecgh)
+        out = []
+        for i, s in enumerate(strips, 1):
+            s0, s1 = float(s.get('start_sec', 0.0)), min(float(s.get('end_sec', 0.0)), dur)
+            if s1 <= s0:
+                continue
+            leads = [l for l in (s.get('leads') or []) if l in reader.lead_names] or defaults
+            sig, fs = _read_mv(reader, s0, s1, _pvc_spans(beats, s0, s1))
+            hr = _mean_hr(_beats_between(beats, s0, s1))
+            head = (f"<b>{escape(str(s.get('label', '')))}</b> &nbsp; "
+                    f"{s.get('start_time', '')} - {s.get('end_time', '')} ({s1 - s0:g} s) &nbsp;|&nbsp; "
+                    f"Leads {escape(', '.join(leads))} &nbsp;|&nbsp; "
+                    f"Avg HR {hr if hr is not None else '--'} bpm &nbsp;|&nbsp; "
+                    f"25 mm/s, 10 mm/mV")
+            path = os.path.join(png_dir, f"{_ST_PNG_PREFIX}{i}.png")
+            w, h = _render_piece(path, s0, s1, leads, sig, s0, fs, {}, beats, clock, None, 'vertical',
+                                 rec_start=rec_start)
+            # 2 mm under it (the ECG STRIPS pages' 4 mm): room on the ST
+            # ANALYSIS page for the ST Event list, T wave and the Conclusion
+            out.append(KeepTogether([Paragraph(head, body_style), Image(path, width=w*mm, height=h*mm),
+                                     Spacer(1, 2*mm)]))
         return out
     finally:
         reader.close()
@@ -1647,8 +1918,9 @@ class ReportStripController:
     # -- the auto strips -------------------------------------------------
     def check_auto(self, force: bool = False):
         """Work the auto strips out again (on a worker thread) when their
-        saved results changed -- a detection re-run, a beat relabelled, a
-        segment edited, the Auto Arrhythmia button. Looks at most every
+        saved results changed (_INPUT_FILES) -- a detection re-run, a beat
+        relabelled, a segment edited, an AF episode marked by hand (not the
+        Auto Arrhythmia button since 2026-12-30). Looks at most every
         AUTO_CHECK_SEC unless `force`."""
         sd = self.session_dir
         if not sd or self._auto_job is not None:

@@ -8,7 +8,7 @@ Screens:
   1. HolterStartDialog        - patient info + duration + start
   2. HolterStatusBar          - REC indicator, elapsed, live BPM, arrhythmia ticker
   3. HolterSummaryCards       - KPI cards (Avg HR, Min/Max, Beats, Pauses, Quality, SDNN)
-  4. HolterOverviewPanel      - full stats table (Name/Value pairs)
+  4. HolterExpertReviewPanel  - OVERVIEW tab: RR trend, Lorenz, templates, 12 leads, summary table
   5. HolterHRVPanel           - HRV table per hour + bottom stats strip
   6. HolterReplayPanel        - RR scatter/Lorenz + scrub slider + ECG strip
   7. HolterEventsPanel        - Arrhythmia events list with strip nav
@@ -857,7 +857,7 @@ class HolterStartDialog(QDialog):
             QPushButton:pressed {{ background: #2F2F2F; }}
         """)
         cancel_btn.clicked.connect(self.reject)
-        start_btn = QPushButton("♥  Open ECG Workspace")
+        start_btn = QPushButton("Save Recording")
         start_btn.setCursor(Qt.PointingHandCursor)
         start_btn.setStyleSheet(f"""
             QPushButton {{
@@ -1195,7 +1195,7 @@ class HolterSummaryCards(QFrame):
         self._relayout_cards()
 
 from .panels.holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas, HolterRRTrendCanvas, HRTrendCanvas
-from .panels.holter_overview import HolterOverviewPanel, HolterExpertReviewPanel
+from .panels.holter_overview import HolterExpertReviewPanel
 from .panels.holter_replay import HolterReplayPanel
 from .panels.holter_template import HolterBeatTemplatePanel, TemplateCardWidget, _TemplateMetricCard
 from .panels.holter_histogram import HolterHistogramPanel
@@ -2082,6 +2082,9 @@ class HolterMainWindow(QDialog):
 
         # Beat Templates
         self._template_panel = HolterBeatTemplatePanel()
+        # the OVERVIEW Templates table shows these cards (connected before
+        # the first build below, so it gets that one too)
+        self._template_panel.templates_changed.connect(self._expert_panel.set_template_rows)
         if self._replay_engine:
             try:
                 self._template_panel.set_replay_engine(self._replay_engine)
@@ -2333,7 +2336,11 @@ class HolterMainWindow(QDialog):
                 window_sec = self._current_replay_window_sec()
                 data = self._replay_engine.get_all_leads_data(window_sec=float(window_sec))
                 beat_annotations = self._replay_engine.get_beat_annotations(window_sec=float(window_sec))
-                start_sec = self._replay_engine.current_position() - window_sec / 2
+                # where the frame really starts: the replay's window begins at
+                # the position, it is not centred on it (window_start). Was
+                # position - window / 2: every tab was told a start 5 s too
+                # early (E99 (16), 2026-12-29).
+                start_sec = self._replay_engine.window_start(window_sec)
                 if hasattr(self, '_wave_panel'):
                     self._wave_panel.set_replay_frame(data, beat_annotations=beat_annotations, start_sec=start_sec)
                 self._broadcast_replay_frame(data, beat_annotations=beat_annotations, start_sec=start_sec)
@@ -2508,9 +2515,10 @@ class HolterMainWindow(QDialog):
         """EDIT SEGMENTS' list (2026-12-07, the user: segments, not the PVC /
         PAC events): the auto and manual segment rows of the report's Event
         Timeline (report_generator._build_timeline_events) -- auto segments
-        only after "Auto Arrhythmia Detection" was pressed (as Full
-        Disclosure; the doctor's label changes applied, deleted ones left
-        out), Asystole (not gated by that button) and manual segments. Its
+        (the doctor's label changes applied, deleted ones left out; read
+        whether or not "Auto Arrhythmia Detection" was pressed since
+        2026-12-30, as the report -- was: only after the click, as Full
+        Disclosure's marks), Asystole and manual segments. Its
         Normal Sinus Rhythm rows and manual beat rows are left out (the
         user, 2026-12-07: only auto and manual marked segments). A start
         row and its end row become one row. Each row: 'timestamp' /
@@ -2597,13 +2605,19 @@ class HolterMainWindow(QDialog):
             # reload when it is done) -- the live labels until then.
             ectopic = self._ectopic_pattern_beats()
             badges = get_template_beats_for_badges(ectopic if ectopic is not None else all_beats, [])
+            junctional_premature_times = {
+                round(float(b.get('timestamp', 0.0) or 0.0), 3)
+                for b in (ectopic or []) if b.get('junctional_premature')
+            }
             for b in badges:
                 badge_name = b.get('name', '').strip()
                 if not badge_name:
                     continue
                 # Only the PVC / PAC events (single, couplet, run, bigeminy ...)
                 # and paced beats -- no other beat badge
-                if b.get('code') in ('V', 'S', 'P'):
+                if (b.get('code') in ('V', 'S', 'P') and not
+                        (b.get('code') == 'S' and
+                         round(float(b.get('timestamp', 0.0) or 0.0), 3) in junctional_premature_times)):
                     events.append({
                         'timestamp': float(b.get('timestamp', 0.0) or 0.0),
                         'label': badge_name,
@@ -2618,16 +2632,27 @@ class HolterMainWindow(QDialog):
             # changing the existing Overview/Replay/Template classifications.
             for beat in ectopic or []:
                 escape_type = str(beat.get('escape_type', '')).lower()
-                if escape_type not in ('atrial', 'ventricular'):
+                if escape_type not in ('atrial', 'ventricular', 'junctional') and not beat.get('junctional_premature'):
                     continue
                 t = float(beat.get('timestamp', 0.0) or 0.0)
-                name = 'Atrial Escape' if escape_type == 'atrial' else 'Ventricular Escape'
+                if beat.get('junctional_premature'):
+                    # 'JP', Full Disclosure's lead I letter for it (2026-12-28,
+                    # the user: "holter_ui event list me bhi JP kar do"); was
+                    # 'JE', a junctional escape's code. The beat_id
+                    # ('JP_<sec>') is EDIT EVENT's Event ID; a saved annotation
+                    # keeps its own id and is never matched back by it.
+                    name, event_code = 'Junctional Premature', 'JP'
+                else:
+                    name = {'atrial': 'Atrial Escape', 'ventricular': 'Ventricular Escape',
+                            'junctional': 'Junctional Escape'}[escape_type]
+                    event_code = {'atrial': 'AE', 'ventricular': 'VE', 'junctional': 'JE'}[escape_type]
                 events.append({
                     'timestamp': t,
                     'label': name,
                     'source': 'analysis',
                     'confidence': 1.0,
-                    'beat_id': f'{escape_type}_escape_{t:.3f}',
+                    'beat_id': f'{event_code}_{t:.3f}',
+                    'event_code': event_code,
                     'template_label': name,
                     'time_str': _sec_to_hms(t),
                 })

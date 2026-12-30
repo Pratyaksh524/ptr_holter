@@ -9,19 +9,32 @@ same value at the same time as the report, OVERVIEW and REPLAY. (Until
 2026-12-09 the Full Disclosure strip's own beats, one RR each: 273 bpm on
 artifact waves at 2026-10-29 16:39:52.)
 
-Sinus Max / Min: sinus beats only. An interval counts when
+Sinus Max / Min: read as Max / Min are -- the fastest / slowest mean RR of
+HR_AVG_BEATS beats in a row (the same number of pairs as Max / Min,
+report_generator._hr_window_width; centiseconds, the first stretch with it)
+-- but only from stretches whose every interval is a sinus one:
   - both of its beats are the PVC / PAC detector's 'N' and next to each
     other (no PVC, PAC or unclassified beat between them),
   - neither beat is inside a non-sinus auto segment (NON_SINUS_LABELS, with
-    the doctor's label changes) or an Asystole span,
-  - it is within SINUS_STEP_FRACTION of the sinus interval before it: a
-    dropped beat, a missed or an extra beat is not the sinus rate. On
-    2026-11-12_13-54-02 a wide beat 326 ms early at 14:07:59.21 and the
-    2248 ms gap after it read 184 / 27 bpm, and every 8th beat dropped
+    the doctor's label changes) or an Asystole span, and the pair touches no
+    span Max / Min leave out (Unidentified, VFib, Asystole),
+  - it is within SINUS_STEP_FRACTION of the interval before it in the
+    stretch: a dropped beat, a missed or an extra beat is not the sinus
+    rate. On 2026-11-12_13-54-02 a wide beat 326 ms early at 14:07:59.21 and
+    the 2248 ms gap after it read 184 / 27 bpm, and every 8th beat dropped
     (1500 ms) at 13:57:51-13:58:21 read 40 bpm.
-Was (summary_utils.derive_hr_focus_summary): the live 5 s chunk with the
-highest / lowest mean HR among chunks whose live labels looked sinus -- 50 bpm
-at 14:08:42 on that recording, inside Ventricular Fibrillation.
+So every sinus stretch is one of Max / Min's: Sinus Max is never above Max
+HR, Sinus Min never below Min HR (as in a clinical Holter: the sinus rate is
+part of the heart rate). None when no sinus stretch is that long.
+Was:
+  - until 2026-12-29 one sinus N-N interval alone (2026-12-14_11-13-55:
+    Sinus Max 96 bpm at 11:58:42 with Max HR 94 at 11:58:40;
+    2026-11-13_12-24-38: Sinus Max 90 at 12:24:52, Max HR 82; 6 of 9
+    analysed copies had Sinus Max above Max HR or Sinus Min below Min HR);
+  - before that (summary_utils.derive_hr_focus_summary) the live 5 s chunk
+    with the highest / lowest mean HR among chunks whose live labels looked
+    sinus -- 50 bpm at 14:08:42 on 2026-11-12_13-54-02, inside Ventricular
+    Fibrillation.
 
 Everything is read from the saved analysis (recording_analysis); a value
 whose source is not saved is None and the caller keeps its old one.
@@ -64,31 +77,47 @@ def _spans(items, labels=None):
     return out
 
 
-def _sinus_extremes(beats, bad_spans) -> Tuple[Optional[Point], Optional[Point]]:
-    """(fastest, slowest) sinus N-N interval as (bpm, start s); None when
-    there is none."""
+def _sinus_extremes(beats, bad_spans, skip_spans, width, hr) -> Tuple[Optional[Point], Optional[Point]]:
+    """(fastest, slowest) sinus heart rate as (bpm, the stretch's first beat
+    s), each None when there is none (see the module note): stretches of
+    `width` sinus intervals in a row (`width`: _hr_window_width of the Max /
+    Min pairs), read by report_generator._hr_windows as Max / Min are.
+    `skip_spans`: the spans the Max / Min pairs leave out; `bad_spans`: the
+    non-sinus segments and Asystole; `hr`: Max / Min (_hr_min_avg_max). A
+    sinus stretch as fast as Max HR to the centisecond (RRs within 10 ms are
+    equal there) is Max HR, so the value is never above it -- likewise Min."""
+    from .report_generator import _hr_windows
+
     def inside(t):
         return any(a <= t <= b for a, b in bad_spans)
 
-    beats = sorted(beats, key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
-    fastest = slowest = None
-    prev_rr = None                     # the previous counted-or-candidate sinus interval
-    for b0, b1 in zip(beats, beats[1:]):
-        t0 = float(b0.get('timestamp', 0.0) or 0.0)
-        t1 = float(b1.get('timestamp', 0.0) or 0.0)
+    if not width or not hr:
+        return None, None
+    # the beats in hr_beat_pairs' order, so a sinus pair is one of its pairs
+    seq = sorted((float(b.get('timestamp', 0.0) or 0.0), str(b.get('label', 'N'))) for b in beats or [])
+    chains, chain = [], []             # stretches of sinus intervals in a row
+    for (t0, l0), (t1, l1) in zip(seq, seq[1:]):
         rr = t1 - t0
-        sinus = (b0.get('label') == 'N' and b1.get('label') == 'N' and rr > 0
-                 and not inside(t0) and not inside(t1))
-        if not sinus:
-            prev_rr = None             # the next interval has no sinus one before it
+        sinus = (l0 == 'N' and l1 == 'N' and rr > 0 and not inside(t0) and not inside(t1)
+                 and not any(s <= t1 and t0 <= e for s, e in skip_spans))
+        if sinus and chain and abs(rr - chain[-1][2]) <= SINUS_STEP_FRACTION * chain[-1][2]:
+            chain.append((t0, t1, rr))
             continue
-        if prev_rr is not None and abs(rr - prev_rr) <= SINUS_STEP_FRACTION * prev_rr:
-            bpm = 60.0 / rr
-            if fastest is None or bpm > fastest[0]:
-                fastest = (bpm, t0)
-            if slowest is None or bpm < slowest[0]:
-                slowest = (bpm, t0)
-        prev_rr = rr
+        if chain:
+            chains.append(chain)
+        # a sinus interval too far from the one before starts a new stretch
+        chain = [(t0, t1, rr)] if sinus else []
+    if chain:
+        chains.append(chain)
+    fast = slow = None
+    for ch in chains:
+        for cs, mean_rr, t_first in _hr_windows(ch, width):
+            if slow is None or cs > slow[0]:
+                slow = (cs, mean_rr, t_first)
+            if fast is None or cs < fast[0]:
+                fast = (cs, mean_rr, t_first)
+    fastest = (min(60.0 / fast[1], float(hr['max'])), fast[2]) if fast else None
+    slowest = (max(60.0 / slow[1], float(hr['min'])), slow[2]) if slow else None
     return fastest, slowest
 
 
@@ -119,20 +148,24 @@ def hr_focus_points(session_dir: str) -> Dict[str, Optional[Point]]:
         return out
 
     # Max / Min: exactly the report's page-1 numbers
+    skip = _spans(segments, _REPORT_HR_SKIP_LABELS) + _spans(asystole)
+    pairs, hr = [], None
     try:
         from .report_generator import _hr_min_avg_max, hr_beat_pairs
-        skip = _spans(segments, _REPORT_HR_SKIP_LABELS) + _spans(asystole)
-        hr = _hr_min_avg_max(hr_beat_pairs(beats, skip))
+        pairs = hr_beat_pairs(beats, skip)
+        hr = _hr_min_avg_max(pairs)
         if hr:
             out['max_hr'] = (float(hr['max']), float(hr['max_t']))
             out['min_hr'] = (float(hr['min']), float(hr['min_t']))
     except Exception as e:
         print(f"[HR focus] Max / Min HR unavailable: {e}")
 
-    # Sinus Max / Min: the detector's sinus N-N intervals
+    # Sinus Max / Min: Max / Min's stretches of sinus N-N intervals only
     try:
+        from .report_generator import _hr_window_width
         bad = _spans(segments, NON_SINUS_LABELS) + _spans(asystole)
-        out['sinus_max_hr'], out['sinus_min_hr'] = _sinus_extremes(beats, bad)
+        out['sinus_max_hr'], out['sinus_min_hr'] = _sinus_extremes(
+            beats, bad, skip, _hr_window_width(pairs), hr)
     except Exception as e:
         print(f"[HR focus] sinus HR unavailable: {e}")
     return out

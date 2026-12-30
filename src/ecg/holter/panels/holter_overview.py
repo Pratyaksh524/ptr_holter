@@ -13,7 +13,7 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QThread, QTimer, Qt, QObject, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QPixmap
+from PyQt5.QtGui import QBrush, QColor, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QAbstractItemView, QButtonGroup, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
@@ -48,89 +48,73 @@ from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, Magni
 from .holter_lorenz import FreehandLorenzCanvas, RRTrendCanvas
 
 # 4. HOLTER OVERVIEW PANEL
-from ..ischemia_detection import ST_DEPRESSION, ST_ELEVATION, format_st_summary, format_t_wave_summary
+from ..ischemia_detection import (ST_DEPRESSION, ST_ELEVATION, T_INVERSION, TALL_T, format_st_summary,
+                                  format_t_wave_summary)
 from ..axis_detection import format_axis_events, format_axis_summary
 
 # rows whose value is several lines, sized to their wrapped text
 _MULTILINE_ROWS = ('T wave', 'ST Elevation', 'ST Depression', 'QRS Axis', 'Axis Deviation')
-
-class HolterOverviewPanel(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setStyleSheet(f"background:{UI_BG};")
-        self._build_ui()
-
-    def _find_template_host(self):
-        parent = self.parentWidget()
-        while parent is not None:
-            if hasattr(parent, "_show_template_card_menu"):
-                return parent
-            parent = parent.parentWidget()
-        window = self.window()
-        if window is not None and hasattr(window, "_show_template_card_menu"):
-            return window
-        return None
-    def _build_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(8)
-
-        title = QLabel("Overview")
-        title.setStyleSheet(
-            f"color:{UI_TEXT};font-size:14px;font-weight:700;background:{UI_PANEL_ALT};"
-            f"padding:8px;border-radius:6px;border:1px solid {UI_BORDER};"
-        )
-        layout.addWidget(title)
-
-        self._table = QTableWidget(0, 2)
-        self._table.setHorizontalHeaderLabels(["Name", "Value"])
-        self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self._table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self._table.setStyleSheet(_table_style())
-        self._table.setAlternatingRowColors(True)
-        self._table.verticalHeader().setVisible(False)
-        self._table.setEditTriggers(QTableWidget.NoEditTriggers)
-        layout.addWidget(self._table, 1)
-
-    def update_summary(self, s: dict):
-        rows = [
-            ("Total Beats",          f"{s.get('total_beats', 0):,}"),
-            ("AVG Heart Rate",       f"{s.get('avg_hr', 0):.0f} bpm"),
-            ("Max HR",               f"{s.get('max_hr', 0):.0f} bpm"),
-            ("Min HR",               f"{s.get('min_hr', 0):.0f} bpm"),
-            ("Sinus Max HR",         f"{s.get('max_hr', 0):.0f} bpm"),
-            ("Sinus Min HR",         f"{s.get('min_hr', 0):.0f} bpm"),
-            ("Longest RR Interval",  f"{s.get('longest_rr_ms', 0)/1000:.2f}s"),
-            ("RRI (>=2.0s)",          str(pauses)),
-            ("Tachycardia Beats",    str(s.get('tachy_beats', 0))),
-            ("Bradycardia Beats",    str(s.get('brady_beats', 0))),
-            ("Ventricular Beats",    str(s.get('ve_beats', 0))),
-            ("Supraventricular Beats", str(s.get('sve_beats', 0))),
-            ("Template Clusters",    str(s.get('template_count', 0))),
-            ("X Total",              str(s.get('pauses', 0))),
-            ("SDNN (HRV)",           f"{s.get('sdnn', 0):.1f} ms"),
-            ("rMSSD (HRV)",          f"{s.get('rmssd', 0):.1f} ms"),
-            ("pNN50 (HRV)",          f"{s.get('pnn50', 0):.2f}%"),
-            ("ST Elevation",         "-"),
-            ("ST Depression",        "-"),
-            ("Signal Quality",       f"{s.get('avg_quality', 1.0)*100:.1f}%"),
-            ("Chunks Analyzed",      str(s.get('chunks_analyzed', 0))),
-        ]
-        self._table.setRowCount(len(rows))
-        for i, (name, value) in enumerate(rows):
-            ni = QTableWidgetItem(name)
-            ni.setForeground(QColor(UI_MUTED))
-            ni.setBackground(QColor(UI_PANEL if i % 2 == 0 else UI_PANEL_ALT))
-            vi = QTableWidgetItem(value)
-            vi.setForeground(QColor(UI_TEXT))
-            vi.setBackground(QColor(UI_PANEL if i % 2 == 0 else UI_PANEL_ALT))
-            vi.setFont(QFont("Arial", 12, QFont.Bold))
-            self._table.setItem(i, 0, ni)
-            self._table.setItem(i, 1, vi)
-        self._table.resizeRowsToContents()
-
+# the 12-lead header's text before the first frame (set_replay_frame then
+# writes the frame's time, _update_head)
+_HEAD_HINT = "Current replay frame"
+# how much Lead II the rhythm strip shows around the 12 leads' frame, s --
+# the report strips' 1 min context (E99 (7), 2026-12-29)
+_RHYTHM_CONTEXT_SEC = 60.0
+# a stretch (episode, run) clicked: the time this far into it goes to the
+# middle of the 12 leads, so a 10 s frame starts at the stretch's start; a
+# shorter stretch's middle goes there, all of it in the frame (_span_middle)
+_SPAN_VIEW_SEC = 5.0
+# renamed rows (2026-12-29, E99 (10); were "X Total", "AVG HR of Af/AF",
+# "Duration of Af/AF"); the rows with a limit in the name:
+# report_generator.limit_row_names
+_ROW_ARTIFACT = "Artifact beats (not counted)"
+_ROW_AF_HR = "AF / AFL average HR"
+_ROW_AF_BURDEN = "AF / AFL burden"
 
 # 4b. HOLTER EXPERT REVIEW PANEL
+class _BoxedStrip(ECGStripCanvas):
+    """The OVERVIEW rhythm strip (holter_widgets.ECGStripCanvas, the waves
+    plain green) with a dashed box over `box` (start s, end s): the 10 s
+    the 12 leads show (2026-12-29, E99 (7)). x from the strip's own data
+    (set_data's start_sec, 500 Hz, spread over the full width as
+    ECGStripCanvas draws it). It and Lead I also wrote Full Disclosure's
+    beat letters (V, S, JP ...) until 2026-12-30, when the user had them
+    taken out of OVERVIEW ("Overview me se hta do ye bss")."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._ov_box = None
+
+    def set_overview_box(self, box):
+        self._ov_box = box
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        data = getattr(self, '_data', None)
+        n = 0 if data is None else len(data)
+        if n < 2 or self._ov_box is None:
+            return
+        fs = float(getattr(self, '_fs', 500) or 500)
+        s0 = float(getattr(self, '_start_sec', 0.0) or 0.0)
+        w, h = self.width(), self.height()
+        x_of = lambda t: (t - s0) * fs * (w / (n - 1))
+        xa, xb = max(0.0, x_of(self._ov_box[0])), min(w - 1.0, x_of(self._ov_box[1]))
+        if xb <= xa:
+            return
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            pen = QPen(QColor(UI_TEXT))
+            pen.setStyle(Qt.DashLine)
+            pen.setWidthF(1.2)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(QRect(int(xa), 1, int(xb - xa), h - 3))
+        finally:
+            p.end()
+
+
 class HolterExpertReviewPanel(QWidget):
     """HolterExpert-inspired review layout: trend + Lorenz + strips + overview."""
     seek_requested = pyqtSignal(float)
@@ -162,8 +146,19 @@ class HolterExpertReviewPanel(QWidget):
         trend_card.setStyleSheet(_card_style("QFrame#ovTrendCard"))
         trend_l = QVBoxLayout(trend_card)
         trend_l.setContentsMargins(6, 6, 6, 6)
-        # the full recording's R-R in 1 min chunks on a 48 h axis (holter_lorenz.RRTrendCanvas)
+        # the full recording's R-R in 1 min chunks on a 48 h axis (holter_lorenz.RRTrendCanvas);
+        # a click takes the replay to that time (_on_trend_time_clicked), the
+        # line on it is where the 12 leads are (set_replay_frame); the minute
+        # under the mouse at the top right (set_hover_readout, as REPLAY's);
+        # a drag or the mouse wheel zooms the time axis, "Reset zoom" shows
+        # the whole 48 h again (set_zoomable, as REPLAY's; E99 (12))
         self._rr_trend_full = RRTrendCanvas(title="RR Interval Trend (Full Recording)")
+        self._rr_trend_full.time_clicked.connect(self._on_trend_time_clicked)
+        self._rr_trend_full.setCursor(Qt.PointingHandCursor)
+        self._rr_trend_full.setToolTip("Click: show that time in the 12 leads\n"
+                                       "Drag or mouse wheel: zoom the time axis")
+        self._rr_trend_full.set_hover_readout(True)
+        self._rr_trend_full.set_zoomable(True)
         trend_l.addWidget(self._rr_trend_full)
         layout.addWidget(trend_card)
 
@@ -187,9 +182,9 @@ class HolterExpertReviewPanel(QWidget):
         tmpl_ttl = QLabel("Templates")
         tmpl_ttl.setStyleSheet(_card_title_style())
         left_l.addWidget(tmpl_ttl)
+        # the TEMPLATE tab's cards, one row each (set_template_rows)
         self._template_table = QTableWidget(0, 3)
         self._template_table.setHorizontalHeaderLabels(["Template", "Class", "Beats"])
-        self._template_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self._template_table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self._template_table.verticalHeader().setVisible(False)
         self._template_table.verticalHeader().setDefaultSectionSize(28)
@@ -199,6 +194,10 @@ class HolterExpertReviewPanel(QWidget):
         self._template_table.setShowGrid(False)
         self._template_table.setStyleSheet(_table_style())
         self._template_table.cellClicked.connect(self._on_template_clicked)
+        # each column at least its header / widest cell ("Unidentified" was
+        # cut on a 1024 px screen with equal shares), sideways scroll when narrow
+        from .holter_hrv import _FitColumns
+        self._template_fit = _FitColumns(self._template_table)
         left_l.addWidget(self._template_table, 1)
         body.addWidget(left)
 
@@ -213,14 +212,19 @@ class HolterExpertReviewPanel(QWidget):
         # 12-lead header: title on the accent bar, what the strips show on the right.
         head = QHBoxLayout()
         head.setSpacing(10)
-        hdr = QLabel("Overview")
+        hdr = QLabel("12-lead ECG")          # was "Overview", as the table card (E99 (10))
         hdr.setStyleSheet(_card_title_style())
-        head_hint = QLabel("Current replay frame  ·  rhythm strip: Lead II")
+        # the frame's system time, after a row / trend click what it shows
+        # first (_update_head)
+        head_hint = self._head_hint = QLabel(_HEAD_HINT)
         head_hint.setStyleSheet(f"color:{UI_MUTED};font-size:11px;background:transparent;border:none;")
         head_hint.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        # May shrink (cut at the left edge) instead of widening the card.
+        # May shrink instead of widening the card; on a narrow card the text
+        # goes on to a second line at its " · " (_update_head keeps each part
+        # together) instead of being cut.
         head_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         head_hint.setMinimumWidth(0)
+        head_hint.setWordWrap(True)
         head.addWidget(hdr)
         head.addWidget(head_hint, 1)
         center_l.addLayout(head)
@@ -279,11 +283,24 @@ class HolterExpertReviewPanel(QWidget):
         leads_scroll.setWidget(leads_container)
         center_l.addWidget(leads_scroll, 1)
 
-        # Rhythm strip at bottom (Lead II) - also disable vertical lines and ALL coloring
+        # Rhythm strip at bottom (Lead II) - also disable vertical lines and ALL coloring;
+        # _RHYTHM_CONTEXT_SEC of Lead II around the 12 leads' frame, that frame
+        # in a dashed box (_BoxedStrip, _set_rhythm_context);
+        # was the same 10 s as the Lead II row. Its time on the right (_update_head).
+        rhythm_head = QHBoxLayout()
+        rhythm_head.setSpacing(10)
         rhythm_ttl = QLabel("Rhythm Strip")
         rhythm_ttl.setStyleSheet(_card_title_style())
-        center_l.addWidget(rhythm_ttl)
-        self._mini = ECGStripCanvas(height=40, color="#00AA00", pen_width=0.9, show_vertical_lines=False, show_annotations=False, disable_all_coloring=True)
+        self._rhythm_hint = QLabel("Lead II")
+        self._rhythm_hint.setStyleSheet(head_hint.styleSheet())
+        self._rhythm_hint.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._rhythm_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._rhythm_hint.setMinimumWidth(0)
+        self._rhythm_hint.setWordWrap(True)
+        rhythm_head.addWidget(rhythm_ttl)
+        rhythm_head.addWidget(self._rhythm_hint, 1)
+        center_l.addLayout(rhythm_head)
+        self._mini = _BoxedStrip(height=40, color="#00AA00", pen_width=0.9, show_vertical_lines=False, show_annotations=False, disable_all_coloring=True)
         self._mini.setMinimumHeight(44)
         self._mini.setMaximumHeight(64)
         center_l.addWidget(_lead_row("II", self._mini, "ovRhythmRow"))
@@ -303,18 +320,32 @@ class HolterExpertReviewPanel(QWidget):
         # Overview Table matching reference workstation layout
         self._overview = QTableWidget(0, 2)
         self._overview.setHorizontalHeaderLabels(["Name", "Value"])
-        # No horizontal scrolling: the Name column takes what it needs, Value
-        # takes the rest and its text (ST episodes) goes down, line by line.
-        self._overview.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        # No horizontal scrolling: the Name column takes what it needs (at
+        # most half the table when narrow, _fit_overview_rows), Value takes
+        # the rest and its text (ST episodes, a long value) goes down, line
+        # by line.
+        self._overview.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
         self._overview.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self._overview.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._overview.setWordWrap(True)
         # refit one event later: the new column width is only in place after the resize is done
-        self._overview.horizontalHeader().sectionResized.connect(lambda *_: QTimer.singleShot(0, self._fit_st_rows))
+        self._overview.horizontalHeader().sectionResized.connect(lambda *_: QTimer.singleShot(0, self._fit_overview_rows))
         self._overview.verticalHeader().setVisible(False)
         self._overview.setEditTriggers(QTableWidget.NoEditTriggers)
         self._overview.setSelectionMode(QAbstractItemView.NoSelection)
         self._overview.setFocusPolicy(Qt.NoFocus)
+        # rows with a moment: a click shows it in the 12 leads (_on_overview_clicked,
+        # _build_targets); the hand cursor over them
+        self._overview.cellClicked.connect(self._on_overview_clicked)
+        self._overview.setMouseTracking(True)
+        self._overview.cellEntered.connect(self._on_overview_hover)
+        self._targets, self._target_pos, self._row_names = {}, {}, []
+        self._jump_center = None        # the frame's middle after the last click (set_replay_frame)
+        self._jump_text = None          # what that click shows (the header, _update_head)
+        self._frame_center = None       # the middle of the frame shown now, s
+        self._frame_span = None         # (start, end) of the frame shown now, s
+        self._frame_len = 10.0          # its length, s
+        self._rhythm_span = None        # (start, end) of the rhythm strip's Lead II, s
         self._overview.setShowGrid(False)
         self._overview.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self._overview.horizontalHeader().setFixedHeight(28)
@@ -328,7 +359,9 @@ class HolterExpertReviewPanel(QWidget):
     def update_from_metrics(self, metrics_list: list, summary: dict, session_dir: Optional[str] = None):
         """The tab from the live chunks' metrics and the summary; the RR
         trend from the recording's saved beats (`session_dir`, kept from the
-        last call) -- the live chunks' R-Rs only while none are saved."""
+        last call) -- the live chunks' R-Rs only while none are saved. The
+        Templates table is not filled here: it shows the TEMPLATE tab's
+        cards (set_template_rows)."""
         self._metrics = list(metrics_list or [])
         self._summary = dict(summary or {})
         if session_dir is not None:
@@ -390,22 +423,6 @@ class HolterExpertReviewPanel(QWidget):
             y = [p[1] for p in rr_points[1:]] if len(rr_points) > 1 else []
             self._lorenz.set_data(x, y)
 
-        tm = {}
-        for m in self._metrics:
-            for row in (m.get("template_summary", []) or []):
-                key = row.get("template_key") or row.get("template_id") or row.get("label") or "T"
-                r = tm.setdefault(key, {"id": row.get("template_id", "T"), "label": row.get("label", "N"), "count": 0, "first": float(row.get("first_timestamp", m.get("t", 0.0)) or 0.0)})
-                r["count"] += int(row.get("count", 0) or 0)
-                r["first"] = min(r["first"], float(row.get("first_timestamp", r["first"]) or r["first"]))
-        self._template_rows = sorted(tm.values(), key=lambda it: it["count"], reverse=True)
-        self._template_table.setRowCount(len(self._template_rows))
-        for i, row in enumerate(self._template_rows):
-            vals = [str(row["id"]), str(row["label"]), str(row["count"])]
-            for j, v in enumerate(vals):
-                item = QTableWidgetItem(v)
-                item.setForeground(QColor(UI_TEXT))
-                self._template_table.setItem(i, j, item)
-
         # Compute tachy/brady durations from summary
         _dur_sec = float(summary.get('duration_sec', 0) or 0)
         _total_beats = int(summary.get('total_beats', 0) or 1)
@@ -465,6 +482,7 @@ class HolterExpertReviewPanel(QWidget):
         _x_str = f"{summary.get('pauses', 0)}"
         _pause_str = f"{summary.get('pauses', 0)}"
         _af_hr_str = "-"
+        _jp_str = _ae_str = _je_str = _vesc_str = "-"
         _stats = summary.get('report_stats')
         if _stats:
             from ..report_generator import stats_clock as _clock
@@ -491,37 +509,68 @@ class HolterExpertReviewPanel(QWidget):
             # Tachy / Brady: the HR beat pairs (the detector's), runs of >= 5 beats
             _tachy_str = f"{_fmt_dur(_stats['tachy']['sec'])} {_stats['tachy']['pct']:.2f}%"
             _brady_str = f"{_fmt_dur(_stats['brady']['sec'])} {_stats['brady']['pct']:.2f}%"
-            # X: artifact beats (the Lorenz X class); was the pause count
+            # X: artifact beats (the Lorenz X class) less the detector's own
+            # PVCs / PACs there -- those are in V / S Total as on report page 1
+            # (keep_detector_ectopic_under_artifact); was the pause count
             _x_str = "-" if _stats.get('x_total') is None else f"{_stats['x_total']}"
-            # pauses >= 2.0 s from the detector's beats, with the longest
+            # pauses >= 2.0 s from the detector's beats, with the longest --
+            # longest_pause: the Longest RR row's R-R, one rule (was the exact
+            # maximum, which named another of equal pauses, E99 (11)) -- and
+            # how many are as long to the 10 ms shown
             _pz = _stats.get('pauses') or []
-            _pause_str = (f"{len(_pz)} (longest {max(p[1] for p in _pz):.2f}s "
-                          f"{_clock(_stats, max(_pz, key=lambda p: p[1])[0])})" if _pz else "0")
+            if _pz:
+                from ..report_generator import longest_pause, rr_cs
+                _lp = longest_pause(_pz)
+                _n_eq = sum(1 for p in _pz if rr_cs(p[1]) == rr_cs(_lp[1]))
+                _pause_str = (f"{len(_pz)} (longest {_lp[1]:.2f}s {_clock(_stats, _lp[0])}"
+                              + (f", {_n_eq} equal" if _n_eq > 1 else "") + ")")
+            else:
+                _pause_str = "0"
             if _af.get('avg_hr') is not None:
                 _af_hr_str = f"{_af['avg_hr']:.0f} bpm"
+            # junctional premature and escape beats (escape_detection
+            # summarize_escape_beats), report page 1's rows: the junctional
+            # premature ones are not in S Total (junctional_premature_not_sve),
+            # the escape ones in neither V nor S Total; both in Total
+            _esc = _stats.get('escape') or {}
+            if _esc:
+                def _escape_str(kind):
+                    n = int(_esc.get(f'{kind}_escape', 0) or 0)
+                    k = int(_esc.get(f'{kind}_escape_rhythm', 0) or 0)
+                    return f"{n} ({k} escape rhythm{'s' if k != 1 else ''})" if k else f"{n}"
+                _jp_str = f"{int(_esc.get('junctional_premature', 0) or 0)}"
+                _ae_str, _je_str, _vesc_str = (_escape_str(k) for k in ('atrial', 'junctional', 'ventricular'))
 
+        from ..report_generator import limit_row_names
+        _tachy_row, _brady_row, _pause_row = limit_row_names()
         rows = [
             ("Total", _total_str),
-            ("X Total", _x_str),
+            (_ROW_ARTIFACT, _x_str),
             ("AVG HR", _avg_str),
             ("Max HR", _max_str),
             ("Min HR", _min_str),
             ("Sinus Max HR", _sinus_max_str),
             ("Sinus Min HR", _sinus_min_str),
-            ("During of Tachy.", _tachy_str),
-            ("During of Brady.", _brady_str),
+            (_tachy_row, _tachy_str),
+            (_brady_row, _brady_str),
             ("V Total", _ve_str),
             # R-on-T PVCs (ectopic_beats_detector.mark_r_on_t): count, first one's system time
             ("R-on-T PVC", summary.get('r_on_t') or "-"),
+            # S Total: PACs + SVT beats, less the junctional premature ones (next row)
             ("S Total", _sve_str),
-            ("AVG HR of Af/AF", _af_hr_str),
-            ("Duration of Af/AF", _af_str),
+            ("Junctional premature", _jp_str),
+            # escape beats of each kind, "(k escape rhythms)" when 3+ in a row
+            ("Atrial escape", _ae_str),
+            ("Junctional escape", _je_str),
+            ("Ventricular escape", _vesc_str),
+            (_ROW_AF_HR, _af_hr_str),
+            (_ROW_AF_BURDEN, _af_str),
             ("Paced Beats", _paced_str),
             ("Pacing AVG HR", _pacing_avg),
             ("Pacing Max HR", _pacing_max),
             ("Pacing Min HR", _pacing_min),
             ("Longest RR", _longest_str),
-            ("RRI (\u22652.0s)", _pause_str),
+            (_pause_row, _pause_str),
             # T wave: T Inversion and Tall T Wave episodes, system time, leads in mm
             ("T wave", format_t_wave_summary(summary.get('t_episodes'), multiline=True,
                                              info=summary.get('st_info'))),
@@ -537,13 +586,14 @@ class HolterExpertReviewPanel(QWidget):
         # The rows in groups, a plain section header over each (same rows,
         # same values, same order as before; no new colours)
         sections = (
-            ("BEATS", ("Total", "X Total")),
+            ("BEATS", ("Total", _ROW_ARTIFACT)),
             ("HEART RATE", ("AVG HR", "Max HR", "Min HR", "Sinus Max HR", "Sinus Min HR",
-                            "During of Tachy.", "During of Brady.")),
-            ("ECTOPY", ("V Total", "R-on-T PVC", "S Total")),
-            ("AF / AFL", ("AVG HR of Af/AF", "Duration of Af/AF")),
+                            _tachy_row, _brady_row)),
+            ("ECTOPY", ("V Total", "R-on-T PVC", "S Total", "Junctional premature")),
+            ("ESCAPE", ("Atrial escape", "Junctional escape", "Ventricular escape")),
+            ("AF / AFL", (_ROW_AF_HR, _ROW_AF_BURDEN)),
             ("PACING", ("Paced Beats", "Pacing AVG HR", "Pacing Max HR", "Pacing Min HR")),
-            ("RR / PAUSE", ("Longest RR", "RRI (\u22652.0s)")),
+            ("RR / PAUSE", ("Longest RR", _pause_row)),
             ("ST / T", ("T wave", "ST Elevation", "ST Depression")),
             ("QRS AXIS", ("QRS Axis", "Axis Deviation")),
         )
@@ -553,6 +603,12 @@ class HolterExpertReviewPanel(QWidget):
             if k in section_before:
                 table_rows.append((None, section_before[k]))
             table_rows.append((k, v))
+        # where a click on each row goes; a row whose list changed starts again at its first
+        targets = self._build_targets(summary, _stats, got, start_epoch)
+        self._target_pos = {k: p for k, p in self._target_pos.items()
+                            if targets.get(k) == self._targets.get(k)}
+        self._targets = targets
+        self._row_names = [k for k, _v in table_rows]
         self._overview.clearSpans()
         self._overview.setRowCount(len(table_rows))
         from PyQt5.QtGui import QFont as _QFont
@@ -578,7 +634,17 @@ class HolterExpertReviewPanel(QWidget):
             self._overview.setRowHeight(i, max(26, 18 * (str(v).count("\n") + 1) + 8))
             ki = QTableWidgetItem(k)
             vi = QTableWidgetItem(v)
-            vi.setToolTip(v)
+            n_targets = len(targets.get(k) or ())
+            # the pauses go longest first (_build_targets)
+            longest = k == _pause_row
+            click = ("" if not n_targets else
+                     "\n\nClick: show it in the 12 leads" if n_targets == 1 else
+                     f"\n\nClick: show the longest of {n_targets} in the 12 leads; click again for the next longest"
+                     if longest else
+                     f"\n\nClick: show the first of {n_targets} in the 12 leads; click again for the next")
+            vi.setToolTip(v + click)
+            if click:
+                ki.setToolTip(click.strip())
             vi.setFont(value_font)
             bg_col = QColor(UI_PANEL) if stripe % 2 == 0 else QColor(UI_PANEL_ALT)
             stripe += 1
@@ -592,38 +658,336 @@ class HolterExpertReviewPanel(QWidget):
                 # limb leads on one line, chest leads below; wrapped to the column
                 self._overview.resizeRowToContents(i)
                 self._overview.setRowHeight(i, max(self._overview.rowHeight(i), 24))
+        # the Name column's width, a value too long for the Value column on a
+        # second line (_fit_overview_rows)
+        QTimer.singleShot(0, self._fit_overview_rows)
 
-    def _fit_st_rows(self, *_args):
-        """Size the ST Elevation / ST Depression rows to their wrapped text.
+    def set_template_rows(self, rows: list):
+        """The Templates table: the TEMPLATE tab's cards as they are there
+        (holter_template.HolterBeatTemplatePanel.templates_changed) -- the
+        same template id, class and beat count, in the same order, with the
+        doctor's renames / class changes / merges / deletes. Those cards take
+        V / S from ectopic_beats_detector, AF / AFL / Unidentified from the
+        auto segments and N / Other / the rate cards from the recorded beats
+        (holter_template._build_template_rows). Until 2026-12-29 the table
+        added up the live 5 s chunks' own templates (template_summary): a
+        part of the beats only (2026-12-23_12-22-57: 387 of ~2261) and
+        their labels (all N there, with the detector's 85 V / 5 S / 6 P)."""
+        self._template_rows = list(rows or [])
+        self._template_table.setRowCount(len(self._template_rows))
+        for i, row in enumerate(self._template_rows):
+            vals = [str(row.get("template_id", "T?")), str(row.get("label", "N")),
+                    str(int(row.get("count", 0) or 0))]
+            for j, v in enumerate(vals):
+                item = QTableWidgetItem(v)
+                item.setForeground(QColor(UI_TEXT))
+                self._template_table.setItem(i, j, item)
+        self._template_fit.fit()
+
+    def _fit_overview_rows(self, *_args):
+        """Fit the table to its width (2026-12-29; was _fit_st_rows, the ST
+        rows only):
+          - the Name column: its widest name, but at most half the table --
+            in a narrow window (1024 px) a long name ("Junctional premature")
+            then goes on two lines and the values keep room; never narrower
+            than the longest single word of a name;
+          - every row sized to its wrapped text: the ST / T / axis rows
+            (several lines) and any value too long for the Value column on
+            one line, which goes on a second line instead of being cut
+            (before, "16 (longest 2.25s 12:42:45)" was cut at 1366 px and
+            most values at 1024 px). A row that fits keeps the standard 26 px.
+            The wrapped height is measured here, not by resizeRowToContents:
+            Qt's measure leaves out the stylesheet's cell padding
+            (_overview_table_style: 8 px left and right), so it counted fewer
+            lines than are drawn and cut the last line of a 3+ line value.
         Called after the rows are filled and whenever a column is resized
         (the Value column's width is only final once the table is laid out)."""
         table = self._overview
+        names = [table.item(r, 0).text() for r in range(table.rowCount())
+                 if table.item(r, 0) is not None and table.columnSpan(r, 0) == 1]
+        if names:
+            fm = table.fontMetrics()
+            full = table.sizeHintForColumn(0)          # the widest name, with the cell's padding
+            pad = max(0, full - max(fm.horizontalAdvance(n) for n in names))
+            word = max(fm.horizontalAdvance(w) for n in names for w in n.split()) + pad
+            width = min(full, max(word, table.viewport().width() // 2))
+            if width > 0 and table.columnWidth(0) != width:
+                table.setColumnWidth(0, width)         # its sectionResized calls this again
+        from PyQt5.QtGui import QFontMetrics
+        from PyQt5.QtWidgets import QStyle
+        # the width a cell's text wraps at: less the stylesheet's padding (8 px
+        # each side) and the item view's text margin
+        margin = table.style().pixelMetric(QStyle.PM_FocusFrameHMargin, None, table) + 1
+        cut = 2 * 8 + 2 * margin
         for r in range(table.rowCount()):
             name_item, value_item = table.item(r, 0), table.item(r, 1)
             if name_item is None or value_item is None:
-                continue
-            if name_item.text() in _MULTILINE_ROWS and "\n" in value_item.text():
-                table.resizeRowToContents(r)
-                table.setRowHeight(r, max(table.rowHeight(r), 24))
+                continue                        # a section header row (22 px)
+            need = 0
+            for c, item in ((0, name_item), (1, value_item)):
+                # its own font (the values'), else the table's -- the
+                # stylesheet's 11 px; item.font() would be the default font
+                font = item.data(Qt.FontRole)
+                box = QRect(0, 0, max(10, table.columnWidth(c) - cut), 100000)
+                fm = QFontMetrics(font if font is not None else table.font())
+                need = max(need, fm.boundingRect(box, Qt.TextWordWrap, item.text()).height() + 8)
+            multiline = name_item.text() in _MULTILINE_ROWS and "\n" in value_item.text()
+            table.setRowHeight(r, max(need, 24 if multiline else 26))
 
-    def set_replay_frame(self, data, beat_annotations=None, start_sec=0.0):
+    def set_replay_frame(self, data, beat_annotations=None, start_sec=None):
+        """The 12 leads from the replay frame `data` starting `start_sec` s
+        into the recording (holter_ui: the replay's real window start,
+        E99 (16)); the rhythm strip _RHYTHM_CONTEXT_SEC of Lead II around
+        it (_set_rhythm_context); the RR trend's line at its middle; the
+        frame's time in the header (_update_head). `start_sec` None (the
+        frame shown when a recording opens): drawn from 0, the trend line
+        left as it is. A frame elsewhere than the one a row / trend click
+        went to drops the click's text from the header."""
         if data is None or not isinstance(data, np.ndarray) or data.ndim != 2 or data.shape[1] == 0:
             return
         n = data.shape[1]
         x = np.arange(n, dtype=float) / 500.0
+        self._frame_len = n / 500.0
+        if start_sec is not None:
+            self._frame_center = float(start_sec) + n / 500.0 / 2.0
+            self._rr_trend_full.set_cursor(self._frame_center)
+            if self._jump_center is not None and abs(self._frame_center - self._jump_center) > 0.5:
+                self._jump_center = None
+                self._jump_text = None
+        start_sec = float(start_sec or 0.0)
+        self._frame_span = (start_sec, start_sec + n / 500.0)
         # Feed all 12 leads to the new lead-strip dict
         for i, lead in enumerate(self._lead_names_12):
             if i < data.shape[0]:
                 strip = self._expert_lead_strips.get(lead)
                 if strip:
                     strip.set_data(x, data[i].copy(), beat_annotations=beat_annotations, start_sec=start_sec)
-        # Rhythm strip: Lead II (index 1)
-        if data.shape[0] > 1:
-            self._mini.set_data(x, data[1].copy(), beat_annotations=beat_annotations, start_sec=start_sec)
-        elif data.shape[0] > 0:
-            self._mini.set_data(x, data[0].copy(), beat_annotations=beat_annotations, start_sec=start_sec)
+        # Rhythm strip: Lead II (index 1), 1 min around the frame; the frame
+        # itself as before when the recording file cannot be read
+        if not self._set_rhythm_context(*self._frame_span):
+            self._rhythm_span = None
+            self._mini.set_overview_box(None)
+            if data.shape[0] > 1:
+                self._mini.set_data(x, data[1].copy(), beat_annotations=beat_annotations, start_sec=start_sec)
+            elif data.shape[0] > 0:
+                self._mini.set_data(x, data[0].copy(), beat_annotations=beat_annotations, start_sec=start_sec)
+        self._update_head()
+
+    def _set_rhythm_context(self, s0, s1):
+        """The rhythm strip: _RHYTHM_CONTEXT_SEC of Lead II from the
+        recording file around the 12 leads' frame `s0`..`s1` (at the start /
+        end of the recording the minute stays inside it), the frame in a
+        dashed box -- a standard rhythm strip's context, as the report's
+        strips (2026-12-29, E99 (7); was the same 10 s as the Lead II row).
+        False when the file cannot be read."""
+        sd = getattr(self, '_session_dir', None)
+        path = os.path.join(sd, 'recording.ecgh') if sd else None
+        if not path or not os.path.exists(path):
+            return False
+        try:
+            rd = getattr(self, '_rhythm_reader', None)
+            if rd is None or getattr(self, '_rhythm_reader_path', None) != path or s1 > float(rd.duration_sec) + 0.5:
+                if rd is not None:
+                    try:
+                        rd.close()
+                    except Exception:
+                        pass
+                from ..file_format import ECGHFileReader
+                rd = self._rhythm_reader = ECGHFileReader(path)
+                self._rhythm_reader_path = path
+            dur = float(rd.duration_sec)
+            a0 = max(0.0, min((s0 + s1) / 2.0 - _RHYTHM_CONTEXT_SEC / 2.0, dur - _RHYTHM_CONTEXT_SEC))
+            block = rd.read_range(a0, min(dur, a0 + _RHYTHM_CONTEXT_SEC))
+        except Exception as e:
+            print(f"[Overview] rhythm strip context unavailable: {e}")
+            return False
+        if block is None or getattr(block, 'ndim', 0) != 2 or block.shape[1] < 2:
+            return False
+        lead = np.asarray(block[1] if block.shape[0] > 1 else block[0], dtype=float)
+        self._mini.set_overview_box((s0, s1))
+        self._mini.set_data(np.arange(lead.size, dtype=float) / 500.0, lead.copy(), beat_annotations=None, start_sec=a0)
+        self._rhythm_span = (a0, a0 + lead.size / 500.0)
+        return True
+
+    def _start_epoch(self):
+        """The recording's start (epoch s) for the system times, or None."""
+        sd = getattr(self, '_session_dir', None)
+        if getattr(self, '_start_epoch_of', (None, None))[0] != sd:
+            self._start_epoch_of = (sd, _recording_start_time(sd) if sd else None)
+        return self._start_epoch_of[1]
+
+    def _update_head(self):
+        """The 12-lead header: the frame's system time ("12-lead frame
+        12:35:04 - 12:35:14"), after a row / trend click what it shows first;
+        the rhythm strip's: its Lead II minute and the dashed box (2026-12-29,
+        E99 (7); was always "Current replay frame - rhythm strip: Lead II").
+        Each part's spaces are no-break spaces and its hyphens / dashes carry
+        a word joiner (Qt may break after one): a narrow card wraps the text
+        only at the " \u00b7 " between parts."""
+        start = self._start_epoch()
+        join = lambda *parts: "  \u00b7  ".join(
+            p.replace(" ", "\u00a0").replace("-", "-\u2060").replace("\u2013", "\u2013\u2060") for p in parts if p)
+        span = self._frame_span
+        frame = (f"12-lead frame {self._clock(span[0], start)} \u2013 {self._clock(span[1], start)}"
+                 if span else _HEAD_HINT)
+        self._head_hint.setText(join(self._jump_text, frame))
+        rs = self._rhythm_span
+        self._rhythm_hint.setText(
+            join(f"Lead II  {self._clock(rs[0], start)} \u2013 {self._clock(rs[1], start)}", "dashed box = 12-lead frame")
+            if rs else join("Lead II, the 12-lead frame"))
+
+    # -- the rows and the trend as a way into the ECG (2026-12-29, the user:
+    # "RR trend aur table rows clickable kr do", E99 items 4 / 6) -----------------
+    @staticmethod
+    def _clock(sec, start_epoch):
+        """System time HH:MM:SS of `sec` s into the recording; from the
+        start when the start time is not known."""
+        sec = float(sec)
+        try:
+            if start_epoch and float(start_epoch) > 1e9:
+                return datetime.fromtimestamp(float(start_epoch) + sec).strftime('%H:%M:%S')
+        except (TypeError, ValueError, OSError):
+            pass
+        s = int(max(sec, 0.0))
+        return f"{s // 3600:02d}:{(s % 3600) // 60:02d}:{s % 60:02d}"
+
+    @staticmethod
+    def _span_middle(a, b):
+        """The time of a stretch from `a` to `b` s that goes to the middle of
+        the 12 leads: _SPAN_VIEW_SEC s into it (a 10 s frame then starts at
+        `a`), its middle when shorter than twice that."""
+        return float(a) + min(_SPAN_VIEW_SEC, max(0.0, float(b) - float(a)) / 2.0)
+
+    @classmethod
+    def _build_targets(cls, summary, stats, got, start_epoch):
+        """{row name: [(time s, what it is)]}: where a click on the row takes
+        the replay -- the time goes to the middle of the 12 leads -- read
+        from the same data as the row's value (REPLAY's table rows and tiles
+        use it too, on the class, since 2026-12-30 -- HolterReplayPanel.
+        _refresh_targets):
+          - one moment (the row's own time): Max / Min HR and Sinus Max / Min
+            HR -- the middle of their HR_AVG_BEATS-beat stretch (the time in
+            the row is its first beat); Longest RR -- the middle of the R-R,
+            both beats in view;
+          - events (the row counts them), one per click in time order, after
+            the last the first again: the pauses (R-R >= 2.0 s, the middle of
+            each; longest first, report_generator.pauses_longest_first -- the
+            first is the one the row names), the AF / AFL episodes
+            (recording_stats), the paced beats
+            (lorenz_beats.saved_beat_classes -- the class Paced Beats counts;
+            paced beats next to each other are one event), the R-on-T PVCs,
+            the T wave / ST Elevation / ST Depression episodes and the axis
+            deviation events; a stretch shows its start (_span_middle).
+        Rows with no moment have none: Total, AVG HR, AF / AFL average HR,
+        the pacing rates, QRS Axis; nor have Artifact beats, Tachycardia /
+        Bradycardia time, V Total and S Total (the user, 2026-12-29: "inko non
+        clickable bna do"), nor the junctional premature / escape counts (as
+        V / S Total);
+        nor has any row while the recording is not analysed (no report
+        numbers), except the ST / T / axis rows."""
+        out = {}
+        clock = lambda t: cls._clock(t, start_epoch)
+        span = cls._span_middle
+        dur = lambda sec: f"{int(sec) // 3600:02d}:{(int(sec) % 3600) // 60:02d}:{int(sec) % 60:02d}"
+        if stats:
+            from ..report_generator import HR_AVG_BEATS
+            half = (HR_AVG_BEATS - 1) / 2.0           # RRs from a stretch's first beat to its middle
+            hr = stats.get('hr')
+            if hr:
+                out['Max HR'] = [(hr['max_t'] + half * 60.0 / hr['max'],
+                                  f"Max HR {hr['max']:.0f} bpm \u00b7 {clock(hr['max_t'])}")]
+                out['Min HR'] = [(hr['min_t'] + half * 60.0 / hr['min'],
+                                  f"Min HR {hr['min']:.0f} bpm \u00b7 {clock(hr['min_t'])}")]
+            for name, point in (('Sinus Max HR', stats.get('sinus_max')), ('Sinus Min HR', stats.get('sinus_min'))):
+                if point:
+                    out[name] = [(point[1] + half * 60.0 / point[0],
+                                  f"{name} {point[0]:.0f} bpm \u00b7 {clock(point[1])}")]
+            if stats.get('longest_rr_ms'):
+                rr = float(stats['longest_rr_ms']) / 1000.0
+                out['Longest RR'] = [(float(stats['longest_rr_t']) + rr / 2.0,
+                                      f"Longest RR {rr:.2f} s \u00b7 {clock(stats['longest_rr_t'])}")]
+            from ..report_generator import limit_row_names, pauses_longest_first
+            out[limit_row_names()[2]] = [(float(s) + float(rr) / 2.0, f"Pause {float(rr):.2f} s \u00b7 {clock(s)}")
+                                         for s, rr in pauses_longest_first(stats.get('pauses') or [])]
+            out[_ROW_AF_BURDEN] = [(span(a, b), f"{lbl or 'AF / AFL'} {dur(b - a)} \u00b7 {clock(a)}")
+                                        for a, b, lbl in ((stats.get('af') or {}).get('spans') or [])]
+            if got is not None:
+                beats, classes = got
+                times = [float(b.get('timestamp', 0.0) or 0.0) for b in beats]
+                events, run = [], []
+                for t, c in zip(times, classes):
+                    if c == 'P':
+                        run.append(t)
+                    elif run:
+                        events.append(run)
+                        run = []
+                if run:
+                    events.append(run)
+                out['Paced Beats'] = [(r[0], f"Paced beat \u00b7 {clock(r[0])}") if len(r) == 1 else
+                                      (span(r[0], r[-1]), f"Paced beat \u00d7 {len(r)} in a row \u00b7 {clock(r[0])}")
+                                      for r in events]
+                out['R-on-T PVC'] = [(t, f"R-on-T PVC \u00b7 {clock(t)}")
+                                     for t, b in zip(times, beats) if b.get('r_on_t')]
+        episodes = summary.get('t_episodes') or []
+        out['T wave'] = [(span(e['start_sec'], e['end_sec']),
+                          f"{e.get('label')} {dur(float(e['end_sec']) - float(e['start_sec']))} \u00b7 {clock(e['start_sec'])}")
+                         for e in sorted(episodes, key=lambda e: float(e['start_sec']))
+                         if e.get('label') in (T_INVERSION, TALL_T)]
+        for name in (ST_ELEVATION, ST_DEPRESSION):
+            out[name] = [(span(e['start_sec'], e['end_sec']),
+                          f"{name} {dur(float(e['end_sec']) - float(e['start_sec']))} \u00b7 {clock(e['start_sec'])}")
+                         for e in sorted(summary.get('st_episodes') or [], key=lambda e: float(e['start_sec']))
+                         if e.get('label') == name]
+        axis = summary.get('qrs_axis') or {}
+        out['Axis Deviation'] = [(span(e['start_sec'], e['end_sec']),
+                                  f"{e.get('label', 'Axis deviation')} {dur(float(e['end_sec']) - float(e['start_sec']))} "
+                                  f"\u00b7 {clock(e['start_sec'])}")
+                                 for e in sorted(axis.get('events') or [], key=lambda e: float(e['start_sec']))]
+        return {k: v for k, v in out.items() if v}
+
+    def _go_to(self, t, text):
+        """The replay to `t` s in the middle of the 12 leads -- the seek
+        goes half a frame before it, the replay's window starts at the
+        position (E99 (16): it went to `t` itself, which put `t` at the left
+        edge) -- the RR trend's line there, `text` first in the 12-lead
+        header until the frame moves."""
+        self._jump_center = self._jump_text = None
+        self.seek_requested.emit(max(0.0, float(t) - self._frame_len / 2.0))
+        # the frame the seek just drew (set_replay_frame) -- near the start /
+        # end of the recording the replay may put it off `t`
+        self._jump_center = self._frame_center if self._frame_center is not None else float(t)
+        self._jump_text = text
+        self._rr_trend_full.set_cursor(self._jump_center)
+        self._update_head()
+
+    def _on_overview_clicked(self, row, _col):
+        """A row clicked: its moment, or its next event (_build_targets)."""
+        name = self._row_names[row] if 0 <= row < len(self._row_names) else None
+        targets = self._targets.get(name) if name else None
+        if not targets:
+            return
+        k = (self._target_pos.get(name, -1) + 1) % len(targets)
+        self._target_pos[name] = k
+        t, text = targets[k]
+        self._go_to(t, text if len(targets) == 1 else f"{text}  ({k + 1} / {len(targets)})")
+
+    def _on_overview_hover(self, row, _col):
+        """The hand cursor over a row a click does something on."""
+        name = self._row_names[row] if 0 <= row < len(self._row_names) else None
+        self._overview.viewport().setCursor(Qt.PointingHandCursor if name and self._targets.get(name)
+                                            else Qt.ArrowCursor)
+
+    def _on_trend_time_clicked(self, t):
+        """The RR trend clicked at `t` s (holter_lorenz.RRTrendCanvas.time_clicked)."""
+        start = _recording_start_time(getattr(self, '_session_dir', None)) if getattr(self, '_session_dir', None) else None
+        self._go_to(t, f"RR trend \u00b7 {self._clock(t, start)}")
 
     def _on_template_clicked(self, row, _col):
+        """A row clicked: the replay goes to its card's beat (the beat the
+        TEMPLATE tab shows on its 12 leads), in the middle of the frame (the
+        seek half a frame before it, as _go_to; it went to the beat itself,
+        the left edge)."""
         if 0 <= row < len(self._template_rows):
-            self.seek_requested.emit(float(self._template_rows[row].get("first", 0.0)))
+            t = float(self._template_rows[row].get("first_timestamp", 0.0) or 0.0)
+            self.seek_requested.emit(max(0.0, t - self._frame_len / 2.0))
 

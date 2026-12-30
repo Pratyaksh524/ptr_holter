@@ -2013,7 +2013,11 @@ class _HrTrendPage(QWidget):
         self._canvas = RRTrendCanvas(title='Heart Rate Trend (full recording)')
         self._canvas.set_mode('HR')
         ll.addWidget(self._canvas)
-        lane_note = QLabel('Event lanes: AFib / Flutter, Other SVT, Pause, AV Block and VT are derived from the 12-lead rhythm segments.')
+        # the events (hr_trend.calculate_hr_trend): the lanes' rhythm
+        # segments and page 1's pauses (2026-12-28, E98)
+        lane_note = QLabel('Event lanes: AFib / Flutter, Other SVT, AV Block, VT and VFib are derived from the 12-lead rhythm '
+                           'segments; Pause lists every RR of 2.0 s or more, as counted on report page 1. Bradycardia / '
+                           'Tachycardia: runs of 5 beats or more under 60 / over 100 bpm, as report page 1.')
         lane_note.setWordWrap(True)
         lane_note.setStyleSheet(f'color:{UI_MUTED};font-size:10px;background:transparent;border:none;')
         ll.addWidget(lane_note)
@@ -2063,10 +2067,14 @@ class _HrTrendPage(QWidget):
         self._brady.setText(f"Bradycardia\n{r['brady_count']} ({r['brady_percent']:.2f}%)")
         self._tachy.setText(f"Tachycardia\n{r['tachy_count']} ({r['tachy_percent']:.2f}%)")
         self._status.setText('Heart-rate values use readable RR intervals; rhythm events use the analysed 12-lead rhythm classification.')
+        # every event with its time; the day too ("D2 12:43:00") on a
+        # recording longer than hr_trend.MULTI_DAY_SEC, as the report
+        # (2026-12-29, E98)
+        from ..hr_trend import clock_text
+        clock = lambda sec: clock_text(r['start_epoch'], sec, r.get('multi_day', False))
         for row, event in enumerate(r['events']):
             self._table.insertRow(row)
-            values = (event['lane'], _format_system_time(self._session_dir, event['start']),
-                      _format_system_time(self._session_dir, event['end']), event['label'])
+            values = (event['lane'], clock(event['start']), clock(event['end']), event['label'])
             for col, value in enumerate(values):
                 self._table.setItem(row, col, QTableWidgetItem(value))
 

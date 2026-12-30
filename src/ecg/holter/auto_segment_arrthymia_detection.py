@@ -9899,14 +9899,6 @@ def apply_auto_segments_to_engine(
     # then rendered as a 15s Bradycardia segment over plain sinus rhythm.
     # Entries for any label this detector doesn't itself classify are left
     # alone.
-    #
-    # Matched as substrings, the same way Full Disclosure's segment overlay
-    # maps labels to regions: a stored "Ventricular Tachycardia" is drawn as
-    # Ventricular Fibrillation and "Bradycardia (non-sinus)" as Sinus
-    # Bradycardia there. A stored 600.0-605.0s "Ventricular Tachycardia"
-    # merged into a detected VFib starting at 600.23s, so the overlay showed
-    # VFib starting at 12:31:19 while the rhythm label (detector only)
-    # showed 12:31:20.
     _owned_substrings = (
         'fibrillation', 'vfib', 'afib', 'flutter',
         'ventricular tachycardia', 'vtach',

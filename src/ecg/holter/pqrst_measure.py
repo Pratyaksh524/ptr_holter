@@ -1,5 +1,9 @@
 """P / QRS / T measurement of recorded beats, beat by beat, for display
-(Full Disclosure top bar, report). Not used by arrhythmia detection.
+(Full Disclosure top bar, report). Parts of it are used by arrhythmia
+detection too: the auto detector (choose_p, frame_status, ...), the ectopic
+beat detector's QRS width (_global_qrs) and the escape step
+(escape_detection, which also reads the junctional fields of
+_junctional_fields).
 
 Measured against the Fluke ProSim 8 reference table
 (ecg.metrics.reference_intervals) on the "Test_case TT" recording
@@ -205,8 +209,13 @@ def _beat_samples(data: np.ndarray, lead_names: Sequence[str], fs: float) -> Lis
     return beats
 
 
-def _global_qrs(leads: np.ndarray, qrs_idx: Sequence[int], r: int, fs: float):
-    """(onset, offset) sample indices of one beat's global QRS, or None."""
+def _global_qrs(leads: np.ndarray, qrs_idx: Sequence[int], r: int, fs: float,
+                quiet_before: Optional[int] = None):
+    """(onset, offset) sample indices of one beat's global QRS, or None.
+    ``quiet_before`` (a sample; only _junctional_fields passes it): the
+    combined slope before it, up to its peak, counts as quiet in the onset
+    search -- a P wave that ends there is kept out of the QRS. The peak,
+    the threshold and the offset are the same with or without it."""
     w_lo, w_hi = r - int(0.15 * fs), r + int(0.20 * fs)
     if w_lo < 0 or w_hi > leads.shape[1] or len(qrs_idx) < 3:
         return None
@@ -219,6 +228,8 @@ def _global_qrs(leads: np.ndarray, qrs_idx: Sequence[int], r: int, fs: float):
         size = float(np.ptp(x[p_lo:p_hi])) or 1.0
         velocity += np.abs(np.gradient(x)) / size
     peak = p_lo + int(np.argmax(velocity[p_lo:p_hi]))
+    if quiet_before is not None:
+        velocity[:max(0, min(quiet_before - w_lo, peak))] = 0.0
     quiet = max(1, int(0.016 * fs))
 
     def edge(threshold, step):
@@ -453,11 +464,154 @@ def choose_p(lead_ii: np.ndarray, anchor: int, fs: float, prev_rr: Optional[floa
     return m
 
 
-def measure_beats(reader, start_sec: float, end_sec: float) -> List[Dict[str, Any]]:
+# measure_beats(..., junctional=True): the P and QRS of the junctional
+# premature check (escape_detection) alone, as a 12-lead ECG reads them
+# (2026-12-28, E93; the user: "P baseline aur QRS onset fix se / issi logic
+# k liye krna bss"). The other fields of a row are the same with or without
+# it. Seen on 2026-12-23_16-26-39_Unknown (14 premature beats, PR 78-80 ms,
+# P -150 / -260 / -205 in II / III / aVF against the TP segment): the PR
+# segment the P polarity is read against lay on the inverted P itself (P
+# minus it -0.2 .. -9.7, and +0.1 / +0.1 / +0.3 = "upright" at 16:26:48.837),
+# and the P's terminal limb started the global QRS at -70 .. -74 ms instead
+# of ~-44 (the sinus beats'), QRS 116-120 ms.
+# On human 12-lead data (INCART) the TP reading alone, ">= 2 of II / III /
+# aVF negative", made 8 sinus beats / PACs retrograde: a lead with a P at
+# noise level voted (I01 223.6 s: II +13, III -15, aVF -1, the TP window's
+# own spread 4-7), lead II upright was outvoted (I08 1255.9 s: II +48, III
+# -74 on a window sloping 48), and a TP window on a noisy / sloping
+# baseline (I20 1374.6 s: lead II's spread 31 against a P of 47). So (the
+# user, 2026-12-28: "haa teeno sudhaar jodo"): lead II must be inverted and
+# III / aVF with it; a lead reads the P only when the P stands clear of its
+# TP window (JUNCTIONAL_P_OVER_NOISE, JUNCTIONAL_P_MIN); and where lead II's
+# TP window is not flat (JUNCTIONAL_TP_FLAT) the old PR-segment reading
+# stays. The 16-26-39 premature beats: P 13-19x the window's spread, the
+# window 0.5-3% of the QRS.
+JUNCTIONAL_TP_MS = 20.0       # P baseline: the TP segment, the 20 ms before the P onset
+JUNCTIONAL_TP_FLAT = 0.05     # the TP window is flat when its spread is <= 5% of that lead's QRS (r -/+ 80 ms)
+JUNCTIONAL_P_OVER_NOISE = 4.0 # a lead reads the P when it is >= 4x the window's spread ...
+JUNCTIONAL_P_MIN = 0.05       # ... and >= 5% of that lead's QRS
+JUNCTIONAL_IN_P = 0.5         # QRS onset inside the P: >= half the P's height still there (0.70-0.80 seen)
+JUNCTIONAL_P_BACK = 0.25      # the P has ended once it is back within a quarter of its height ...
+JUNCTIONAL_BACK_MS = 8.0      # ... and stays there 8 ms (16-20 ms seen before the QRS)
+RETROGRADE_PR_MS = 120.0      # a retrograde P's PR is under 120 ms (as p_retrograde)
+
+
+def _junctional_fields(leads: np.ndarray, t_leads: np.ndarray, lead_names: Sequence[str],
+                       beats: Sequence[int], k: int, qrs_idx: Sequence[int], t_idx: Sequence[int],
+                       bounds, m: Optional[Dict[str, Any]], p_present: bool, pr_ms: Optional[float],
+                       fs: float) -> Dict[str, Any]:
+    """measure_beats' junctional fields of beat ``k`` (see JUNCTIONAL_TP_MS):
+
+      'p_polarity_tp': the P peak against the TP segment before the P (the
+          median of the JUNCTIONAL_TP_MS before choose_p's P onset), the
+          reference a 12-lead ECG reads P amplitude from, instead of the PR
+          segment (20-4 ms before the QRS onset) p_polarity uses. A lead
+          reads the P only where its TP window is flat (spread <=
+          JUNCTIONAL_TP_FLAT of its QRS) and the P is >=
+          JUNCTIONAL_P_OVER_NOISE x that spread and >= JUNCTIONAL_P_MIN of
+          its QRS. 'inverted': lead II reads it negative and III / aVF too
+          (every one of them that reads it, at least one); 'upright': lead
+          II reads it positive; None otherwise.
+      'p_retrograde_tp': True when inverted that way with PR <
+          RETROGRADE_PR_MS; False when not -- also where lead II's P is too
+          small to read (no inverted P to see); None where that baseline
+          can't be read: no P, fewer than 2 of II / III / aVF, the window
+          starts before the previous beat's T end (it would sit on the T
+          wave; that T end measured here as measure_beats measures QT), or
+          lead II's window is not flat (a noisy / sloping baseline).
+          The QRS onset below is looked at only where it is True (the
+          check needs it only then; it reads that TP baseline too).
+      'qrs_onset_in_p': the global QRS onset lay inside that P -- the QRS
+          leads still >= JUNCTIONAL_IN_P of the P's height away from their
+          TP levels there (summed over the leads) -- and was moved out.
+      'qrs_ms_junctional': the global QRS with the P's span counted quiet
+          (_global_qrs quiet_before) up to where the P has ended: back within
+          JUNCTIONAL_P_BACK of its height for JUNCTIONAL_BACK_MS. Where the
+          P never comes back before the R (it runs into the QRS) nothing is
+          moved. Otherwise, and where the onset was not inside the P, it is
+          qrs_ms."""
+    out = {'p_polarity_tp': None, 'p_retrograde_tp': None, 'qrs_onset_in_p': False,
+           'qrs_ms_junctional': None if bounds is None else (bounds[1] - bounds[0]) * 1000.0 / fs}
+    inferior = [lead_names.index(n) for n in ('II', 'III', 'aVF')
+                if n in lead_names and lead_names.index(n) < leads.shape[0]]
+    if not p_present or not m or m.get('p_onset') is None or m.get('p_peak') is None or len(inferior) < 2:
+        return out
+    r = beats[k]
+    po, pp = int(m['p_onset']), int(m['p_peak'])
+    lo = po - int(JUNCTIONAL_TP_MS / 1000.0 * fs)
+    if lo < 0 or not (po < pp < leads.shape[1]):
+        return out
+    if k > 0:
+        rp = beats[k - 1]
+        rr_p = (rp - beats[k - 2]) * 1000.0 / fs if k > 1 else None
+        b_prev = _global_qrs(leads, _quiet_qrs_leads(leads, qrs_idx, rp, rr_p, fs), rp, fs)
+        if b_prev is not None:
+            ends = [e for e in (_t_end(t_leads[i], b_prev[0], b_prev[1], rp, (r - rp) * 1000.0 / fs, fs)
+                                for i in t_idx) if e is not None]
+            if ends and lo < max(ends):
+                return out
+
+    half = int(0.08 * fs)
+    read = {}      # lead -> (TP window flat, the P's height where the lead reads it else None)
+    for i in inferior:
+        x = leads[i]
+        spread = float(np.ptp(x[lo:po]))
+        size = float(np.ptp(x[max(0, r - half):r + half]))
+        a = float(x[pp]) - float(np.median(x[lo:po]))
+        flat = spread <= JUNCTIONAL_TP_FLAT * size
+        clear = abs(a) >= JUNCTIONAL_P_OVER_NOISE * spread and abs(a) >= JUNCTIONAL_P_MIN * size
+        read[lead_names[i]] = (flat, a if flat and clear else None)
+    flat_ii, a_ii = read.get('II', (False, None))
+    if not flat_ii:
+        return out
+    if a_ii is None:
+        out['p_retrograde_tp'] = False
+        return out
+    others = [read[n][1] for n in ('III', 'aVF') if n in read and read[n][1] is not None]
+    if a_ii < 0.0 and others and all(a < 0.0 for a in others):
+        out['p_polarity_tp'] = 'inverted'
+    elif a_ii > 0.0:
+        out['p_polarity_tp'] = 'upright'
+    out['p_retrograde_tp'] = bool(out['p_polarity_tp'] == 'inverted'
+                                  and pr_ms is not None and pr_ms < RETROGRADE_PR_MS)
+    if not out['p_retrograde_tp']:
+        return out
+
+    if bounds is None:
+        return out
+    prev_rr = (r - beats[k - 1]) * 1000.0 / fs if k > 0 else None
+    quiet = _quiet_qrs_leads(leads, qrs_idx, r, prev_rr, fs)
+    base = [float(np.median(leads[i, lo:po])) for i in quiet]
+    height = sum(abs(float(leads[i, pp]) - b) for i, b in zip(quiet, base))
+    if height <= 1e-9:
+        return out
+
+    def left(s):   # how much of the P is still there at sample s (1 at its peak, 0 at the TP level)
+        return sum(abs(float(leads[i, s]) - b) for i, b in zip(quiet, base)) / height
+
+    on = int(bounds[0])
+    if not (po < on < r) or left(on) < JUNCTIONAL_IN_P:
+        return out
+    hold = max(1, int(round(JUNCTIONAL_BACK_MS / 1000.0 * fs)))
+    back = next((s for s in range(max(on, pp) + 1, r - hold)
+                 if all(left(x) <= JUNCTIONAL_P_BACK for x in range(s, s + hold + 1))), None)
+    if back is None:
+        return out
+    moved = _global_qrs(leads, quiet, r, fs, quiet_before=back)
+    if moved is not None and moved[0] > on:
+        out['qrs_onset_in_p'] = True
+        out['qrs_ms_junctional'] = (moved[1] - moved[0]) * 1000.0 / fs
+    return out
+
+
+def measure_beats(reader, start_sec: float, end_sec: float,
+                  junctional: bool = False) -> List[Dict[str, Any]]:
     """Every beat whose time falls in [start_sec, end_sec), measured as in the
     module docstring. Each beat: 't' (s), 'rr_ms' (from the previous beat,
     or None), 'pr_ms', 'qrs_ms', 'qt_ms' (None where not measurable),
-    'p_present'."""
+    'p_present'. ``junctional``: also the junctional premature check's own
+    'p_polarity_tp', 'p_retrograde_tp', 'qrs_onset_in_p' and
+    'qrs_ms_junctional' (_junctional_fields); the other fields are the same."""
     from ecg.arrhythmia_detector import measure_beat
     from ecg.enhanced_filter import make_notch
     from ecg.ecg_filters import apply_dft_filter
@@ -525,7 +679,13 @@ def measure_beats(reader, start_sec: float, end_sec: float) -> List[Dict[str, An
             continue
         prev_rr = (r - beats[k - 1]) * 1000.0 / fs if k > 0 else None
         next_rr = (beats[k + 1] - r) * 1000.0 / fs if k + 1 < len(beats) else None
-        beat = {'t': t, 'rr_ms': prev_rr, 'pr_ms': None, 'qrs_ms': None, 'qt_ms': None, 'p_present': False}
+        beat = {
+            't': t, 'rr_ms': prev_rr, 'pr_ms': None, 'qrs_ms': None,
+            'qt_ms': None, 'p_present': False,
+            'p_polarity': None, 'p_inverted_inferior_leads': 0,
+            'p_retrograde': False,
+            'p_morphology': None,
+        }
         m = None
         bounds = _global_qrs(leads, _quiet_qrs_leads(leads, qrs_idx, r, prev_rr, fs), r, fs)
 
@@ -554,12 +714,42 @@ def measure_beats(reader, start_sec: float, end_sec: float) -> List[Dict[str, An
         if bounds is not None:
             onset, offset = bounds
             beat['qrs_ms'] = (offset - onset) * 1000.0 / fs
+            if beat['p_present'] and m and m.get('p_peak') is not None:
+                p_idx = int(m['p_peak'])
+                base_lo = max(0, onset - int(0.020 * fs))
+                base_hi = max(base_lo + 1, onset - int(0.004 * fs))
+                if base_hi <= data.shape[1] and base_hi > base_lo:
+                    deltas = []
+                    for lead_name in ('II', 'III', 'aVF'):
+                        if lead_name not in lead_names or not (0 <= p_idx < leads.shape[1]):
+                            continue
+                        li = lead_names.index(lead_name)
+                        baseline = float(np.median(leads[li, base_lo:base_hi]))
+                        deltas.append(float(leads[li, p_idx]) - baseline)
+                    negative = sum(delta < 0.0 for delta in deltas)
+                    positive = sum(delta > 0.0 for delta in deltas)
+                    all_deltas = []
+                    for li in range(leads.shape[0]):
+                        baseline = float(np.median(leads[li, base_lo:base_hi]))
+                        all_deltas.append(float(leads[li, p_idx]) - baseline)
+                    scale = max((abs(v) for v in all_deltas), default=0.0)
+                    if scale > 1e-9:
+                        beat['p_morphology'] = [round(v / scale, 4) for v in all_deltas]
+                    beat['p_inverted_inferior_leads'] = int(negative)
+                    if negative >= 2:
+                        beat['p_polarity'] = 'inverted'
+                        beat['p_retrograde'] = bool(beat.get('pr_ms') is not None and beat['pr_ms'] < 120.0)
+                    elif positive >= 2:
+                        beat['p_polarity'] = 'upright'
             if next_rr is not None:
                 ends = [e for e in (_t_end(t_leads[i], onset, offset, r, next_rr, fs) for i in t_idx) if e is not None]
                 if ends:
                     beat['qt_ms'] = (max(ends) - onset) * 1000.0 / fs
         prev_t_end = (bounds[0] + int(round(beat['qt_ms'] * fs / 1000.0))) if (
             bounds is not None and beat['qt_ms'] is not None) else None
+        if junctional:
+            beat.update(_junctional_fields(leads, t_leads, lead_names, beats, k, qrs_idx, t_idx, bounds, m,
+                                           beat['p_present'], beat['pr_ms'], fs))
         out.append(beat)
     return out
 
