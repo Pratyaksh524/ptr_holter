@@ -111,9 +111,14 @@ class RRTrendCanvas(HolterRRTrendCanvas):
     a longer recording up to its last hour. Clock labels every 4 h, D2 / D3
     at midnight; hours from the start without a start time. The parent's
     plot area; _nearest_index / clicked give the nearest minute, time_of
-    its time; time_clicked the clicked time itself (OVERVIEW, 2026-12-29).
-    set_cursor: the replay position as a line (the ST tab and OVERVIEW; the
-    other tabs set none)."""
+    its time; time_clicked the clicked time itself (OVERVIEW and REPLAY,
+    2026-12-29). set_cursor: the replay position as a line (the ST tab,
+    OVERVIEW and REPLAY; the other tabs set none). set_hover_readout: the
+    minute under the mouse -- a line there and, at the top right, its clock
+    time and mean heart rate / R-R with the shortest - longest (OVERVIEW and
+    REPLAY). Below _COMPACT_H px high (REPLAY and LORENZ on short screens)
+    the title row and the hour labels take less height, so the plot keeps
+    more of it."""
 
     # a left click inside the recording's part of the axis: that time, s
     # from the start (no minute snapping; outside the recording: nothing)
@@ -125,6 +130,7 @@ class RRTrendCanvas(HolterRRTrendCanvas):
     _MIN_RR_MS = 200.0                  # live chunks: shorter is not a heartbeat (300 bpm)
     _MIN_COVER = 0.5                    # of a minute (inside the recording) its R-Rs must cover
     _AXIS_HOURS = 48
+    _COMPACT_H = 90                     # below this height: a thinner title row and hour-label row
 
     def __init__(self, parent=None, title: str = ""):
         super().__init__(parent, title=title)
@@ -132,6 +138,8 @@ class RRTrendCanvas(HolterRRTrendCanvas):
         self._t_end = 0.0               # the last beat's time, s from the start
         self._minutes = None            # numpy arrays 't', 'mean', 'lo', 'hi', 'run' of the minutes that count
         self._cursor = None             # the replay position, s from the start (set_cursor)
+        self._hover_on = False          # set_hover_readout
+        self._hover = None              # the time under the mouse, s from the start
 
     # -- data ---------------------------------------------------------------
     def set_beats(self, beats, classes, start_epoch=None):
@@ -204,7 +212,12 @@ class RRTrendCanvas(HolterRRTrendCanvas):
         return off, length
 
     def _plot_rect(self) -> QRectF:
-        return QRectF(self.rect().adjusted(46, 22, -14, -20))     # the parent's plot area
+        """The parent's plot area; on a canvas under _COMPACT_H px 6 px less
+        above (title row) and 4 less below (hour labels): at 72 px the plot
+        is 40 px high, not 30."""
+        if self.height() < self._COMPACT_H:
+            return QRectF(self.rect().adjusted(46, 16, -14, -16))
+        return QRectF(self.rect().adjusted(46, 22, -14, -20))
 
     def _nearest_index(self, x_pos: int):
         """The minute nearest to `x_pos` (the parent's mousePressEvent / clicked)."""
@@ -239,11 +252,89 @@ class RRTrendCanvas(HolterRRTrendCanvas):
         return float(m['t'][int(index)])
 
     def set_cursor(self, t):
-        """The replay position (s from the start) as a line; None: none."""
+        """The replay position (s from the start) as a line; None: none.
+        Repainted only when the line moves a pixel (REPLAY sets it on every
+        frame while playing, 25 a second)."""
         t = None if t is None else float(t)
-        if t != self._cursor:
-            self._cursor = t
+        if t == self._cursor:
+            return
+        old, self._cursor = self._cursor, t
+        if old is None or t is None:
             self.update()
+            return
+        rect = self._plot_rect()
+        a0, length = self._axis()
+        px = lambda s: int((s - a0) / length * rect.width())
+        if px(old) != px(t):
+            self.update()
+
+    # -- the minute under the mouse (set_hover_readout) ----------------------
+    def set_hover_readout(self, on=True):
+        """While the mouse is over the plot: a dashed line there and, at the
+        top right in place of the "1 min mean" note, the nearest minute's
+        clock time and mean heart rate (HR mode) or R-R, its shortest -
+        longest in brackets -- a Holter trend's cursor readout (OVERVIEW,
+        REPLAY; 2026-12-29)."""
+        self._hover_on = bool(on)
+        self.setMouseTracking(True)
+        if not self._hover_on:
+            self._set_hover(None)
+
+    def _set_hover(self, t):
+        if t != self._hover:
+            self._hover = t
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        if self._hover_on:
+            rect = self._plot_rect()
+            x = float(event.pos().x())
+            t = None
+            if rect.width() > 0 and rect.left() <= x <= rect.right():
+                a0, length = self._axis()
+                t = a0 + (x - rect.left()) / rect.width() * length
+                if not 0.0 <= t <= self._t_end:
+                    t = None
+            self._set_hover(t)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._set_hover(None)
+        super().leaveEvent(event)
+
+    def _hover_minute(self):
+        """The index of the minute nearest the mouse, when it is within 3 px
+        (at least 1 min) of it; else None."""
+        m = self._minutes
+        if m is None or self._hover is None:
+            return None
+        a0, length = self._axis()
+        tol = max(60.0, 3.0 * length / max(1.0, self._plot_rect().width()))
+        i = int(np.argmin(np.abs(m['t'] - self._hover)))
+        return i if abs(float(m['t'][i]) - self._hover) <= tol else None
+
+    def _clock_text(self, t):
+        """`t` s from the start as the clock HH:MM ("D2 08:15" past the first
+        day); "+1h 05m" when the start time is not known."""
+        if self._t0 is None:
+            return f"+{int(t // 3600)}h {int(t % 3600 // 60):02d}m"
+        when = datetime.fromtimestamp(self._t0 + t)
+        day = (when.date() - datetime.fromtimestamp(self._t0).date()).days
+        return (f"D{day + 1} " if day > 0 else "") + when.strftime('%H:%M')
+
+    def _hover_text(self, hr):
+        """The readout for the minute under the mouse ('' when none)."""
+        if self._hover is None:
+            return ""
+        i = self._hover_minute()
+        if i is None:
+            return f"{self._clock_text(self._hover)}  \u00B7  no data"
+        m = self._minutes
+        mean, lo, hi = float(m['mean'][i]), float(m['lo'][i]), float(m['hi'][i])
+        when = self._clock_text(float(m['t'][i]))
+        if hr:
+            return f"{when}  \u00B7  {60000.0 / mean:.0f} bpm  ({60000.0 / hi:.0f}\u2013{60000.0 / lo:.0f})"
+        return f"{when}  \u00B7  {mean:.0f} ms  ({lo:.0f}\u2013{hi:.0f})"
 
     # -- painting -----------------------------------------------------------
     def paintEvent(self, event):
@@ -257,21 +348,31 @@ class RRTrendCanvas(HolterRRTrendCanvas):
             title = title.replace("Heart Rate", "RR Interval")
         elif hr and "RR Interval" in title:
             title = title.replace("RR Interval", "Heart Rate")
+        compact = self.height() < self._COMPACT_H
+        top_y = 11 if compact else 13           # the title row's baseline
         p.setPen(QColor("#FFFFFF"))
-        p.setFont(QFont("Segoe UI", 9, QFont.Bold))
-        p.drawText(12, 13, title)
+        p.setFont(QFont("Segoe UI", 8 if compact else 9, QFont.Bold))
+        p.drawText(12, top_y, title)
         p.setFont(QFont("Segoe UI", 8))
         fm = p.fontMetrics()
         label = QColor("#B0BEC5")
         grid = QPen(QColor(255, 255, 255, 18), 1)
-        note = "1 min mean  \u00B7  band: min \u2013 max"
-        p.setPen(label)
-        p.drawText(int(rect.right() - fm.horizontalAdvance(note)), 13, note)
+        # the minute under the mouse in place of the note (set_hover_readout)
+        readout = self._hover_text(hr) if self._hover_on else ""
+        note = readout or "1 min mean  \u00B7  band: min \u2013 max"
+        p.setPen(QColor("#FFFFFF") if readout else label)
+        p.drawText(int(rect.right() - fm.horizontalAdvance(note)), top_y, note)
         p.setPen(QPen(QColor("#243242"), 1))
         p.drawRect(rect)
-        # y: R-R 0 - 3000 ms (a line every 1000) or heart rate 0 - 300 bpm (every 75)
+        # y: R-R 0 - 3000 ms (a line every 1000) or heart rate 0 - 300 bpm (every
+        # 75); on a short canvas three lines (0 / 1500 / 3000, 0 / 150 / 300):
+        # four or five labels in a 32-40 px plot ran into each other
         y_max = 300.0 if hr else 3000.0
-        for val in ((0.0, 75.0, 150.0, 225.0, 300.0) if hr else (0.0, 1000.0, 2000.0, 3000.0)):
+        if compact:
+            y_vals = (0.0, 150.0, 300.0) if hr else (0.0, 1500.0, 3000.0)
+        else:
+            y_vals = (0.0, 75.0, 150.0, 225.0, 300.0) if hr else (0.0, 1000.0, 2000.0, 3000.0)
+        for val in y_vals:
             y = rect.bottom() - val / y_max * rect.height()
             p.setPen(grid)
             p.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
@@ -342,6 +443,15 @@ class RRTrendCanvas(HolterRRTrendCanvas):
             x = rect.left() + (self._cursor - a0) / length * rect.width()
             p.setPen(QPen(QColor(255, 255, 255, 150), 1))
             p.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+        if self._hover_on and self._hover is not None:      # the mouse: a dashed line, a ring on its minute
+            x = rect.left() + (self._hover - a0) / length * rect.width()
+            p.setPen(QPen(QColor(255, 255, 255, 110), 1, Qt.DashLine))
+            p.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+            i = self._hover_minute()
+            if i is not None:
+                p.setPen(QPen(QColor("#FFFFFF"), 1.2))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(QPointF(float(xs[i]), float(ym[i])), 3.0, 3.0)
         p.end()
 
 

@@ -2336,7 +2336,11 @@ class HolterMainWindow(QDialog):
                 window_sec = self._current_replay_window_sec()
                 data = self._replay_engine.get_all_leads_data(window_sec=float(window_sec))
                 beat_annotations = self._replay_engine.get_beat_annotations(window_sec=float(window_sec))
-                start_sec = self._replay_engine.current_position() - window_sec / 2
+                # where the frame really starts: the replay's window begins at
+                # the position, it is not centred on it (window_start). Was
+                # position - window / 2: every tab was told a start 5 s too
+                # early (E99 (16), 2026-12-29).
+                start_sec = self._replay_engine.window_start(window_sec)
                 if hasattr(self, '_wave_panel'):
                     self._wave_panel.set_replay_frame(data, beat_annotations=beat_annotations, start_sec=start_sec)
                 self._broadcast_replay_frame(data, beat_annotations=beat_annotations, start_sec=start_sec)

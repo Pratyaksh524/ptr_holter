@@ -87,6 +87,22 @@ AUTO_ARTIFACT_COLOR = ARTIFACT_COLOR
 for _ectopic_colors in _holter_widgets.ECTOPIC_MARK_COLORS.values():
     _ectopic_colors['JP'] = _ectopic_colors['JE']
 
+
+def ectopic_mark_code(beat):
+    """The letter Full Disclosure writes over `beat` (an ectopic beats
+    detector beat, the doctor's labels applied) on lead I, or None for a
+    beat it leaves unmarked (N and the rest): 'VE' / 'AE' / 'JE' for an
+    escape beat (escape_detection), 'JP' for a junctional premature one,
+    else 'V' / 'S' for a PVC / PAC. OVERVIEW's 12 leads and rhythm strip
+    write the same letters (2026-12-29, E99 (7))."""
+    escape_type = str(beat.get('escape_type') or '').lower()
+    if escape_type in ('ventricular', 'atrial', 'junctional'):
+        return {'ventricular': 'VE', 'atrial': 'AE', 'junctional': 'JE'}[escape_type]
+    if beat.get('junctional_premature'):
+        return 'JP'
+    code = beat.get('label')
+    return code if code in ('V', 'S') else None
+
 try:
     from utils.settings_manager import SettingsManager
 except ImportError:
@@ -5843,13 +5859,8 @@ class HolterFullDisclosureDialog(QDialog):
             beats = sorted(beats, key=lambda b: float(b.get('timestamp', 0.0)))
             spans = []
             for k, b in enumerate(beats):
-                code = b.get('label')
-                escape_type = str(b.get('escape_type') or '').lower()
-                if escape_type in ('ventricular', 'atrial', 'junctional'):
-                    code = {'ventricular': 'VE', 'atrial': 'AE', 'junctional': 'JE'}[escape_type]
-                elif b.get('junctional_premature'):
-                    code = 'JP'
-                elif code not in ('V', 'S'):
+                code = ectopic_mark_code(b)
+                if code is None:
                     continue
                 t = float(b['timestamp'])
                 half = (float(b['qrs_ms']) if b.get('qrs_ms') else 100.0) / 2000.0

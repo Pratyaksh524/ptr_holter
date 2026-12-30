@@ -434,6 +434,12 @@ class HolterReplayEngine:
     def current_position(self) -> float:
         return float(self._current_sec)
 
+    def window_start(self, window_sec: float) -> float:
+        """Where the window get_all_leads_data(window_sec) returns now
+        starts (s): at the current position -- the window is not centred on
+        it -- earlier only near the end of the recording (_window_bounds)."""
+        return self._window_bounds(window_sec)[0]
+
     def _window_bounds(self, window_sec: float) -> Tuple[float, float]:
         """Return a bounded window, keeping the requested span when possible."""
         window_sec = max(0.5, float(window_sec))

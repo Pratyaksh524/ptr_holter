@@ -16,7 +16,7 @@ import numpy as np
 from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QRegularExpression, QThread, QTimer, Qt, QObject, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegularExpressionValidator
 from PyQt5.QtWidgets import (
-    QApplication, QAbstractItemView, QButtonGroup, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
+    QApplication, QAbstractItemView, QBoxLayout, QButtonGroup, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
     QProgressBar, QPushButton, QScrollArea, QScrollBar, QSlider, QSizePolicy, QSpinBox, QSplitter,
     QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QToolButton, QVBoxLayout,
@@ -117,6 +117,38 @@ def _dot_icon(color: str):
     return QIcon(pm)
 
 
+class _SquarePlotHost(QWidget):
+    """Holds the REPLAY Lorenz plot and keeps its plot area square: the
+    largest square the space allows, centred in it, so both axes have the
+    same ms per pixel and the identity line runs at 45 degrees. LorenzCanvas
+    draws the plot inside margins of 44 px left, 16 right, 16 top and 28
+    bottom (holter_widgets.LorenzCanvas._paint_complete; the free-hand
+    lasso's _dot_positions uses the same), so a square plot needs a canvas
+    _EXTRA_W px wider than tall. Was: the canvas filled its card, e.g.
+    650 x 312 px on a 1920 x 1080 screen, one RR(n) ms 2 times as wide as
+    one RR(n+1) ms is tall. Lives here and not in holter_widgets.py: that
+    file is part of the Full Disclosure beats cache's code fingerprint."""
+
+    _EXTRA_W = (44 + 16) - (16 + 28)
+
+    def __init__(self, canvas, parent=None):
+        super().__init__(parent)
+        self._canvas = canvas
+        canvas.setParent(self)
+        # LorenzCanvas asks for at least 200 x 180; the host sets its size now
+        canvas.setMinimumSize(1, 1)
+        canvas.show()
+        self.setMinimumSize(60 + self._EXTRA_W, 60)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        w, h = self.width(), self.height()
+        ch = max(1, min(h, w - self._EXTRA_W))
+        cw = ch + self._EXTRA_W
+        self._canvas.setGeometry((w - cw) // 2, (h - ch) // 2, cw, ch)
+
+
 class HolterReplayPanel(QWidget):
     playback_state_changed = pyqtSignal(bool)
     seek_requested = pyqtSignal(float)
@@ -156,9 +188,45 @@ class HolterReplayPanel(QWidget):
             return window
         return None
     def _build_ui(self):
-        layout = QVBoxLayout(self)
+        # everything on a page in a scroll area: a scroll bar shows only when
+        # the panel is shorter (or narrower) than the page can shrink to --
+        # the window's own 900 x 620 minimum gives the panel 431 px, the
+        # page needs about 530. Was: laid straight on the panel, the cards
+        # drawn over each other there.
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self._page_scroll = QScrollArea()
+        self._page_scroll.setObjectName("rpPageScroll")
+        self._page_scroll.setWidgetResizable(True)
+        self._page_scroll.setFrameShape(QFrame.NoFrame)
+        self._page_scroll.setFocusPolicy(Qt.NoFocus)
+        self._page_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._page_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._page_scroll.viewport().setAutoFillBackground(False)
+        self._page_scroll.verticalScrollBar().setStyleSheet(
+            f"QScrollBar:vertical{{background:{UI_BG};width:10px;margin:0;border:none;}}"
+            f"QScrollBar::handle:vertical{{background:{UI_BORDER};min-height:24px;border-radius:5px;margin:2px;}}"
+            f"QScrollBar::add-line,QScrollBar::sub-line{{width:0;height:0;}}")
+        self._page_scroll.horizontalScrollBar().setStyleSheet(
+            f"QScrollBar:horizontal{{background:{UI_BG};height:10px;margin:0;border:none;}}"
+            f"QScrollBar::handle:horizontal{{background:{UI_BORDER};min-width:24px;border-radius:5px;margin:2px;}}"
+            f"QScrollBar::add-line,QScrollBar::sub-line{{width:0;height:0;}}")
+        # the scroll bar coming or going changes the width the rows have
+        self._page_scroll.verticalScrollBar().rangeChanged.connect(lambda *_: self._schedule_relayout())
+        page = QWidget()
+        self._page_scroll.setWidget(page)
+        # the panel's own background (setWidget turned the page's default
+        # light fill on: it showed between the rows); by name, so only the
+        # page and none of the widgets on it
+        page.setObjectName("replayPage")
+        page.setAttribute(Qt.WA_StyledBackground, True)
+        page.setStyleSheet(f"QWidget#replayPage{{background:{UI_BG};}}")
+        outer.addWidget(self._page_scroll)
+        layout = QVBoxLayout(page)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
+        self._main_layout = layout      # margins / spacing smaller on a short panel (_relayout)
 
         self._ribbon_buttons = {}
 
@@ -170,9 +238,16 @@ class HolterReplayPanel(QWidget):
         summary_frame.setObjectName("rpSummaryCard")
         summary_frame.setStyleSheet(_card_style("QFrame#rpSummaryCard"))
         summary_frame.setMinimumHeight(76)
-        summary_layout = QHBoxLayout(summary_frame)
+        # a grid: the ten tiles on one row, or on two of five when the panel
+        # is too narrow for one (_relayout; was one row always, the
+        # duration and "TOTAL BEATS" cut on a 1024 px screen)
+        summary_layout = QGridLayout(summary_frame)
         summary_layout.setContentsMargins(10, 8, 10, 8)
-        summary_layout.setSpacing(8)
+        summary_layout.setHorizontalSpacing(8)
+        summary_layout.setVerticalSpacing(6)
+        self._summary_frame = summary_frame
+        self._summary_grid = summary_layout
+        self._summary_tiles = []        # (tile, its layout, title, value), in order
         self._summary_labels = {}
         # one tile per figure, its accent by kind (_KPI_ACCENTS)
         for key, title in [("duration","Duration"),("total_beats","Total Beats"),("avg_hr","Avg HR"),("max_hr","Max HR"),("min_hr","Min HR"),("pauses","Pauses"),("ve","VE Beats"),("sve","SVE Beats"),("sdnn","SDNN"),("rmssd","rMSSD")]:
@@ -190,19 +265,36 @@ class HolterReplayPanel(QWidget):
             col.addWidget(t)
             col.addWidget(v)
             self._summary_labels[key] = v
-            summary_layout.addWidget(tile, 1)
+            self._summary_tiles.append((tile, col, t, v))
+        self._tile_cols = 0
+        self._reflow_tiles(len(self._summary_tiles))
         layout.addWidget(summary_frame)
 
         # the full recording's heart rate (RR / HR buttons) in 1 min chunks
         # on a 48 h axis (holter_lorenz.RRTrendCanvas)
         self._hr_trend_canvas = RRTrendCanvas(title="Heart Rate Trend (full recording)")
+        # 126 px on a tall panel, down to 64 on a short one (_relayout)
         self._hr_trend_canvas.setFixedHeight(126)
+        # as OVERVIEW's trend (2026-12-29, E99 (19)): a click shows that time
+        # in the middle of the 12 leads (_on_trend_time_clicked), the white
+        # line is where they are (set_replay_frame), the minute under the
+        # mouse -- clock time, heart rate / R-R -- at the top right
+        self._hr_trend_canvas.time_clicked.connect(self._on_trend_time_clicked)
+        self._hr_trend_canvas.setCursor(Qt.PointingHandCursor)
+        self._hr_trend_canvas.setToolTip("Click: show that time in the 12 leads")
+        self._hr_trend_canvas.set_hover_readout(True)
         layout.addWidget(self._hr_trend_canvas)
         # Keep these as dummy attrs so update_lorenz doesn't crash
         self._rr_trend_full = self._hr_trend_canvas
         self._rr_trend_zoom = self._hr_trend_canvas
 
-        time_row = QHBoxLayout()
+        # Time-whole / Time-share / Goto Time ... TREND RR | HR: a row of its
+        # own on a tall panel; on a short one at the right end of the Play
+        # row, when they fit there (_relayout, _merge_time_row)
+        self._time_row = QWidget()
+        time_row = QHBoxLayout(self._time_row)
+        time_row.setContentsMargins(0, 0, 0, 0)
+        self._time_merged = False
         self._btn_time_whole = QPushButton("Time-whole")
         self._btn_time_share = QPushButton("Time-share")
         self._btn_goto_time = QPushButton("Goto Time")
@@ -221,7 +313,7 @@ class HolterReplayPanel(QWidget):
         trend_lbl.setStyleSheet(f"color:{UI_MUTED};font-size:9px;font-weight:700;letter-spacing:1px;border:none;background:transparent;")
         time_row.addWidget(trend_lbl)
         time_row.addWidget(_seg_group([self._btn_rr, self._btn_hr]))
-        layout.addLayout(time_row)
+        layout.addWidget(self._time_row)
         self._btn_time_whole.clicked.connect(lambda: self._set_time_scope("whole"))
         self._btn_time_share.clicked.connect(lambda: self._set_time_scope("share"))
         self._btn_goto_time.clicked.connect(self._goto_time)
@@ -230,7 +322,8 @@ class HolterReplayPanel(QWidget):
         self._set_time_scope("whole")
         self._set_rr_mode("RR")
 
-        # Top: left (lorenz + templates) + right (focused CH strips)
+        # Middle row: Lorenz card | 12-lead card | summary table card; on a
+        # narrow panel Lorenz or table | 12-lead (_fit_top, _set_wide_mode)
         top_splitter = QSplitter(Qt.Horizontal)
         top_splitter.setChildrenCollapsible(False)
         top_splitter.setHandleWidth(1)
@@ -242,27 +335,49 @@ class HolterReplayPanel(QWidget):
         lw_l = QVBoxLayout(left_wrap)
         lw_l.setContentsMargins(8, 8, 8, 8)
         lw_l.setSpacing(6)
+        # head: the title; on a narrow panel the Lorenz | Summary switch in
+        # its place, the two side cards sharing one column (_set_wide_mode)
+        self._lorenz_head = QWidget()
+        lh = QHBoxLayout(self._lorenz_head)
+        lh.setContentsMargins(0, 0, 0, 0)
+        lh.setSpacing(6)
         lorenz_ttl = QLabel("RR Scatter (Lorenz)")
         lorenz_ttl.setStyleSheet(_card_title_style())
-        lw_l.addWidget(lorenz_ttl)
+        lh.addWidget(lorenz_ttl)
+        self._lorenz_ttl = lorenz_ttl
+        self._side_switch_l, self._side_btns_l = self._side_switch()
+        lh.addWidget(self._side_switch_l)
+        lh.addStretch()
+        lw_l.addWidget(self._lorenz_head)
         self._lorenz_canvas = FreehandLorenzCanvas(parent=left_wrap)     # free-hand lasso selection (holter_lorenz)
-        lw_l.addWidget(self._lorenz_canvas, 3)
-        lorenz_filter_row = QHBoxLayout()
-        lorenz_filter_row.setSpacing(4)
-        lorenz_filter_row.setContentsMargins(0, 4, 0, 4)
+        # the plot kept square (_SquarePlotHost); the filter buttons under it
+        # on two rows of four, or beside it on two columns of four when the
+        # card is short (_arrange_lorenz). Was: one row of eight, 604 px,
+        # which held the card at 668 px on every screen
+        self._lorenz_host = _SquarePlotHost(self._lorenz_canvas)
+        self._lorenz_body = QBoxLayout(QBoxLayout.TopToBottom)
+        self._lorenz_body.setContentsMargins(0, 0, 0, 0)
+        self._lorenz_body.setSpacing(6)
+        self._lorenz_body.addWidget(self._lorenz_host, 1)
+        self._lorenz_grid_w = QWidget()
+        lorenz_filter_grid = QGridLayout(self._lorenz_grid_w)
+        lorenz_filter_grid.setSpacing(4)
+        lorenz_filter_grid.setContentsMargins(0, 0, 0, 0)
+        self._lorenz_grid = lorenz_filter_grid
         self._lorenz_class_btns = {}
         for key, lbl in [("all", "All"), ("N", "N"), ("P", "P"), ("AF", "AF"), ("X", "X"), ("U", "Unidentified")]:
             b = QPushButton(lbl)
             b.setCheckable(True)
             b.setToolTip(f"Show {lbl} beats" if key != "all" else "Show all beats")
             b.setFixedHeight(28)
+            # never narrower than its text and count, wider to fill its cell
+            b.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
             b.setCursor(Qt.PointingHandCursor)
             if key != "all":
                 b.setIcon(_dot_icon(_CLASS_COLORS.get(key, "#FFFFFF")))
             b.setStyleSheet(_class_filter_style(key == "all", _CLASS_COLORS.get(key, "#FFFFFF")))
             b.clicked.connect(lambda checked=False, k=key: self._set_lorenz_class_filter(k))
             self._lorenz_class_btns[key] = b
-            lorenz_filter_row.addWidget(b)
 
         # Keep supraventricular choices together: S = PAC/SVE and E = atrial
         # escape.  The saved E subtype remains available to the report.
@@ -271,7 +386,9 @@ class HolterReplayPanel(QWidget):
         s_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
         s_btn.setPopupMode(QToolButton.MenuButtonPopup)
         s_btn.setCheckable(True)
-        s_btn.setFixedSize(72, 28)
+        # was setFixedSize(72, 28): a count like "S  1890" and the menu arrow did not fit 72 px
+        s_btn.setFixedHeight(28)
+        s_btn.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
         s_btn.setCursor(Qt.PointingHandCursor)
         s_btn.setToolTip("Supraventricular beats: SVE/PAC or atrial escape")
         s_menu = QMenu(s_btn)
@@ -284,7 +401,6 @@ class HolterReplayPanel(QWidget):
         s_btn.setMenu(s_menu)
         s_btn.setStyleSheet(_class_filter_style(False, _CLASS_COLORS.get("S", "#FFFFFF")).replace("QPushButton", "QToolButton"))
         self._lorenz_class_btns["S"] = s_btn
-        lorenz_filter_row.addWidget(s_btn)
 
         # Keep ventricular choices together: V = PVC/VE and E = escape.
         v_btn = QToolButton()
@@ -292,7 +408,8 @@ class HolterReplayPanel(QWidget):
         v_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
         v_btn.setPopupMode(QToolButton.MenuButtonPopup)
         v_btn.setCheckable(True)
-        v_btn.setFixedSize(72, 28)
+        v_btn.setFixedHeight(28)
+        v_btn.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
         v_btn.setCursor(Qt.PointingHandCursor)
         v_btn.setToolTip("Ventricular beats: VE/PVC or Escape")
         v_menu = QMenu(v_btn)
@@ -305,9 +422,12 @@ class HolterReplayPanel(QWidget):
         v_btn.setMenu(v_menu)
         v_btn.setStyleSheet(_class_filter_style(False, _CLASS_COLORS.get("V", "#FFFFFF")).replace("QPushButton", "QToolButton"))
         self._lorenz_class_btns["V"] = v_btn
-        lorenz_filter_row.addWidget(v_btn)
-        lorenz_filter_row.addStretch()
-        lw_l.addLayout(lorenz_filter_row)
+        self._lorenz_body.addWidget(self._lorenz_grid_w, 0, Qt.AlignVCenter)
+        # takes the height a width-bound square leaves (_fit_top caps the host)
+        self._lorenz_body.addStretch(0)
+        lw_l.addLayout(self._lorenz_body, 1)
+        self._lorenz_beside = None
+        self._arrange_lorenz(False)
         self._set_lorenz_class_filter("all")
 
         self._template_thumbs = []
@@ -322,6 +442,7 @@ class HolterReplayPanel(QWidget):
         ecg_ttl = QLabel("Replay")
         ecg_ttl.setStyleSheet(_card_title_style())
         ecg_right_layout.addWidget(ecg_ttl)
+        self._ecg_title = ecg_ttl       # less padding on a short panel (_relayout)
 
         #  "  "  12-lead grid (1 column, 12 rows) sharing the card's height;
         # below each row's minimum height the list scrolls instead of squeezing.
@@ -439,20 +560,35 @@ class HolterReplayPanel(QWidget):
         ov_layout = QVBoxLayout(ov_frame)
         ov_layout.setContentsMargins(8, 8, 8, 8)
         ov_layout.setSpacing(8)
+        ov_head = QWidget()
+        oh = QHBoxLayout(ov_head)
+        oh.setContentsMargins(0, 0, 0, 0)
+        oh.setSpacing(6)
         ov_title = QLabel("Overview")
         ov_title.setStyleSheet(_card_title_style())
-        ov_layout.addWidget(ov_title)
+        oh.addWidget(ov_title)
+        self._ov_title = ov_title
+        self._side_switch_o, self._side_btns_o = self._side_switch()
+        oh.addWidget(self._side_switch_o)
+        oh.addStretch()
+        ov_layout.addWidget(ov_head)
 
         self._overview_table = QTableWidget(0, 2)
         self._overview_table.setHorizontalHeaderLabels(["Name", "Value"])
-        # No horizontal scrolling: the Name column takes what it needs, Value
-        # takes the rest and its text (ST episodes) goes down, line by line.
-        self._overview_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self._overview_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self._overview_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # The Name column its widest name but at most half the table, Value
+        # the rest; long text goes down, line by line; when the card is too
+        # narrow for even the longest single words the table scrolls
+        # sideways instead of cutting them (_fit_overview_rows; the card is
+        # at least 240 px since the layout fix, _TABLE_MIN_W).
+        self._overview_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
+        self._overview_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Fixed)
+        self._overview_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._overview_table.setWordWrap(True)
         # refit one event later: the new column width is only in place after the resize is done
-        self._overview_table.horizontalHeader().sectionResized.connect(lambda *_: QTimer.singleShot(0, self._fit_st_rows))
+        self._overview_table.horizontalHeader().sectionResized.connect(lambda *_: QTimer.singleShot(0, self._fit_overview_rows))
+        # both columns fixed: a new table width alone resizes no column, so
+        # the viewport's resize refits too (eventFilter)
+        self._overview_table.viewport().installEventFilter(self)
         self._overview_table.verticalHeader().setVisible(False)
         self._overview_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self._overview_table.setSelectionMode(QAbstractItemView.NoSelection)
@@ -464,8 +600,21 @@ class HolterReplayPanel(QWidget):
         self._overview_table.setStyleSheet(_overview_table_style())
         ov_layout.addWidget(self._overview_table, 1)
         top_splitter.addWidget(ov_frame)
-        top_splitter.setSizes([430, 980, 280])
+        # the widths are set from the panel's size (_fit_top): the 12-lead
+        # card about two thirds, the side cards what is left. Was
+        # setSizes([430, 980, 280]) with the Lorenz card held at 668 px,
+        # the 12-lead card 24 % of a 1024 px screen. On a window resize
+        # only the 12-lead card follows until _fit_top runs.
+        top_splitter.setStretchFactor(0, 0)
+        top_splitter.setStretchFactor(1, 1)
+        top_splitter.setStretchFactor(2, 0)
+        top_splitter.setSizes([340, 1000, 260])
         layout.addWidget(top_splitter, 2)
+        self._top_splitter = top_splitter
+        self._lorenz_card, self._ecg_card, self._ov_card = left_wrap, ecg_right, ov_frame
+        self._wide_mode = None
+        self._side_page = "lorenz"
+        self._set_side_page("lorenz")
 
         # Scrub slider row
         slider_row = QHBoxLayout()
@@ -543,19 +692,28 @@ class HolterReplayPanel(QWidget):
         self._lead_combo.currentIndexChanged.connect(self._on_lead_changed)
         ctrl_row.addWidget(self._lead_combo)
 
-        ctrl_row.addSpacing(22)
+        self._ctrl_gap = QWidget()      # 22 px; none on a narrow panel (_relayout)
+        self._ctrl_gap.setFixedWidth(22)
+        ctrl_row.addWidget(self._ctrl_gap)
 
         ctrl_row.addStretch()
         layout.addLayout(ctrl_row)
+        self._ctrl_row = ctrl_row       # the time row joins its right end on a short panel
 
         # Bottom toolbar (like reference image)
         toolbar = QFrame()
         toolbar.setObjectName("rpToolbar")
         toolbar.setStyleSheet(_card_style("QFrame#rpToolbar"))
-        toolbar_layout = QHBoxLayout(toolbar)
+        # a grid: the groups on one row, or the last one (DISPLAY) on a
+        # second row when one row does not fit the panel (_wrap_toolbar)
+        toolbar_layout = QGridLayout(toolbar)
         toolbar_layout.setContentsMargins(10, 6, 10, 6)
-        toolbar_layout.setSpacing(5)
+        toolbar_layout.setHorizontalSpacing(9)      # as the 5 + 4 px each side of a separator before
+        toolbar_layout.setVerticalSpacing(6)
+        self._toolbar_grid = toolbar_layout
+        self._tool_groups = []          # (the separator before it or None, the group), in order
         self._tool_btns = {}
+        self._tool_captions = []        # NAVIGATE / MEASURE / DISPLAY
         tool_min_widths = {
             "Patient information": 140,
             "Full Disc.": 90,
@@ -598,18 +756,19 @@ class HolterReplayPanel(QWidget):
             # bottom bar, 2026-12-08, the user)
         ]
         for g_index, (group_name, tools) in enumerate(tool_groups):
+            sep_line = None
             if g_index:
                 sep_line = QFrame()
                 sep_line.setFixedWidth(1)
                 sep_line.setStyleSheet(f"background:{UI_BORDER};border:none;")
-                toolbar_layout.addSpacing(4)
-                toolbar_layout.addWidget(sep_line)
-                toolbar_layout.addSpacing(4)
-            group_box = QVBoxLayout()
+            group_w = QWidget()
+            group_box = QVBoxLayout(group_w)
+            group_box.setContentsMargins(0, 0, 0, 0)
             group_box.setSpacing(2)
             caption = QLabel(group_name)
             caption.setStyleSheet(f"color:{UI_MUTED};font-size:8px;font-weight:700;letter-spacing:1px;border:none;background:transparent;")
             group_box.addWidget(caption)
+            self._tool_captions.append(caption)
             group_row = QHBoxLayout()
             group_row.setSpacing(5)
             for tool in tools:
@@ -624,12 +783,18 @@ class HolterReplayPanel(QWidget):
                 group_row.addWidget(tbtn)
                 self._tool_btns[tool] = tbtn
             group_box.addLayout(group_row)
-            toolbar_layout.addLayout(group_box)
+            self._tool_groups.append((sep_line, group_w))
         self._tool_btns["Gain Settings"].setToolTip(
             "Cycle gain (5/10/20/40 mm/mV equivalent) to improve waveform visibility."
         )
-        toolbar_layout.addStretch()
+        self._toolbar_filler = QWidget()     # keeps the buttons at their own width, left
+        self._toolbar_filler.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._toolbar_two_rows = None
+        self._wrap_toolbar(False)
         layout.addWidget(toolbar)
+        self._tool_min_widths = tool_min_widths
+        self._tool_button_style = tool_button_style
+        self._fit_tool_buttons(False)
 
 
 
@@ -662,6 +827,11 @@ class HolterReplayPanel(QWidget):
         return False
 
     def eventFilter(self, obj, event):
+        # the stats table refits to its new width (_fit_overview_rows): its
+        # columns are fixed, so a resize alone does not resize them
+        if event.type() == QEvent.Resize and hasattr(self, '_overview_table') \
+                and obj is self._overview_table.viewport():
+            QTimer.singleShot(0, self._fit_overview_rows)
         if self._clear_magnifier_if_needed(event):
             return False
         return super().eventFilter(obj, event)
@@ -670,6 +840,328 @@ class HolterReplayPanel(QWidget):
         super().resizeEvent(event)
         if hasattr(self, "_magnifier_overlay") and self._magnifier_overlay is not None:
             self._magnifier_overlay.setGeometry(self.rect())
+        self._schedule_relayout()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._schedule_relayout()
+
+    # -- the layout for the screen size (2026-12-29, E99) --------------------
+    # A maximized window gives this panel about 1022 x 501 px on a
+    # 1024 x 768 screen, 1364 x 501 on 1366 x 768, 1918 x 813 on
+    # 1920 x 1080 and 2558 x 1173 on 2560 x 1440 (below about 560 px, e.g.
+    # the window at its 900 x 620 minimum, the page scrolls). On a short panel the
+    # summary tiles, the RR trend and the card titles get smaller, so the
+    # 12-lead card keeps the height -- nothing is hidden (the user,
+    # 2026-12-29: "sab chize jo hai vo rhni chaiye"); on a narrow one the tiles go to two rows
+    # and the Lorenz plot and the summary table share one column, picked
+    # with "Lorenz | Summary". Was: fixed sizes -- on a 768 px screen the
+    # middle row 105 px high (not one lead row whole, the Lorenz card drawn
+    # over the time row), on 1920 x 1080 8 of the 12 lead rows in view, on
+    # 1024 px the 12-lead card 24 % of the width.
+    # the RR trend's height (px) by the panel's height, in between on a line
+    # (as LORENZ's _RR_TREND_H): 64 on 768 px screens, 76 on 1080, 126 on 1440
+    _RR_TREND_H = ((500, 64), (820, 76), (1100, 126))
+    _SHORT_H, _TALL_H = 820, 1100    # panel heights where the shrinking of the rest is full .. none
+    _NARROW_W = 1200                 # below this panel width: less padding in the Play row and the toolbar
+    _TABLE_MIN_W = 240               # the summary table card's narrowest width
+    _ECG_SHARE = 0.62                # the side cards stay side by side only while the 12-lead card keeps this much
+    _LORENZ_BTN_ORDER = ("all", "N", "P", "AF", "X", "U", "S", "V")
+
+    def _schedule_relayout(self):
+        """_relayout once, after the events now queued (one call for many resizes)."""
+        if not getattr(self, '_relayout_pending', False):
+            self._relayout_pending = True
+            QTimer.singleShot(0, self._relayout)
+
+    def _relayout(self):
+        """Heights, rows and paddings for the panel's size; the side cards'
+        widths follow once that is laid out (_fit_top)."""
+        self._relayout_pending = False
+        W, H = self.width(), self.height()
+        if W < 200 or H < 200 or not hasattr(self, '_top_splitter'):
+            return
+        before = (getattr(self, '_compact', None), getattr(self, '_narrow', None), self._toolbar_two_rows,
+                  self._tile_cols, self._time_merged)
+        # 0 on a short panel (<= 820 px: 768 and 1080 px screens), 1 on a tall one (>= 1100 px)
+        spare = max(0.0, min(1.0, (H - self._SHORT_H) / float(self._TALL_H - self._SHORT_H)))
+        compact = spare < 0.5
+        narrow = W < self._NARROW_W
+        hs, ts = zip(*self._RR_TREND_H)
+        self._hr_trend_canvas.setFixedHeight(int(round(float(np.interp(H, hs, ts)))))
+        if compact != getattr(self, '_compact', None):
+            self._compact = compact
+            m = 6 if compact else 8
+            self._main_layout.setContentsMargins(m, m, m, m)
+            self._main_layout.setSpacing(m)
+            self._style_tiles(compact)
+            # the card titles: 2 px less padding above and below (were hidden: the
+            # "Replay" title, and the toolbar's NAVIGATE / MEASURE / DISPLAY)
+            title_style = _card_title_style()
+            if compact:
+                title_style = title_style.replace("padding:2px 8px;", "padding:0px 8px;")
+            for ttl in (self._ecg_title, self._lorenz_ttl, self._ov_title):
+                ttl.setStyleSheet(title_style)
+        if narrow != getattr(self, '_narrow', None):
+            self._narrow = narrow
+            self._play_btn.setMinimumWidth(80 if narrow else 110)
+            for b in self._speed_btns.values():
+                b.setMinimumWidth(40 if narrow else 48)
+            self._ctrl_gap.setFixedWidth(0 if narrow else 22)
+            self._fit_tool_buttons(narrow)
+        # the panel's width less the page's margins and the scroll bar when
+        # it shows (not the page's own width: a row wider than the panel
+        # widens the page)
+        vbar = self._page_scroll.verticalScrollBar()
+        room = W - (vbar.width() if vbar.isVisible() else 0) - 2 * self._main_layout.contentsMargins().left()
+        # the toolbar: the last group on a second row when one row does not fit
+        tg = self._toolbar_grid
+        tm = tg.contentsMargins()
+        k = len(self._tool_groups)
+        need = (sum(self._hint_w(gw) for _s, gw in self._tool_groups) + (k - 1) * (1 + 2 * tg.horizontalSpacing())
+                + tm.left() + tm.right())
+        self._wrap_toolbar(need > room)
+        # the tiles: one row when they all fit at their text's width, else two
+        n = len(self._summary_tiles)
+        g = self._summary_grid
+        m = g.contentsMargins()
+        need = sum(self._hint_w(t[0]) for t in self._summary_tiles) + (n - 1) * g.horizontalSpacing() + m.left() + m.right()
+        self._reflow_tiles(n if need <= room else (n + 1) // 2)
+        # the time row: into the Play row on a short panel when it fits there
+        row = self._ctrl_row
+        for i in range(row.count()):
+            if row.itemAt(i).widget() is not None:
+                self._hint_w(row.itemAt(i).widget())
+        row.invalidate()
+        extra = 0 if self._time_merged else self._hint_w(self._time_row) + row.spacing()
+        self._merge_time_row(compact and row.sizeHint().width() + extra <= room)
+        if (self._compact, self._narrow, self._toolbar_two_rows, self._tile_cols, self._time_merged) != before:
+            # once more after the changed rows are laid out: some widths
+            # above were measured before the new paddings took effect
+            self._schedule_relayout()
+        QTimer.singleShot(0, self._fit_top)
+
+    @staticmethod
+    def _hint_w(widget):
+        """The width `widget` asks for now: its layouts redone first, so a
+        padding or minimum just changed counts (the cached size is from
+        before it until Qt lays the widget out again)."""
+        lay = widget.layout()
+        if lay is not None:
+            lay.invalidate()
+            lay.activate()
+        return widget.sizeHint().width()
+
+    def _style_tiles(self, compact):
+        """Summary tiles smaller on a short panel: value 14 px (was 16), less padding."""
+        self._summary_frame.setMinimumHeight(0 if compact else 76)
+        pad = 4 if compact else 8
+        self._summary_grid.setContentsMargins(10, pad, 10, pad)
+        for tile, col, t, v in self._summary_tiles:
+            if compact:
+                col.setContentsMargins(10, 3, 8, 3)
+            else:
+                col.setContentsMargins(12, 6, 10, 6)
+            v.setStyleSheet(f"color:{UI_TEXT};font-size:{14 if compact else 16}px;font-weight:700;"
+                            f"border:none;background:transparent;")
+
+    def _reflow_tiles(self, cols):
+        """The summary tiles on rows of `cols`, in their order."""
+        if cols == self._tile_cols:
+            return
+        self._tile_cols = cols
+        g = self._summary_grid
+        for tile, *_ in self._summary_tiles:
+            g.removeWidget(tile)
+        for i, (tile, *_) in enumerate(self._summary_tiles):
+            g.addWidget(tile, i // cols, i % cols)
+        for c in range(len(self._summary_tiles)):
+            g.setColumnStretch(c, 1 if c < cols else 0)
+
+    def _merge_time_row(self, merge):
+        """The time row (Time-whole / Time-share / Goto Time, TREND RR | HR)
+        at the right end of the Play row (merge) or on its own row under the
+        RR trend."""
+        if merge == self._time_merged:
+            return
+        self._time_merged = merge
+        bar = self._time_row
+        if merge:
+            self._main_layout.removeWidget(bar)
+            bar.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)    # no wider than its buttons
+            self._ctrl_row.addWidget(bar)
+        else:
+            self._ctrl_row.removeWidget(bar)
+            bar.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+            self._main_layout.insertWidget(self._main_layout.indexOf(self._hr_trend_canvas) + 1, bar)
+
+    def _fit_tool_buttons(self, narrow):
+        """Each toolbar button at least as wide as its text (was a fixed
+        minimum: "Gain: 10mm/mV" cut, 110 < 115 px, on a 1024 px screen); on
+        a narrow panel less padding and no fixed minimum, so all eight fit."""
+        style = self._tool_button_style
+        if narrow:
+            style = style.replace("padding: 5px 11px;", "padding: 5px 7px;")
+        for name, b in self._tool_btns.items():
+            b.setStyleSheet(style)
+            b.setMinimumWidth(0)
+            floor = 0 if narrow else self._tool_min_widths.get(name, 110)
+            b.setMinimumWidth(max(floor, b.sizeHint().width()))
+
+    def _wrap_toolbar(self, two_rows):
+        """The toolbar's groups on one row, separated by a line, or the last
+        (DISPLAY) alone on a second row (`two_rows`)."""
+        if two_rows == self._toolbar_two_rows:
+            return
+        self._toolbar_two_rows = two_rows
+        g = self._toolbar_grid
+        for sep, gw in self._tool_groups:
+            if sep is not None:
+                g.removeWidget(sep)
+            g.removeWidget(gw)
+        g.removeWidget(self._toolbar_filler)
+        n = len(self._tool_groups)
+        col = 0
+        for i, (sep, gw) in enumerate(self._tool_groups):
+            if two_rows and i == n - 1:
+                if sep is not None:
+                    sep.hide()
+                g.addWidget(gw, 1, 0, 1, 2 * n - 1, Qt.AlignLeft)
+                continue
+            if sep is not None:
+                sep.show()
+                g.addWidget(sep, 0, col)
+                col += 1
+            g.addWidget(gw, 0, col)
+            col += 1
+        g.addWidget(self._toolbar_filler, 0, 2 * n - 1)
+
+    def _on_trend_time_clicked(self, t):
+        """The RR trend clicked at `t` s (holter_lorenz.RRTrendCanvas.
+        time_clicked): the replay there, `t` in the middle of the 12 leads --
+        the seek half a frame before it, the replay's window starts at the
+        position (as OVERVIEW's _go_to)."""
+        self.seek_requested.emit(max(0.0, float(t) - float(self._strip_length_sec) / 2.0))
+
+    def _side_switch(self):
+        """A "Lorenz | Summary" switch: on a narrow panel the Lorenz card
+        and the summary table share one column and this picks the one shown
+        (_set_side_page). One in each card's head, kept alike; hidden while
+        the cards are side by side."""
+        bl, bs = QPushButton("Lorenz"), QPushButton("Summary")
+        for b in (bl, bs):
+            b.setFixedHeight(24)
+        bl.setToolTip("Show the RR scatter (Lorenz) in this column")
+        bs.setToolTip("Show the summary table in this column")
+        bl.clicked.connect(lambda _=False: self._set_side_page("lorenz"))
+        bs.clicked.connect(lambda _=False: self._set_side_page("summary"))
+        frame = _seg_group([bl, bs])
+        frame.hide()
+        return frame, (bl, bs)
+
+    def _set_side_page(self, page):
+        """Which side card the shared column shows on a narrow panel: "lorenz" or "summary"."""
+        self._side_page = page
+        for bl, bs in (self._side_btns_l, self._side_btns_o):
+            bl.setStyleSheet(_seg_style(page == "lorenz"))
+            bs.setStyleSheet(_seg_style(page == "summary"))
+        if self._wide_mode is False:
+            self._lorenz_card.setVisible(page == "lorenz")
+            self._ov_card.setVisible(page == "summary")
+            QTimer.singleShot(0, self._fit_top)
+
+    def _set_wide_mode(self, wide):
+        """Side by side (wide: Lorenz | 12-lead | table) or one shared side
+        column (Lorenz or table | 12-lead) with the switch in its head."""
+        if wide == self._wide_mode:
+            return
+        self._wide_mode = wide
+        self._top_splitter.insertWidget(2 if wide else 1, self._ov_card)
+        self._lorenz_ttl.setVisible(wide)
+        self._ov_title.setVisible(wide)
+        self._side_switch_l.setVisible(not wide)
+        self._side_switch_o.setVisible(not wide)
+        if wide:
+            self._lorenz_card.show()
+            self._ov_card.show()
+        else:
+            self._set_side_page(self._side_page)
+
+    def _arrange_lorenz(self, beside):
+        """The filter buttons under the plot, two rows of four, or beside
+        it (`beside`), four rows of two."""
+        if beside == self._lorenz_beside:
+            return
+        self._lorenz_beside = beside
+        self._lorenz_body.setDirection(QBoxLayout.LeftToRight if beside else QBoxLayout.TopToBottom)
+        cols = 2 if beside else 4
+        g = self._lorenz_grid
+        btns = [self._lorenz_class_btns[k] for k in self._LORENZ_BTN_ORDER]
+        for b in btns:
+            g.removeWidget(b)
+        for i, b in enumerate(btns):
+            g.addWidget(b, i // cols, i % cols)
+        for c in range(4):
+            g.setColumnStretch(c, 1 if c < cols else 0)
+
+    def _fit_top(self):
+        """The middle row's widths. The 12-lead card first: the side cards
+        side by side only while it keeps _ECG_SHARE of the width, else one
+        shared side column. The Lorenz card just wide enough for its square
+        plot at the card's height and its buttons (under the plot, or beside
+        it when that gives the bigger plot), within a third of the width
+        less the table (side by side) or 36 % (shared column)."""
+        sp = self._top_splitter
+        self._main_layout.activate()
+        W, Hs = sp.width(), sp.height()
+        if W < 200 or Hs < 40:
+            return
+        hw = sp.handleWidth()
+        sh = [self._lorenz_class_btns[k].sizeHint().width() for k in self._LORENZ_BTN_ORDER]
+        gs = self._lorenz_grid.horizontalSpacing()
+        bh = max(self._lorenz_class_btns[k].sizeHint().height() for k in self._LORENZ_BTN_ORDER)
+        w4 = sum(max(sh[j], sh[4 + j]) for j in range(4)) + 3 * gs      # buttons under the plot
+        h4 = 2 * bh + gs
+        w2 = max(sh[0::2]) + max(sh[1::2]) + gs                         # beside it
+        h2 = 4 * bh + 3 * gs
+        lay = self._lorenz_card.layout()
+        m = lay.contentsMargins()
+        pad_w = m.left() + m.right() + 2          # + the card's 1 px border each side
+        min_lorenz = w4 + pad_w
+        wide = min_lorenz + self._TABLE_MIN_W + 2 * hw <= (1.0 - self._ECG_SHARE) * W
+        self._set_wide_mode(wide)
+        if wide:
+            table_w = int(max(self._TABLE_MIN_W, min(340, 0.13 * W)))
+            budget = max(min_lorenz, int(W / 3.0) - table_w)
+        else:
+            table_w = 0
+            budget = max(min_lorenz, self._TABLE_MIN_W, int(0.36 * W))
+        ih = Hs - (m.top() + m.bottom() + 2) - self._lorenz_head.sizeHint().height() - lay.spacing()
+        bsp = self._lorenz_body.spacing()
+        ex = _SquarePlotHost._EXTRA_W
+        # the canvas height each arrangement gives
+        below = min(ih - h4 - bsp, budget - pad_w - ex)
+        beside = min(ih, budget - pad_w - w2 - bsp - ex) if ih >= h2 else -1
+        use_beside = beside > below
+        ch = max(1, beside if use_beside else below)
+        if use_beside:
+            lorenz_w = ch + ex + bsp + w2 + pad_w
+        else:
+            lorenz_w = max(min_lorenz, ch + ex + pad_w)
+        lorenz_w = min(lorenz_w, budget)
+        self._arrange_lorenz(use_beside)
+        if wide:
+            sizes = [lorenz_w, max(1, W - lorenz_w - table_w - 2 * hw), table_w]
+        else:
+            side = max(lorenz_w, self._TABLE_MIN_W)
+            sizes = [side, side, max(1, W - side - hw)]      # one of the first two is hidden
+        # buttons under the plot: the plot no taller than the card's width
+        # allows, so the buttons sit right under it and any height left over
+        # goes to the bottom of the card (was: the plot centred, gaps above
+        # and below it on a wide screen)
+        host_max = 16777215 if use_beside else max(self._lorenz_host.minimumHeight(), sizes[0] - pad_w - ex)
+        self._lorenz_host.setMaximumHeight(host_max)
+        sp.setSizes(sizes)
 
     def set_magnifier_focus(self, source_widget, payload: dict, focus_pos: QPoint):
         if hasattr(self, "_magnifier_overlay") and self._magnifier_overlay is not None:
@@ -1094,6 +1586,7 @@ class HolterReplayPanel(QWidget):
             set_lbl("sve", stats['sve_total'] if stats else summary.get('sve_beats', 0))
             set_lbl("sdnn", f"{summary.get('sdnn', 0)} ms")
             set_lbl("rmssd", f"{summary.get('rmssd', 0)} ms")
+            self._schedule_relayout()       # the tiles may need two rows for the new values
         # ST episodes arrive through the summary; redraw the overview table
         # with the metrics it was last drawn from.
         if getattr(self, '_overview_args', None) is not None:
@@ -1257,6 +1750,7 @@ class HolterReplayPanel(QWidget):
                     _shown_key = "VE"
                 _n = len(beat_points) if _shown_key == "all" else _counts.get(_shown_key, 0)
                 _b.setText(f"{_names.get(_shown_key, _shown_key)}  {_n}")
+            self._schedule_relayout()       # the buttons' widths changed with their counts
             xs, ys, classes, pts, rng, empty_text = plot_data(beat_points, self._class_filter)
             if xs:
                 self._lorenz_canvas.set_data(xs, ys, x_range=rng, y_range=rng, beat_classes=classes,
@@ -1319,6 +1813,15 @@ class HolterReplayPanel(QWidget):
         x = np.linspace(0, N / 500.0, N) if N > 0 else []
         if N <= 0:
             return
+        # the RR trend's line at the frame's middle, where the 12 leads are
+        # (as OVERVIEW's): from the replay engine, the frames that arrive
+        # while playing carry no start (here, in the window's thread)
+        eng = getattr(self, '_replay_engine', None)
+        if eng is not None and hasattr(eng, 'window_start'):
+            try:
+                self._hr_trend_canvas.set_cursor(float(eng.window_start(N / 500.0)) + N / 1000.0)
+            except Exception:
+                pass
 
         lead_names = ["I","II","III","aVR","aVL","aVF","V1","V2","V3","V4","V5","V6"]
 
@@ -1461,24 +1964,63 @@ class HolterReplayPanel(QWidget):
             v_item.setForeground(QColor(UI_TEXT))
             self._overview_table.setItem(r, 0, n_item)
             self._overview_table.setItem(r, 1, v_item)
-            if name in _MULTILINE_ROWS and "\n" in str(value):
-                # limb leads on one line, chest leads below; wrapped to the column
-                self._overview_table.resizeRowToContents(r)
-                self._overview_table.setRowHeight(r, max(self._overview_table.rowHeight(r), 24))
+        # column widths and row heights once the table is laid out
+        QTimer.singleShot(0, self._fit_overview_rows)
 
-    def _fit_st_rows(self, *_args):
-        """Size the multi-line rows (T wave, ST, QRS Axis, Axis Deviation;
-        _MULTILINE_ROWS) to their wrapped text.
+    def _fit_overview_rows(self, *_args):
+        """Fit the table to its width, as OVERVIEW's (holter_overview
+        _fit_overview_rows; 2026-12-29, E99 (10) -- was _fit_st_rows, the
+        multi-line rows only, the Name column as wide as its widest name):
+          - the Name column: its widest name, but at most half the table --
+            in this narrow card a long name ("Tachycardia time (>100 bpm)")
+            goes on two lines and the values keep room; never narrower than
+            the longest single word of a name (the longer names took the
+            Value column down to 78 px at 1920 px, "8 (first 12:35:02)" was
+            cut to "8 (first ...");
+          - the Value column the rest of the width, but never narrower than
+            its longest single word: in a card narrower than that the table
+            scrolls sideways instead of cutting the values (the card was
+            squeezed to 100 px at 1024 px, ~150 px at 1366 px; since the
+            layout fix it is at least _TABLE_MIN_W, 240 px);
+          - every row sized to its wrapped text, measured here: Qt's
+            resizeRowToContents leaves out the stylesheet's 8 px cell padding
+            (_overview_table_style) and cut the last line of a long value. A
+            row that fits keeps 26 px (24 px for T wave / ST / axis).
         Called after the rows are filled and whenever a column is resized
         (the Value column's width is only final once the table is laid out)."""
         table = self._overview_table
+        from PyQt5.QtGui import QFontMetrics
+        from PyQt5.QtWidgets import QStyle
+        # the width a cell's text wraps at: less the stylesheet's padding (8 px
+        # each side) and the item view's text margin
+        margin = table.style().pixelMetric(QStyle.PM_FocusFrameHMargin, None, table) + 1
+        cut = 2 * 8 + 2 * margin
+        names = [table.item(r, 0).text() for r in range(table.rowCount()) if table.item(r, 0) is not None]
+        values = [table.item(r, 1).text() for r in range(table.rowCount()) if table.item(r, 1) is not None]
+        if names:
+            fm = table.fontMetrics()
+            view = table.viewport().width()
+            full = table.sizeHintForColumn(0)          # the widest name, with the cell's padding
+            pad = max(0, full - max(fm.horizontalAdvance(n) for n in names))
+            word = max(fm.horizontalAdvance(w) for n in names for w in n.split()) + pad
+            name_w = min(full, max(word, view // 2))
+            value_word = max([fm.horizontalAdvance(w) for v in values for w in v.split()] or [0]) + cut
+            value_w = max(view - name_w, value_word)
+            for c, width in ((0, name_w), (1, value_w)):
+                if width > 0 and table.columnWidth(c) != width:
+                    table.setColumnWidth(c, width)     # its sectionResized calls this again
         for r in range(table.rowCount()):
             name_item, value_item = table.item(r, 0), table.item(r, 1)
             if name_item is None or value_item is None:
                 continue
-            if name_item.text() in _MULTILINE_ROWS and "\n" in value_item.text():
-                table.resizeRowToContents(r)
-                table.setRowHeight(r, max(table.rowHeight(r), 24))
+            need = 0
+            for c, item in ((0, name_item), (1, value_item)):
+                font = item.data(Qt.FontRole)       # the table's (stylesheet 11 px) unless set
+                box = QRect(0, 0, max(10, table.columnWidth(c) - cut), 100000)
+                fm = QFontMetrics(font if font is not None else table.font())
+                need = max(need, fm.boundingRect(box, Qt.TextWordWrap, item.text()).height() + 8)
+            multiline = name_item.text() in _MULTILINE_ROWS and "\n" in value_item.text()
+            table.setRowHeight(r, max(need, 24 if multiline else 26))
 
     def _compute_replay_overview(self, metrics_list: list, rr_n: list) -> list:
         total_beats = len(rr_n)
@@ -1490,10 +2032,12 @@ class HolterReplayPanel(QWidget):
         ve = int(sum(1 for m in metrics_list if any("V" in str(a) for a in (m.get("arrhythmias", []) or []))))
         sve = int(sum(1 for m in metrics_list if any(("PAC" in str(a)) or ("SVE" in str(a)) for a in (m.get("arrhythmias", []) or []))))
         
-        # Calculate percentages and durations
+        # Calculate percentages and durations; the report's limits (the
+        # Tachycardia / Bradycardia row names carry them, limit_row_names)
+        from ..report_generator import TACHY_BPM, BRADY_BPM, limit_row_names
         total_chunks = len(metrics_list) if metrics_list else 1
-        tachy_chunks = sum(1 for m in metrics_list if m.get('hr_mean', 0) > 100)
-        brady_chunks = sum(1 for m in metrics_list if 0 < m.get('hr_mean', 0) < 60)
+        tachy_chunks = sum(1 for m in metrics_list if m.get('hr_mean', 0) > TACHY_BPM)
+        brady_chunks = sum(1 for m in metrics_list if 0 < m.get('hr_mean', 0) < BRADY_BPM)
         af_chunks = sum(1 for m in metrics_list if any("AF" in str(a) for a in (m.get("arrhythmias", []) or [])))
         
         # Each chunk is roughly 4 seconds.
@@ -1538,6 +2082,9 @@ class HolterReplayPanel(QWidget):
         st_elevation_str = format_st_summary(st_episodes, ST_ELEVATION, multiline=True, info=st_info)
         st_depression_str = format_st_summary(st_episodes, ST_DEPRESSION, multiline=True, info=st_info)
 
+        # the names OVERVIEW and the report use (2026-12-29, E99 (10); were
+        # "RRI (>=2.0s)", "During Tachy (>100)", "During Brady (<60)", "AF Duration")
+        tachy_row, brady_row, pause_row = limit_row_names()
         return [
             # every beat (as OVERVIEW's "Total"); was "Total NNs", but the
             # count is all beats, not the NN intervals (the HRV tab's NNs)
@@ -1546,10 +2093,10 @@ class HolterReplayPanel(QWidget):
             ("Max HR", f"{max_hr:.0f} bpm"),
             ("Min HR", f"{min_hr:.0f} bpm"),
             ("Longest RR Interval", f"{longest_rr:.2f}s"),
-            ("RRI (>=2.0s)", str(pauses)),
-            ("During Tachy (>100)", f"{tachy_pct:.1f}%"),
-            ("During Brady (<60)", f"{brady_pct:.1f}%"),
-            ("AF Duration", af_dur_str),
+            (pause_row, str(pauses)),
+            (tachy_row, f"{tachy_pct:.1f}%"),
+            (brady_row, f"{brady_pct:.1f}%"),
+            ("AF / AFL burden", af_dur_str),
             ("V Total", str(ve)),
             # R-on-T PVCs (ectopic_beats_detector.mark_r_on_t): count, first one's system time
             ("R-on-T PVC", (getattr(self, '_summary', None) or {}).get('r_on_t') or "-"),

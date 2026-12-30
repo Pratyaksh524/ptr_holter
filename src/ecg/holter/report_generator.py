@@ -937,20 +937,68 @@ def paced_stats(beats: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             'avg': (sum(rates) / len(rates)) if rates else None}
 
 
+def rr_cs(rr_sec: float) -> int:
+    """An R-R (s) in the 10 ms steps it is shown in ("2.00 s"): two R-Rs
+    with the same value here are equal (longest_first)."""
+    return int(round(float(rr_sec) * 100.0))
+
+
+def longest_first(rrs: Sequence[Tuple[float, float]]) -> Optional[Tuple[float, float]]:
+    """(s of its first beat, R-R s) of the longest of `rrs` ((s, R-R s), in
+    time order) to the 10 ms shown (rr_cs); of equal ones the first -- a
+    pause (>= PAUSE_SEC) before a shorter R-R shown the same (1.996 or
+    1.998 s show "2.00 s" too). One rule for Longest RR (longest_rr) and the
+    longest pause (longest_pause), so the two name the same R-R whenever
+    there is a pause (2026-12-29, E99 (11): on 2026-11-13_12-24-38 they
+    named 12:25:20 and 12:26:46 -- the pause row took the exact maximum of
+    20 equal 2.000 s pauses, which 1e-14 s of float rounding decided).
+    None when `rrs` is empty."""
+    best, best_key = None, None
+    for t0, rr in rrs:
+        key = (rr_cs(rr), float(rr) >= PAUSE_SEC)
+        if best_key is None or key > best_key:
+            best, best_key = (float(t0), float(rr)), key
+    return best
+
+
 def longest_rr(beat_times: Sequence[float], no_qrs: Sequence[Tuple[float, float]]) -> Tuple[float, float]:
     """(ms, s of its first beat) of the longest RR between consecutive beats,
     RRs touching a span of `no_qrs` (Unidentified / VFib: no QRS to read)
-    left out; equal RRs to the 10 ms shown give the first one. (0, 0) when
-    there is none."""
-    best_cs, best_ms, best_t = 0, 0.0, 0.0
+    left out; of RRs equal to the 10 ms shown the first one, a pause before
+    a shorter one (longest_first: the longest pause is this R-R whenever
+    there is a pause). (0, 0) when there is none."""
     ts = sorted(float(t) for t in beat_times)
-    for t0, t1 in zip(ts, ts[1:]):
-        if t1 <= t0 or any(s < t1 and t0 < e for s, e in no_qrs):
-            continue
-        cs = int(round((t1 - t0) * 100.0))
-        if cs > best_cs:
-            best_cs, best_ms, best_t = cs, (t1 - t0) * 1000.0, t0
-    return best_ms, best_t
+    best = longest_first([(t0, t1 - t0) for t0, t1 in zip(ts, ts[1:])
+                          if t1 > t0 and not any(s < t1 and t0 < e for s, e in no_qrs)])
+    if best is None or rr_cs(best[1]) <= 0:
+        return 0.0, 0.0
+    return best[1] * 1000.0, best[0]
+
+
+def longest_pause(pauses: Sequence[Tuple[float, float]]) -> Optional[Tuple[float, float]]:
+    """(s of its first beat, R-R s) of the longest of `pauses` (pause_list)
+    by longest_first's rule -- the Longest RR's R-R (longest_rr) -- None
+    without pauses. OVERVIEW's pause row reads it."""
+    return longest_first(pauses)
+
+
+def pauses_longest_first(pauses: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    """`pauses` (pause_list) longest first, to the 10 ms shown (rr_cs),
+    equal ones in time order: the first is longest_pause. OVERVIEW's pause
+    row steps through them in this order, one per click (2026-12-29,
+    E99 (11): was time order)."""
+    return sorted(pauses, key=lambda p: (-rr_cs(p[1]), float(p[0])))
+
+
+def limit_row_names() -> Tuple[str, str, str]:
+    """OVERVIEW / REPLAY table names of the rows counted with a limit,
+    the limit read from here (TACHY_BPM, BRADY_BPM, PAUSE_SEC) so a changed
+    limit changes the name too: "Tachycardia time (>100 bpm)", "Bradycardia
+    time (<60 bpm)", "Pauses \u2265 2.0 s" (2026-12-29, E99 (10); were
+    "During of Tachy." / "During of Brady." / "RRI (\u22652.0s)" on OVERVIEW,
+    "During Tachy (>100)" / "During Brady (<60)" / "RRI (>=2.0s)" on REPLAY)."""
+    return (f"Tachycardia time (>{TACHY_BPM:.0f} bpm)", f"Bradycardia time (<{BRADY_BPM:.0f} bpm)",
+            f"Pauses \u2265 {PAUSE_SEC:.1f} s")
 
 
 def pause_list(beat_times: Sequence[float], no_qrs: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
@@ -963,6 +1011,16 @@ def pause_list(beat_times: Sequence[float], no_qrs: Sequence[Tuple[float, float]
         if t1 - t0 >= PAUSE_SEC and not any(s < t1 and t0 < e for s, e in no_qrs):
             out.append((t0, t1 - t0))
     return out
+
+
+def junctional_premature_not_sve(beat: Dict[str, Any], label: str) -> bool:
+    """True for a beat escape_detection marked junctional premature whose
+    report label / class is `label` 'S' and that the doctor has not
+    relabelled: it is counted on its own, not as SVE -- the report
+    (junctional_premature_out_of_sve) and OVERVIEW / REPLAY's S Total
+    (recording_stats; 2026-12-29, the user: "junctional premature ko S
+    Total se bhi hata do") read this one rule."""
+    return bool(beat.get('junctional_premature')) and label == 'S' and not beat.get('edited')
 
 
 def junctional_premature_out_of_sve(beats: Sequence[Dict[str, Any]]) -> None:
@@ -978,10 +1036,10 @@ def junctional_premature_out_of_sve(beats: Sequence[Dict[str, Any]]) -> None:
     Disclosure shows it the same way: JP, no PAC (2026-12-28, the user:
     "junctional premature PAC me na gine ... uske liye alag se 1st page par
     entry h naa toh ussi me aaye ye bss"). A beat the doctor relabelled
-    ('edited') keeps the doctor's label. Run it before
-    bridged_unreadable_beats and label_beat_sequences."""
+    ('edited') keeps the doctor's label (junctional_premature_not_sve).
+    Run it before bridged_unreadable_beats and label_beat_sequences."""
     for b in beats or []:
-        if b.get('junctional_premature') and b.get('label') == 'S' and not b.get('edited'):
+        if junctional_premature_not_sve(b, b.get('label')):
             b['label'] = 'J'
 
 
@@ -1109,6 +1167,24 @@ def rate_time(pairs: Sequence[Tuple[float, float, float]]) -> Tuple[float, float
     return totals['tachy'], totals['brady']
 
 
+def keep_detector_ectopic_under_artifact(beats, classes) -> List[str]:
+    """`classes` (lorenz_beats.beat_classes of `beats`, same order) with the
+    report's Artifact exception: a beat the PVC / PAC detector itself
+    labelled 'V' / 'S' (or the doctor did) that is 'X' only because an auto
+    Artifact label (50 / 60 Hz) covers it keeps its V / S. Full Disclosure
+    shows its letter; the report counts it (report_count_beats, since
+    2026-12-22) and OVERVIEW / REPLAY too (recording_stats; 2026-12-29, the
+    user: "overview ko report wala exception de do"). Every other X stays
+    X -- an N beat, or a beat V / S only by a VT / SVT segment, under
+    Artifact."""
+    out = list(classes)
+    for i, (b, c) in enumerate(zip(beats, out)):
+        label = str(b.get('label', '') or '')
+        if c == 'X' and label in ('V', 'S'):
+            out[i] = label
+    return out
+
+
 def report_count_beats(raw, segments, live_beats=None) -> Dict[str, Any]:
     """The beats the report reads its VE / SVE counts, patterns, runs and
     pauses from -- page 1, the hourly statistics sheet (hourly_report_counts)
@@ -1154,14 +1230,13 @@ def report_count_beats(raw, segments, live_beats=None) -> Dict[str, Any]:
         # normal beat under Artifact is still excluded, as are Q beats,
         # Unidentified beats and VFib waves.  This keeps the Artifact
         # quality layer separate from a detector-confirmed ectopic beat.
+        # (keep_detector_ectopic_under_artifact -- OVERVIEW / REPLAY count
+        # the same, recording_stats.)
         from .lorenz_beats import beat_classes
-        for b, c in zip(beats, beat_classes(beats, segments)):
+        classes = keep_detector_ectopic_under_artifact(beats, beat_classes(beats, segments))
+        for b, c in zip(beats, classes):
             raw_label = str(b.get('label', '') or '')
-            if raw_label in ('V', 'S') and c == 'X':
-                # Artifact is a parallel quality layer.  Do not erase a
-                # V/S label that the ectopic detector itself produced.
-                b['label'] = raw_label
-            elif c in ('V', 'S') and raw_label in ('N', 'S', 'V'):
+            if c in ('V', 'S') and raw_label in ('N', 'S', 'V'):
                 b['label'] = c
             elif c in ('X', 'U', 'Other') and b.get('label') != 'P':
                 b['label'] = 'Q'
@@ -1391,18 +1466,25 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
     recording's summary numbers' above), or None while the PVC / PAC beats
     are not saved:
       'start_time' (epoch s), 'duration_sec',
-      'total_beats' (N + V + S + AF + P), 've_total' (PVCs + VT beats),
-      'sve_total' (PACs + SVT beats) -- lorenz_beats.beat_classes,
+      'total_beats' (N + V + S + AF + P, the escape and junctional
+      premature beats too), 've_total' (PVCs + VT beats), 'sve_total' (PACs
+      + SVT beats, less the junctional premature ones --
+      junctional_premature_not_sve) -- lorenz_beats.beat_classes with the
+      report's Artifact exception (keep_detector_ectopic_under_artifact),
       'hr': {'avg', 'max', 'max_t', 'min', 'min_t'} or None,
       'sinus_max', 'sinus_min': (bpm, s) or None,
       'longest_rr_ms', 'longest_rr_t',
       'pauses': [(s, RR s)] (pause_list()),
       'tachy', 'brady': {'sec', 'pct'} (rate_time()),
       'x_total': beats under an Artifact label (50 / 60 Hz; the Lorenz X
-      class), 'u_total': unreadable 'Q' / Unidentified ones (Lorenz U),
+      class) less the detector's own PVCs / PACs there, 'u_total':
+      unreadable 'Q' / Unidentified ones (Lorenz U),
       'af': {'episodes', 'total_sec', 'pct', 'longest_sec', 'avg_hr',
       'spans': [(start s, end s, label)] in time order (OVERVIEW's row click)},
-      'paced': paced_stats().
+      'paced': paced_stats(),
+      'escape': escape_detection.summarize_escape_beats (the escape beats /
+      escape rhythms of each kind and 'junctional_premature' -- report page
+      1's rows; {} when it cannot be read).
     Times are seconds from the recording start. Reads saved results only."""
     path = os.path.join(session_dir or '', 'recording.ecgh')
     if not session_dir or not os.path.exists(path):
@@ -1443,8 +1525,18 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
     # beats on top (2026-11-28 15:04:51: Total 3346, V 68 with the VT's 47
     # beats left out, S 0 with an SVT of 1529 beats, X 1529 of which 1520
     # were in Total as N too).
+    # With the report's Artifact exception (2026-12-29, the user: "overview
+    # ko report wala exception de do"): a PVC / PAC the detector itself
+    # labelled under an Artifact label is V / S here as on report page 1,
+    # not X (keep_detector_ectopic_under_artifact). Before, OVERVIEW / REPLAY
+    # put it in X: 2026-12-22_16-52-56_Unknown Total 17 / V 0 / X 2036
+    # against page 1's 89 / VE 72 (all 72 PVCs under Artifact). The Lorenz /
+    # HISTOGRAM classes are not changed (beat_classes).
     from .lorenz_beats import beat_classes
-    classes = beat_classes(beats, segments)
+    classes = keep_detector_ectopic_under_artifact(beats, beat_classes(beats, segments))
+    # a junctional premature S beat: 'J', out of S Total as out of page 1's
+    # SVE -- counted in Total and in its own row ('escape' below, OVERVIEW)
+    classes = ['J' if junctional_premature_not_sve(b, c) else c for b, c in zip(beats, classes)]
     try:
         from .escape_detection import summarize_escape_beats
         escape = summarize_escape_beats(beats)
@@ -1453,7 +1545,7 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
         escape = {}
     out: Dict[str, Any] = {
         'start_time': start_time, 'duration_sec': duration,
-        'total_beats': sum(1 for c in classes if c in ('N', 'V', 'S', 'VE', 'AE', 'JE', 'AF', 'P')),
+        'total_beats': sum(1 for c in classes if c in ('N', 'V', 'S', 'J', 'VE', 'AE', 'JE', 'AF', 'P')),
         've_total': sum(1 for c in classes if c == 'V'),
         'sve_total': sum(1 for c in classes if c == 'S'),
         'x_total': sum(1 for c in classes if c == 'X'),
@@ -3044,7 +3136,9 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             ]
         hr_panel = _grid_panel("Heart Rate (bpm)", _hr_rows + [
             ("Longest RR Interval", _longest_rr_str),
-            ("Pause (&gt;2.0s)", str(_report_pauses)),
+            # pause_list counts R-R >= PAUSE_SEC; was labelled ">2.0s" (2026-12-29,
+            # E99 (10)). ">=" in ASCII: Helvetica has no "\u2265" glyph.
+            (f"Pause (&gt;={PAUSE_SEC:.1f}s)", str(_report_pauses)),
         ])
         afib_panel = _grid_panel("Atrial Fibrillation/Flutter", [
             ("Total Event", str(len(_afib_events))),
@@ -3413,11 +3507,11 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         _snapshot_row('SVE', _snapshot_sve, _snapshot_sve_total),
         # the pause count sits under Total; the cells before it are merged
         # (the merge used to take in the Total cell too, so the count never showed)
-        ['Pause (>2.0s)', '', '', '', '', '', '', '', '', '',
+        [f'Pause (>={PAUSE_SEC:.1f}s)', '', '', '', '', '', '', '', '', '',
          str(int(locals().get('_report_pauses', summary.get('pauses', 0)) or 0)), ''],
     ]
     # widths from the header text at 7.2 pt bold + padding ("Trigeminy" 12.1 mm,
-    # "Quadruplets" 15.0 mm, "Pause (>2.0s)" 16.3 mm in the first column)
+    # "Quadruplets" 15.0 mm; the "Pause (>=2.0s)" label spans the merged first cells)
     overview_table = Table(
         overview_data,
         colWidths=[21*mm, 12.5*mm, 12.5*mm, 12.5*mm, 12*mm, 14.5*mm,
@@ -3493,7 +3587,8 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
     _detail_rows = [[
         'Hourly\ntime', 'Beats',
         'VE premature', '', '', '', '', '', '', '',
-        'SVE premature', '', '', '', '', '', '', '', 'Pause\n(>2.0s)'
+        # ">=2.0s" without brackets: "(>=2.0s)" is 8.3 mm at 6.2 pt, the column 8.05 mm
+        'SVE premature', '', '', '', '', '', '', '', f'Pause\n>={PAUSE_SEC:.1f}s'
     ], [
         '', '',
         'Single', 'Couplets', 'Triplets /\nQuadruplets', 'Runs', 'Bigeminy', 'Trigeminy', 'Total', '%',

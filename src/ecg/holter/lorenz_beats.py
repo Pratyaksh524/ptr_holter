@@ -45,9 +45,15 @@ read, so it is not noise: the VFib, Artifact and Unidentified segment rules
 Unidentified segment is N, one called V is V; one the doctor calls 'Q' is
 still U. The other rules hold as for any beat.
 "Other" points are left out of the plots (and the RR trend) altogether. The
-summary numbers (report_generator.recording_stats: OVERVIEW / REPLAY / the
-report) count the same classes: V Total = V, S Total = S, X Total = X,
-Total = N + V + S + AF + P (X, U and VFib left out).
+summary numbers (report_generator.recording_stats: OVERVIEW / REPLAY; the
+report's report_count_beats) count the same classes: V Total = V, S Total =
+S, X Total = X, Total = N + V + S + AF + P (X, U and VFib left out) -- but a
+beat the detector itself labelled V / S under an Artifact label is counted
+V / S there, not X (report_generator.keep_detector_ectopic_under_artifact,
+the report since 2026-12-22, OVERVIEW / REPLAY since 2026-12-29), and a
+junctional premature S beat is not in S Total / SVE but in Total and its
+own row (report_generator.junctional_premature_not_sve); the plots keep
+them X / S.
 Results are read from the saved analysis (recording_analysis); None when it
 is not there, and the plots then keep their old live-chunk points.
 """
