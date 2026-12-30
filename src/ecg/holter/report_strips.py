@@ -445,13 +445,15 @@ AUTO_KINDS = ('max_hr', 'min_hr', 'longest_rr', 'longest_v_run', 'fastest_v_run'
 ST_STRIP_KINDS = ('st_elevation', 'st_depression')
 
 # The saved results the auto strips come from: a change to one of these
-# files (a re-analysis, a beat relabelled, a segment edited / deleted, the
-# Auto Arrhythmia button, an ST TENDENCY change) works them out again.
+# files (a re-analysis, a beat relabelled, a segment edited / deleted, an AF
+# episode marked by hand, an ST TENDENCY change) works them out again. The
+# Auto Arrhythmia button's file is not one since 2026-12-30: the segments
+# are read without it (report_generator._load_auto_segment_events).
 _INPUT_FILES = ('recording.ecgh', 'analysis_done.json',
                 'ectopic_beats_cache.json', 'beat_label_edits.json',
                 'auto_segments_cache.json', 'relabeled_auto_segments.json',
                 'deleted_auto_segments.json', 'asystole_segments_cache.json',
-                'auto_arrhythmia_marking_enabled.json',
+                'manual_segments.json',
                 'ischemia_cache.json', 'st_tendency.json')
 
 _auto_cache: Dict[str, Tuple[tuple, List[dict]]] = {}      # session dir -> (fingerprint, strips)
@@ -737,25 +739,18 @@ def _longest_and_fastest(runs):
 # Auto strips: AF / Flutter and ST, as the report lists them
 # ----------------------------------------------------------------------
 def _longest_af(session_dir: str) -> Optional[Tuple[float, float, str]]:
-    """(start s, end s, label) of the longest AF / Flutter episode among the
-    report's auto segments (report_generator._load_auto_segment_events:
-    only when "Auto Arrhythmia Detection" was clicked, deleted segments left
-    out, the doctor's label changes in), the first of equal ones; None
-    without one."""
-    from .report_generator import _load_auto_segment_events
-
-    def is_af(label: str) -> bool:          # as recording_stats counts AF / Flutter
-        lbl = str(label or '').lower()
-        return ('fibrillation' in lbl or 'flutter' in lbl) and 'ventricular' not in lbl
+    """(start s, end s, type) of the longest AF / Flutter episode, the first
+    of equal ones -- page 1's "Longest" (report_generator.af_episodes: the
+    auto segments, read without the "Auto Arrhythmia Detection" button,
+    deleted ones left out, the doctor's label changes in, and the ones
+    marked by hand); None without one."""
+    from .report_generator import af_episodes
 
     best = None
-    for e in _load_auto_segment_events(session_dir):
-        if not is_af(e.get('label', '')):
-            continue
-        a0 = float(e.get('start_sec', 0.0) or 0.0)
-        a1 = float(e.get('end_sec', 0.0) or 0.0)
+    for e in af_episodes(session_dir):
+        a0, a1 = e['start_sec'], e['end_sec']
         if best is None or (a1 - a0) > (best[1] - best[0]):
-            best = (a0, a1, str(e.get('label', '')))
+            best = (a0, a1, e['type'])
     return best
 
 

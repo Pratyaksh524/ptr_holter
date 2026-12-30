@@ -4,6 +4,7 @@ import gc
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import time
@@ -13,7 +14,7 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QThread, QTimer, Qt, QObject, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QPixmap
+from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QPixmap, QValidator
 from PyQt5.QtWidgets import (
     QApplication, QAbstractItemView, QButtonGroup, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
@@ -829,6 +830,38 @@ class _NoWheelComboBox(QComboBox):
         event.ignore()
 
 
+class _TemplateIdValidator(QValidator):
+    """The card's template ID box takes only "T" followed by a number
+    (T1, T12 ... up to 4 digits), like the IDs the template list makes.
+    Any other letter or character -- typed or pasted -- is refused, so the
+    box never shows it. A small "t" is turned into "T" and spaces are
+    dropped. A half-typed ID ("" or "T") may stay while the user types; if
+    they leave the box like that, fixup() puts back the card's last shown ID
+    (the card's _shown_template_id), so the template is never renamed to
+    "T" or to nothing."""
+
+    _FULL = re.compile(r"T\d{1,4}")
+
+    def __init__(self, card):
+        super().__init__(card)
+        self._card = card
+
+    def validate(self, text, pos):
+        clean = re.sub(r"\s+", "", text or "")
+        if clean[:1] == "t":
+            clean = "T" + clean[1:]
+        pos = max(0, min(int(pos) - (len(text or "") - len(clean)), len(clean)))
+        if self._FULL.fullmatch(clean):
+            return QValidator.Acceptable, clean, pos
+        if clean in ("", "T"):
+            return QValidator.Intermediate, clean, pos
+        return QValidator.Invalid, text, pos
+
+    def fixup(self, text):
+        last = str(getattr(self._card, "_shown_template_id", "") or "")
+        return last if self._FULL.fullmatch(last) else text
+
+
 class TemplateCardWidget(QFrame):
     clicked = pyqtSignal(object, object)  # (card, event)
     double_clicked = pyqtSignal(object)   # (card)
@@ -904,6 +937,10 @@ class TemplateCardWidget(QFrame):
         self.id_edit = QLineEdit("T1")
         self.id_edit.setFixedWidth(70)
         self.id_edit.setPlaceholderText("T ID")
+        # Only "T" + a number can be typed (_TemplateIdValidator); leaving the
+        # box half-typed puts back the last shown ID (set_template_data).
+        self._shown_template_id = "T1"
+        self.id_edit.setValidator(_TemplateIdValidator(self))
         self.class_combo = _NoWheelComboBox()
         # Options: _CARD_CLASSES -- N, S, V, P, AF, AFL, X, Tachy, Brady, Pause,
         # Other, Unidentified (was Unconfirmed; Unidentified = the auto
@@ -1031,6 +1068,8 @@ class TemplateCardWidget(QFrame):
         self.viewed_changed.emit(self, bool(checked))
 
     def _on_id_edit_finished(self):
+        # Qt sends editingFinished only for a valid ID ("T" + number, checked
+        # by _TemplateIdValidator), or after its fixup() put the old ID back.
         try:
             self.template_id_changed.emit(self, self.id_edit.text())
         except Exception as e:
@@ -1089,6 +1128,7 @@ class TemplateCardWidget(QFrame):
         self.class_combo.blockSignals(True)
         self.view_toggle.blockSignals(True)
         self.id_edit.setText(template_id)
+        self._shown_template_id = template_id  # _TemplateIdValidator.fixup puts this back
         if label and self.class_combo.findText(label) < 0:
             self.class_combo.addItem(label)
         self.class_combo.setCurrentText(label if self.class_combo.findText(label) >= 0 else (label[:1] if label else "N"))

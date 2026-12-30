@@ -314,26 +314,22 @@ class HolterAFPanel(QWidget):
 
     @staticmethod
     def _af_type_from_label(label: str) -> Optional[str]:
-        label_lower = str(label or "").lower()
-        # "Ventricular Fibrillation"/"Ventricular Tachycardia" must never
-        # land here -- "fibrillation" is a substring of "Ventricular
-        # Fibrillation" too, so without this guard a VFib episode gets
-        # mislabeled "Atrial Fibrillation" in this table (and its row then
-        # plays back the real, chaotic VFib strip under an AFib label).
-        if "ventricular" in label_lower or "vfib" in label_lower or "vtach" in label_lower:
-            return None
-        if "flutter" in label_lower:
-            return "Atrial Flutter"
-        if "fibrillation" in label_lower or "afib" in label_lower:
-            return "Atrial Fibrillation"
-        return None
+        """"Atrial Fibrillation" / "Atrial Flutter", or None: the report's
+        rule (report_generator.af_type_of), so this table and the burden on
+        page 1 / OVERVIEW / REPLAY count the same episodes. "Ventricular
+        Fibrillation" / "Ventricular Tachycardia" never land here --
+        "fibrillation" is a substring of "Ventricular Fibrillation" too, and
+        a VFib episode would play its chaotic strip under an AFib label."""
+        from ..report_generator import af_type_of
+        return af_type_of(label)
 
     def _load_auto_af_segments(self) -> list:
         """AF/AFlutter episodes auto-detected and merged on the replay engine
         (same source Full Disclosure's segment overlay draws from), less the
         ones in deleted_auto_segments.json (removed here or deleted in Full
         Disclosure; the report leaves those out too). Not gated by the
-        "Auto Arrhythmia Detection" button."""
+        "Auto Arrhythmia Detection" button -- as the report, OVERVIEW and
+        REPLAY read them (report_generator.af_episodes) since 2026-12-30."""
         segments = []
         engine = self._replay_engine
         if engine is None:
@@ -644,19 +640,21 @@ class HolterAFPanel(QWidget):
 
     def _update_af_stats(self, segments):
         """The tiles: AF / AFL episodes, their total and longest time, and
-        the burden (total / recording) -- "--" with no episode, as the
-        report's "-"."""
+        the burden (total / recording) -- report_generator.af_summary, the
+        numbers page 1's box, OVERVIEW and REPLAY show (a stretch a manual
+        and an auto episode share counted once); "--" with no episode, as
+        the report's "-"."""
+        from ..report_generator import af_summary
         n_af = sum(1 for s in segments if s["type"] == "Atrial Fibrillation")
         n_afl = sum(1 for s in segments if s["type"] == "Atrial Flutter")
-        durations = [max(0.0, s["end_sec"] - s["start_sec"]) for s in segments]
         engine = self._replay_engine
         rec = self._duration_sec or float(getattr(engine, "duration_sec", 0.0) or 0.0)
         self._af_stats["count"].setText(f"{n_af} / {n_afl}")
-        if durations:
-            total = sum(durations)
-            self._af_stats["total"].setText(_sec_to_hms(total))
-            self._af_stats["longest"].setText(_sec_to_hms(max(durations)))
-            self._af_stats["burden"].setText(f"{100.0 * total / rec:.2f}%" if rec > 0 else "--")
+        if segments:
+            numbers = af_summary(segments, rec)
+            self._af_stats["total"].setText(_sec_to_hms(numbers["total_sec"]))
+            self._af_stats["longest"].setText(_sec_to_hms(numbers["longest_sec"]))
+            self._af_stats["burden"].setText(f"{numbers['pct']:.2f}%" if rec > 0 else "--")
         else:
             for key in ("total", "longest", "burden"):
                 self._af_stats[key].setText("--")

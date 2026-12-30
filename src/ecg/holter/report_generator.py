@@ -103,22 +103,19 @@ def _detector_owns_label(label: str) -> bool:
 
 
 def _load_auto_segment_events(session_dir: str) -> List[Dict[str, object]]:
-    """Run the same waveform auto-segment detector used by Full Disclosure.
+    """The segments of the same waveform auto-segment detector Full
+    Disclosure uses, with the doctor's label changes in and the segments
+    deleted in Full Disclosure / AF ANALYSIS left out.
 
-    Only does anything if the user actually clicked "Auto Arrhythmia
-    Detection" in Full Disclosure for this recording (see
-    is_auto_marking_enabled / set_auto_marking_enabled) -- otherwise the
-    report shows plain NSR, same as Full Disclosure does before that click.
+    Read whether or not "Auto Arrhythmia Detection" was clicked in Full
+    Disclosure (2026-12-30, the user: the report, OVERVIEW and REPLAY show
+    the detected rhythms without the button; the button only shows the
+    marks in Full Disclosure). Was: [] until the button was clicked, so the
+    report showed plain NSR and AF / Flutter burden "-" while AF ANALYSIS
+    listed the episodes.
     """
     ecgh_path = os.path.join(session_dir, 'recording.ecgh')
     if not os.path.exists(ecgh_path):
-        return []
-    try:
-        from .auto_segment_arrthymia_detection import is_auto_marking_enabled
-        if not is_auto_marking_enabled(session_dir):
-            return []
-    except Exception as exc:
-        print(f"[HolterReport] Could not check auto-marking flag: {exc}")
         return []
     try:
         from .file_format import ECGHFileReader
@@ -182,15 +179,102 @@ def _load_auto_segment_events(session_dir: str) -> List[Dict[str, object]]:
         return []
 
 
+def auto_segments_read(session_dir: str) -> bool:
+    """True when the recording's auto segments could be read (the detection
+    ran; _load_auto_segment_events had them, even none). Without them the
+    report says the rhythm episodes / AF burden were not assessed, with
+    them that none was detected."""
+    try:
+        from .auto_segment_arrthymia_detection import get_cached_detection
+        return get_cached_detection(os.path.join(session_dir, 'recording.ecgh')) is not None
+    except Exception:
+        return False
+
+
+def af_type_of(label) -> Optional[str]:
+    """'Atrial Fibrillation' or 'Atrial Flutter' for an AF / flutter label
+    (any wording, "AFib" too), None for every other -- Ventricular
+    Fibrillation / VFib / VTach never ('fibrillation' alone would take them
+    in). The one rule AF ANALYSIS (HolterAFPanel._af_type_from_label),
+    page 1's AF / Flutter box, the findings page, OVERVIEW / REPLAY
+    (recording_stats) and the Longest AF strip count AF / Flutter by."""
+    low = str(label or '').lower()
+    if 'ventricular' in low or 'vfib' in low or 'vtach' in low:
+        return None
+    if 'flutter' in low:
+        return 'Atrial Flutter'
+    if 'fibrillation' in low or 'afib' in low:
+        return 'Atrial Fibrillation'
+    return None
+
+
+def af_episodes(session_dir: str, auto_events=None) -> List[Dict[str, Any]]:
+    """Every AF / Flutter episode of the recording -- the list AF ANALYSIS
+    shows (2026-12-30): the auto segments (`auto_events`, else
+    _load_auto_segment_events: the doctor's label changes in, the deleted
+    ones out) and the ones marked by hand in Full Disclosure
+    (manual_segments.json; the burden left them out before). Each
+    {'start_sec', 'end_sec', 'label', 'type' (af_type_of), 'source' 'Auto'
+    / 'Manual'}, by start; an episode with end <= start left out."""
+    if auto_events is None:
+        auto_events = _load_auto_segment_events(session_dir)
+    try:
+        with open(os.path.join(session_dir, 'manual_segments.json'), 'r', encoding='utf-8') as f:
+            manual = json.load(f) or []
+    except (OSError, ValueError):
+        manual = []
+    out = []
+    for source, items in (('Auto', auto_events or []), ('Manual', manual if isinstance(manual, list) else [])):
+        for e in items:
+            if not isinstance(e, dict):
+                continue
+            kind = af_type_of(e.get('label', ''))
+            if kind is None:
+                continue
+            try:
+                s = float(e.get('start_sec', 0.0) or 0.0)
+                t = float(e.get('end_sec', s) or s)
+            except (TypeError, ValueError):
+                continue
+            if t > s:
+                out.append({'start_sec': s, 'end_sec': t, 'label': str(e.get('label', '')),
+                            'type': kind, 'source': source})
+    out.sort(key=lambda e: (e['start_sec'], e['end_sec']))
+    return out
+
+
+def af_summary(episodes, duration: float) -> Dict[str, Any]:
+    """The AF / Flutter numbers of `episodes` (af_episodes; AF ANALYSIS's
+    rows), the same on AF ANALYSIS, OVERVIEW / REPLAY (recording_stats),
+    page 1's box and the findings page: 'episodes' (how many), 'by_type'
+    [(type, n)] most first (equal ones in time order), 'total_sec' -- the
+    time in AF / Flutter, a stretch two episodes share (one marked by hand
+    over an auto one) counted once --, 'pct' (total / `duration`, the
+    recording), 'longest_sec' and 'longest_start' (the first of equal ones;
+    None without an episode)."""
+    episodes = list(episodes or [])
+    counts = {}
+    for e in episodes:
+        counts[e['type']] = counts.get(e['type'], 0) + 1
+    longest = max(episodes, key=lambda e: e['end_sec'] - e['start_sec'], default=None)
+    total = _span_union_sec([(e['start_sec'], e['end_sec']) for e in episodes])
+    return {'episodes': len(episodes),
+            'by_type': sorted(counts.items(), key=lambda x: -x[1]),
+            'total_sec': total,
+            'pct': (100.0 * total / duration) if duration > 0 else 0.0,
+            'longest_sec': max(0.0, longest['end_sec'] - longest['start_sec']) if longest else 0.0,
+            'longest_start': longest['start_sec'] if longest else None}
+
+
 def _load_asystole_events(session_dir: str) -> List[Dict[str, object]]:
     """Asystole (sustained flatline) segments for this recording, from the
     fully independent detector in auto_segment_arrthymia_detection.py (see
     the banner comment above detect_asystole_segments_async there).
 
-    Unlike _load_auto_segment_events() above, this is NOT gated by
-    is_auto_marking_enabled() -- Asystole is deliberately not part of the
-    "Auto Arrhythmia Detection" pipeline, so it belongs in the Event
-    Timeline whether or not that button was ever clicked for this session.
+    Asystole is deliberately not part of the "Auto Arrhythmia Detection"
+    pipeline, so it belongs in the Event Timeline whether or not that button
+    was ever clicked for this session (since 2026-12-30 the auto segments,
+    _load_auto_segment_events() above, are read without the button too).
     """
     ecgh_path = os.path.join(session_dir, 'recording.ecgh')
     if not os.path.exists(ecgh_path):
@@ -842,10 +926,10 @@ def hourly_hr(pairs) -> Dict[int, Dict[str, Optional[float]]]:
 #   - Tachy / Brady time: the same beat pairs, runs of RATE_RUN_BEATS beats
 #     (rate_time);
 #   - X (artifact beats): the Lorenz plots' X class (lorenz_beats);
-#   - AF / Flutter: the auto segments the report counts
-#     (_load_auto_segment_events: only when "Auto Arrhythmia Detection" is on,
-#     deleted segments left out), their HR from the same beat pairs inside
-#     them;
+#   - AF / Flutter: every AF / Flutter episode (af_episodes: the auto
+#     segments, read without the "Auto Arrhythmia Detection" button, deleted
+#     ones left out, and the ones marked by hand -- AF ANALYSIS's list), their
+#     numbers by af_summary, their HR from the same beat pairs inside them;
 #   - paced rate: the pacing interval (paced_stats).
 # ---------------------------------------------------------------------------
 STATS_NO_QRS_LABELS = ('Unidentified', 'Ventricular Fibrillation')
@@ -1479,8 +1563,9 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
       'x_total': beats under an Artifact label (50 / 60 Hz; the Lorenz X
       class) less the detector's own PVCs / PACs there, 'u_total':
       unreadable 'Q' / Unidentified ones (Lorenz U),
-      'af': {'episodes', 'total_sec', 'pct', 'longest_sec', 'avg_hr',
-      'spans': [(start s, end s, label)] in time order (OVERVIEW's row click)},
+      'af': {'episodes', 'total_sec', 'pct', 'longest_sec' (af_summary of
+      af_episodes), 'avg_hr', 'spans': [(start s, end s, type)] in time order
+      (OVERVIEW's / REPLAY's row click)},
       'paced': paced_stats(),
       'escape': escape_detection.summarize_escape_beats (the escape beats /
       escape rhythms of each kind and 'junctional_premature' -- report page
@@ -1574,22 +1659,19 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
     out['longest_rr_ms'], out['longest_rr_t'] = longest_rr(beat_times, no_qrs)
     out['pauses'] = pause_list(beat_times, no_qrs)
 
-    # AF / Flutter: the report's auto segments; their HR from the HR beat
+    # AF / Flutter: every AF / Flutter episode (af_episodes: the auto
+    # segments and the ones marked by hand, AF ANALYSIS's list), numbers by
+    # af_summary (as page 1's box and AF ANALYSIS); their HR from the HR beat
     # pairs inside them (pairs / time, as Avg HR)
-    def _is_af(label: str) -> bool:
-        lbl = str(label or '').lower()
-        return ('fibrillation' in lbl or 'flutter' in lbl) and 'ventricular' not in lbl
-    af = [e for e in _load_auto_segment_events(session_dir) if _is_af(e.get('label', ''))]
-    lens = [max(0.0, float(e.get('end_sec', 0.0) or 0.0) - float(e.get('start_sec', 0.0) or 0.0)) for e in af]
+    af = af_episodes(session_dir)
+    afs = af_summary(af, duration)
     af_spans = _stat_spans(af)
     af_pairs = [p for p in pairs if any(s <= p[0] and p[1] <= e for s, e in af_spans)]
     af_rr = sum(p[2] for p in af_pairs)
-    out['af'] = {'episodes': len(af), 'total_sec': sum(lens),
-                 'pct': (100.0 * sum(lens) / duration) if duration > 0 else 0.0,
-                 'longest_sec': max(lens, default=0.0),
+    out['af'] = {'episodes': afs['episodes'], 'total_sec': afs['total_sec'], 'pct': afs['pct'],
+                 'longest_sec': afs['longest_sec'],
                  'avg_hr': (60.0 * len(af_pairs) / af_rr) if af_rr > 0 else None,
-                 'spans': sorted((float(e.get('start_sec', 0.0) or 0.0), float(e.get('end_sec', 0.0) or 0.0),
-                                  str(e.get('label', ''))) for e in af)}
+                 'spans': [(e['start_sec'], e['end_sec'], e['type']) for e in af]}
 
     out['paced'] = paced_stats(beats)
     return out
@@ -2880,28 +2962,16 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
             _hrv = compute_hrv_summary(_grid_rr_ms) if _grid_rr_ms else {}
         _nn_units = summary.get('hrv_source') == 'nn'
 
-        # AFib/Flutter burden from the auto-segment detector -- same source
-        # as the Arrhythmia Summary table further below, so this only shows
-        # real numbers once "Auto Arrhythmia Detection" has been run for
-        # this session (see _load_auto_segment_events); otherwise "-".
-        def _is_afib_or_aflutter(label: str) -> bool:
-            lbl = str(label or '').lower()
-            # 'fibrillation' alone also matches "Ventricular Fibrillation" --
-            # this panel is atrial-only, so exclude anything ventricular.
-            return ('fibrillation' in lbl or 'flutter' in lbl) and 'ventricular' not in lbl
-
+        # AF / Flutter: every AF / Flutter episode (af_episodes: the auto
+        # segments -- read without the "Auto Arrhythmia Detection" button
+        # since 2026-12-30 -- and the ones marked by hand), numbers by
+        # af_summary: the same as AF ANALYSIS, OVERVIEW / REPLAY and the
+        # findings page; "-" without an episode.
         _auto_segment_events_all = _report_auto_segment_events
-        _afib_events = [e for e in _auto_segment_events_all if _is_afib_or_aflutter(e.get('label', ''))]
-        _afib_total_sec = sum(
-            max(0.0, float(e.get('end_sec', 0.0) or 0.0) - float(e.get('start_sec', 0.0) or 0.0))
-            for e in _afib_events
-        )
-        _afib_longest_sec = max(
-            (float(e.get('end_sec', 0.0) or 0.0) - float(e.get('start_sec', 0.0) or 0.0) for e in _afib_events),
-            default=0.0,
-        )
         _rec_dur_sec = float(summary.get('duration_sec', 0.0) or 0.0)
-        _afib_burden_pct = (_afib_total_sec / _rec_dur_sec * 100.0) if _rec_dur_sec > 0 else 0.0
+        _afib_events = af_episodes(session_dir, _auto_segment_events_all)
+        _afib = af_summary(_afib_events, _rec_dur_sec)
+        _afib_total_sec, _afib_longest_sec, _afib_burden_pct = _afib['total_sec'], _afib['longest_sec'], _afib['pct']
 
         # AV block episode counts, same auto-segment source as AFib/Flutter
         # above (auto_segment_arrthymia_detection.py labels 2nd-degree block
@@ -2967,9 +3037,10 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         _report_pause_list = None     # [(s, RR s)] below; the hourly table (page 2) counts the same pauses
         if _grid_beats_from_detector and len(_grid_beats) >= 2:
             # Unidentified / VFib stretches from the detection the beats came
-            # from, not only when "Auto Arrhythmia Detection" was clicked
-            # (_report_auto_segment_events is empty otherwise; seen: a 4.51 s
-            # "RR" across a noise stretch on 2026-10-29_16-36-56)
+            # from (_grid_segments; _report_auto_segment_events without it --
+            # both read without the "Auto Arrhythmia Detection" button since
+            # 2026-12-30; seen: a 4.51 s "RR" across a noise stretch on
+            # 2026-10-29_16-36-56 when only the button's segments were read)
             _no_qrs = []
             for _e in (_grid_segments or _report_auto_segment_events):
                 if str(_e.get('label', '')) in ('Unidentified', 'Ventricular Fibrillation'):
@@ -3047,9 +3118,12 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         # Brief Summary as prose, not a table cell -- the same numbers the
         # grid panel below used to show for this, pulled into one sentence.
         story.append(Paragraph("Brief Summary", h2_page1))
+        # none found: "not detected" once the detection ran (auto_segments_read),
+        # "not assessed" only when it could not be read
         _afib_sentence = (
             f"The atrial fibrillation/flutter burden was <b>{_afib_burden_pct:.2f}%</b> of the recording."
             if _afib_events else
+            "No atrial fibrillation/flutter was detected." if auto_segments_read(session_dir) else
             "Atrial fibrillation/flutter burden was not assessed for this recording."
         )
         # Paced beats, only when there are any: count, share of all beats
@@ -6396,13 +6470,11 @@ def _findings_facts(L: dict, session_dir: str, summary: dict, duration_text: str
                    'max': float(summary.get('max_hr', 0) or 0), 'max_at': str(summary.get('max_hr_time', '') or '-')}
 
     # The rhythm findings (predominant rhythm, AV / bundle branch blocks, AF,
-    # other episodes) only once "Auto Arrhythmia Detection" was clicked: the
-    # report's auto segments exist only then (_load_auto_segment_events)
-    try:
-        from .auto_segment_arrthymia_detection import is_auto_marking_enabled
-        f['auto_run'] = bool(is_auto_marking_enabled(session_dir))
-    except Exception:
-        f['auto_run'] = bool(auto_events)
+    # other episodes) when the auto segments could be read
+    # (auto_segments_read) -- with or without "Auto Arrhythmia Detection"
+    # clicked since 2026-12-30 (_load_auto_segment_events); was: only after
+    # the click
+    f['auto_run'] = bool(auto_events) or auto_segments_read(session_dir)
     asystole = _load_asystole_events(session_dir)
     f['predominant'] = _predominant_rhythm(auto_events, asystole, duration) if f['auto_run'] else None
 
@@ -6434,21 +6506,15 @@ def _findings_facts(L: dict, session_dir: str, summary: dict, duration_text: str
     f['conduction'] = sorted(conduction, key=lambda x: _findings_rank(x[0]))
     f['episodes'] = sorted(episodes, key=lambda x: _findings_rank(x[0]))
 
-    # AF / Flutter as page 1's box: the auto segments, burden = their time /
-    # the recording, the longest (the first of equal ones) at its start
-    af = [e for e in (auto_events or []) if _is_af_label(e.get('label', ''))]
+    # AF / Flutter as page 1's box: af_episodes (the auto segments and the
+    # ones marked by hand), af_summary's numbers -- burden = their time / the
+    # recording, the longest (the first of equal ones) at its start
+    af = af_episodes(session_dir, auto_events)
     if af:
-        def length(e):
-            return float(e.get('end_sec', 0.0) or 0.0) - float(e.get('start_sec', 0.0) or 0.0)
-        counts = {}
-        for e in af:
-            counts[str(e.get('label', ''))] = counts.get(str(e.get('label', '')), 0) + 1
-        total = sum(max(0.0, length(e)) for e in af)
-        longest = max(af, key=length)
-        f['af'] = {'labels': sorted(counts.items(), key=lambda x: -x[1]),
-                   'burden_pct': (total / duration * 100.0) if duration > 0 else 0.0,
-                   'total_sec': total, 'longest_sec': max(0.0, length(longest)),
-                   'longest_at': wall(float(longest.get('start_sec', 0.0) or 0.0))}
+        afs = af_summary(af, duration)
+        f['af'] = {'labels': afs['by_type'], 'burden_pct': afs['pct'],
+                   'total_sec': afs['total_sec'], 'longest_sec': afs['longest_sec'],
+                   'longest_at': wall(float(afs['longest_start']))}
 
     # Pauses (>= PAUSE_SEC) and the Longest RR, as the Heart Rate box: when
     # there is a pause, the longest one is the Longest RR (the same beats)
@@ -6560,7 +6626,7 @@ def _findings_sentences(f: dict) -> List[str]:
 
     if not f.get('auto_run'):
         out.append("Rhythm episodes (atrial fibrillation / flutter, AV blocks and others) were not assessed: "
-                   "Auto Arrhythmia Detection has not been run for this recording.")
+                   "the rhythm analysis could not be read for this recording.")
     elif f.get('predominant'):
         out.append(f"Predominant underlying rhythm was {b(escape(f['predominant']))}.")
 
@@ -6673,10 +6739,12 @@ def _findings_sentences(f: dict) -> List[str]:
             text = f"{b(f'{n:,}')} {beat_name}{'s' if n != 1 else ''}"
             if r:
                 text += f", including {b(f'{r:,}')} {rhythm_name}{'s' if r != 1 else ''}"
-            out.append(text + " were observed.")
+            # the verb goes with the beats: "1 ... beat was", "3 ... beats were"
+            out.append(text + (" was observed." if n == 1 else " were observed."))
     jp = int(esc.get('junctional_premature', 0) or 0)
     if jp:
-        out.append(f"{b(f'{jp:,}')} junctional premature beat{'s' if jp != 1 else ''} were observed.")
+        out.append(f"{b(f'{jp:,}')} junctional premature beat{'s' if jp != 1 else ''} "
+                   f"{'was' if jp == 1 else 'were'} observed.")
 
     p = f.get('paced')
     if p:
@@ -6931,11 +6999,15 @@ def _compute_interval_stats(session_dir: str, auto_segment_events=None) -> dict:
     by beat on the recording itself (pqrst_measure.interval_stats): one
     value per 10 s frame where it can be read for that frame's rhythm --
     no PR in AFib / VFib / Third-degree AV Block ..., no QT in Atrial
-    Flutter, nothing in a noisy or Unidentified frame. The Atrial Flutter
-    segments (auto or manual) count whether or not "Auto Arrhythmia
-    Detection" was clicked -- `auto_segment_events` only holds the auto
-    ones after the click (auto_segment_edits.rhythm_spans; 2026-12-08: QT
-    560 ms on a Flutter frame, its T end on an F wave). Was: the live
+    Flutter, nothing in a noisy or Unidentified frame. The rhythms count
+    whether or not "Auto Arrhythmia Detection" was clicked: the Atrial
+    Flutter segments, auto or manual, always (auto_segment_edits.
+    rhythm_spans; 2026-12-08: QT 560 ms on a Flutter frame, its T end on an
+    F wave), and `auto_segment_events` (_load_auto_segment_events) since
+    2026-12-30 -- before, it held the auto ones only after the click, so a
+    PR was still read in AFib, VT, SVT, VFib and third-degree AV block
+    frames there (pqrst_measure.NO_PR_RHYTHMS; 2026-12-23_12-22-57: PR mean
+    133 ms with those frames, 154 ms without them). Was: the live
     pipeline's metrics.jsonl values, which carried e.g. a PR in Atrial
     Fibrillation and a QT past the next beat at >= 120 bpm."""
     stats = {'pr_ms': [], 'qrs_ms': [], 'qt_ms': [], 'qtc_ms': []}

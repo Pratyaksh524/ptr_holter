@@ -493,7 +493,7 @@ class HolterInsightPanel(QFrame):
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'pause-label-2026-12-29'   # "Pause (>=2.0s)" (E99 (10))
+    _REPORT_CONTENT_VERSION = 'escape-grammar-2026-12-30'   # FINDINGS "1 ... beat was observed"; before: rhythms without the Auto Arrhythmia button, AF burden incl. manual (E100 (6))
 
     def _finish_build(self):
         self._building = False

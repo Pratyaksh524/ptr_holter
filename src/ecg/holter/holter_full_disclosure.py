@@ -1906,9 +1906,10 @@ class HolterFullDisclosureDialog(QDialog):
 
     def _persist_auto_marking_enabled(self):
         """Record on disk that auto arrhythmia marking was enabled for this
-        session, so generate_holter_report() (which loads fresh from disk,
-        not this live dialog) includes the same rule-based regions instead
-        of defaulting to plain NSR. See is_auto_marking_enabled."""
+        session, so the marks show again when Full Disclosure is opened
+        next (_restore_auto_marking_if_enabled). See is_auto_marking_enabled.
+        The report no longer depends on it (2026-12-30): it reads the auto
+        segments with or without this click."""
         try:
             from .auto_segment_arrthymia_detection import set_auto_marking_enabled
             ecgh_path = getattr(self._engine, 'ecgh_path', None)
@@ -1920,8 +1921,8 @@ class HolterFullDisclosureDialog(QDialog):
     def _clear_auto_marking_enabled(self):
         """Undo counterpart to _persist_auto_marking_enabled() -- called
         only when the "Auto Arrhythmia Detection" action itself is undone
-        (see _undo_last_action), so report generation goes back to plain
-        NSR too."""
+        (see _undo_last_action), so the marks stay hidden on the next open
+        too (the report is not changed by it since 2026-12-30)."""
         try:
             from .auto_segment_arrthymia_detection import clear_auto_marking_enabled
             ecgh_path = getattr(self._engine, 'ecgh_path', None)
@@ -2119,113 +2120,15 @@ class HolterFullDisclosureDialog(QDialog):
     def _go_to_time_dialog(self):
         """Go to Time (toolbar): the doctor types a clock time of the
         recording -- the local time "Capture Frame Time" shows -- and OK
-        moves the strip there (_go_to_time). Opens on the frame now on
-        screen. A recording under 24 h needs the time only: a time before
-        the start's clock time is the next date (a recording over midnight).
-        Longer ones also pick the day (D1, D2, ... = the dates the recording
-        covers). A time outside the recording is not taken: a message gives
-        the recording's span and the box opens again with what was typed."""
-        from datetime import timedelta
-        from datetime import time as clock_time
-        from PyQt5.QtCore import QTime
-        from PyQt5.QtWidgets import QComboBox, QMessageBox, QTimeEdit
-        from .panels.holter_hrv import themed_message_box
+        moves the strip there (_go_to_time). The dialog and its rules:
+        ask_recording_clock_time (shared with REPLAY's Goto Time since
+        2026-12-30); it opens on the frame now on screen."""
         reader = getattr(self._engine, '_reader', None)
         t0 = float(getattr(reader, 'start_time', 0.0) or 0.0)
         dur = float(getattr(self._engine, 'duration_sec', 0.0) or 0.0)
-        if t0 <= 0 or dur <= 0:
-            themed_message_box(self, QMessageBox.Information, "Go to Time",
-                               "This recording has no clock time to go to.")
-            return
-        rec_start = datetime.fromtimestamp(t0)
-        rec_end = datetime.fromtimestamp(t0 + dur)
-        first_sec = rec_start.replace(microsecond=0)      # the first second the strip shows
-        one_day = dur < 24 * 3600.0
-        days = []
-        d = rec_start.date()
-        while d <= rec_end.date():
-            days.append(d)
-            d += timedelta(days=1)
-        fmt = '%H:%M:%S' if len(days) == 1 else '%d-%m-%Y %H:%M:%S'
-        span = f"{rec_start.strftime(fmt)}  to  {rec_end.strftime(fmt)}"
-        now = datetime.fromtimestamp(t0 + float(getattr(self, '_current_start', 0.0) or 0.0))
-
-        # The REPLAY / Add Event popups' navy theme; each button styled on
-        # itself (a parent's stylesheet keeps a dialog's own button rules
-        # from reaching them -- panels.holter_hrv.style_box_buttons).
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Go to Time")
-        dlg.setModal(True)
-        dlg.setWindowFlags(dlg.windowFlags() & ~Qt.WindowContextHelpButtonHint)
-        dlg.setStyleSheet(
-            "QDialog { background: #0B1220; }"
-            "QLabel { color: #E6EDF7; font-size: 12px; background: transparent; }"
-            "QTimeEdit, QComboBox { background: #0B1322; color: #E6EDF7; border: 1px solid #243552;"
-            " border-radius: 6px; padding: 6px 8px; font-size: 15px; font-weight: 700;"
-            " selection-background-color: #1E3A5F; }"
-            "QTimeEdit:focus, QComboBox:focus, QComboBox:on { border-color: #2F80ED; background: #0F1A2E; }"
-            "QComboBox QAbstractItemView { background: #0F1A2E; color: #E6EDF7;"
-            " selection-background-color: #2F80ED; selection-color: #FFFFFF; border: 1px solid #243552; }")
-        lay = QVBoxLayout(dlg)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(10)
-        title = QLabel("Go to time (clock time of the recording)")
-        title.setStyleSheet("color: #E6EDF7; font-size: 13px; font-weight: 700; background: transparent;")
-        lay.addWidget(title)
-        rec_lbl = QLabel(f"Recording: {span}")
-        rec_lbl.setStyleSheet("color: #9AAECB; font-size: 12px; background: transparent;")
-        lay.addWidget(rec_lbl)
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        day_box = None
-        if not one_day:
-            day_box = QComboBox()
-            for i, day in enumerate(days):
-                day_box.addItem(f"D{i + 1}  {day.strftime('%d-%m-%Y')}")
-            day_box.setCurrentIndex(max(0, min(len(days) - 1, (now.date() - days[0]).days)))
-            row.addWidget(day_box)
-        time_edit = QTimeEdit()
-        time_edit.setDisplayFormat("HH:mm:ss")
-        time_edit.setTime(QTime(now.hour, now.minute, now.second))
-        time_edit.setMinimumWidth(130)
-        row.addWidget(time_edit, 1)
-        lay.addLayout(row)
-        btns = QHBoxLayout()
-        btns.addStretch(1)
-        ok_btn, cancel_btn = QPushButton("OK"), QPushButton("Cancel")
-        base = ("QPushButton { background: %s; color: #FFFFFF; border: 1px solid %s; border-radius: 6px;"
-                " padding: 6px 16px; min-width: 64px; font-size: 12px; font-weight: bold; }"
-                "QPushButton:hover { background: %s; border-color: #2F80ED; }")
-        ok_btn.setStyleSheet(base % ('#2F80ED', '#5EA4FF', '#4B96FA'))
-        cancel_btn.setStyleSheet(base % ('#13213A', '#243552', '#1A2C49'))
-        for b in (ok_btn, cancel_btn):
-            b.setCursor(Qt.PointingHandCursor)
-            btns.addWidget(b)
-        ok_btn.setDefault(True)
-        ok_btn.clicked.connect(dlg.accept)
-        cancel_btn.clicked.connect(dlg.reject)
-        lay.addLayout(btns)
-        time_edit.setFocus()
-        time_edit.selectAll()
-
-        while dlg.exec_() == QDialog.Accepted:
-            qt = time_edit.time()
-            hms = clock_time(qt.hour(), qt.minute(), qt.second())
-            if one_day:
-                target = datetime.combine(first_sec.date(), hms)
-                if target < first_sec:
-                    target += timedelta(days=1)          # after midnight
-            else:
-                target = datetime.combine(days[day_box.currentIndex()], hms)
-            offset = target.timestamp() - t0
-            # The first second shown starts before the recording's first
-            # sample (it starts at a fraction of a second): still in it.
-            if -1.0 < offset <= dur:
-                self._go_to_time(max(0.0, offset))
-                return
-            shown = target.strftime('%H:%M:%S' if one_day else '%d-%m-%Y %H:%M:%S')
-            themed_message_box(dlg, QMessageBox.Warning, "Go to Time",
-                               f"{shown} is not in this recording.\n\nRecording: {span}")
+        offset = ask_recording_clock_time(self, t0, dur, float(getattr(self, '_current_start', 0.0) or 0.0))
+        if offset is not None:
+            self._go_to_time(offset)
 
     def _go_to_time(self, offset_sec: float):
         """The strip's frame to start at `offset_sec` (s from the recording's
@@ -6994,6 +6897,125 @@ class HolterFullDisclosureDialog(QDialog):
 #                 c.set_data(x, np.zeros(expected_len, dtype=np.float32), beat_annotations=beat_annotations, start_sec=self._start_sec)
 # ============================================================================
 
+def ask_recording_clock_time(parent, t0, dur, now_offset=0.0):
+    """The Go to Time dialog: the doctor types a clock time of the
+    recording (the local time the screens show); returns where it is, s
+    from the recording's start, or None (Cancel, or no clock time). `t0`
+    the recording's start (epoch s), `dur` its length (s); the box opens on
+    `now_offset` s (the frame now on screen). A recording under 24 h needs
+    the time only: a time before the start's clock time is the next date
+    (a recording over midnight). Longer ones also pick the day (D1, D2, ...
+    = the dates the recording covers). A time outside the recording is not
+    taken: a message gives the recording's span and the box opens again
+    with what was typed.
+    Full Disclosure's Go to Time (HolterFullDisclosureDialog.
+    _go_to_time_dialog) and REPLAY's Goto Time (HolterReplayPanel.
+    _goto_time) both use it; it was Full Disclosure's own until
+    2026-12-30, when REPLAY's box -- elapsed time from the start, which
+    sent a clock time such as 12:34:03 to the end of the recording -- was
+    replaced by it."""
+    from datetime import timedelta
+    from datetime import time as clock_time
+    from PyQt5.QtCore import QTime
+    from PyQt5.QtWidgets import QComboBox, QMessageBox, QTimeEdit
+    from .panels.holter_hrv import themed_message_box
+    t0 = float(t0 or 0.0)
+    dur = float(dur or 0.0)
+    if t0 <= 0 or dur <= 0:
+        themed_message_box(parent, QMessageBox.Information, "Go to Time",
+                           "This recording has no clock time to go to.")
+        return None
+    rec_start = datetime.fromtimestamp(t0)
+    rec_end = datetime.fromtimestamp(t0 + dur)
+    first_sec = rec_start.replace(microsecond=0)      # the first second the strip shows
+    one_day = dur < 24 * 3600.0
+    days = []
+    d = rec_start.date()
+    while d <= rec_end.date():
+        days.append(d)
+        d += timedelta(days=1)
+    fmt = '%H:%M:%S' if len(days) == 1 else '%d-%m-%Y %H:%M:%S'
+    span = f"{rec_start.strftime(fmt)}  to  {rec_end.strftime(fmt)}"
+    now = datetime.fromtimestamp(t0 + max(0.0, min(float(now_offset or 0.0), dur)))
+
+    # The REPLAY / Add Event popups' navy theme; each button styled on
+    # itself (a parent's stylesheet keeps a dialog's own button rules
+    # from reaching them -- panels.holter_hrv.style_box_buttons).
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("Go to Time")
+    dlg.setModal(True)
+    dlg.setWindowFlags(dlg.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+    dlg.setStyleSheet(
+        "QDialog { background: #0B1220; }"
+        "QLabel { color: #E6EDF7; font-size: 12px; background: transparent; }"
+        "QTimeEdit, QComboBox { background: #0B1322; color: #E6EDF7; border: 1px solid #243552;"
+        " border-radius: 6px; padding: 6px 8px; font-size: 15px; font-weight: 700;"
+        " selection-background-color: #1E3A5F; }"
+        "QTimeEdit:focus, QComboBox:focus, QComboBox:on { border-color: #2F80ED; background: #0F1A2E; }"
+        "QComboBox QAbstractItemView { background: #0F1A2E; color: #E6EDF7;"
+        " selection-background-color: #2F80ED; selection-color: #FFFFFF; border: 1px solid #243552; }")
+    lay = QVBoxLayout(dlg)
+    lay.setContentsMargins(18, 16, 18, 16)
+    lay.setSpacing(10)
+    title = QLabel("Go to time (clock time of the recording)")
+    title.setStyleSheet("color: #E6EDF7; font-size: 13px; font-weight: 700; background: transparent;")
+    lay.addWidget(title)
+    rec_lbl = QLabel(f"Recording: {span}")
+    rec_lbl.setStyleSheet("color: #9AAECB; font-size: 12px; background: transparent;")
+    lay.addWidget(rec_lbl)
+    row = QHBoxLayout()
+    row.setSpacing(8)
+    day_box = None
+    if not one_day:
+        day_box = QComboBox()
+        for i, day in enumerate(days):
+            day_box.addItem(f"D{i + 1}  {day.strftime('%d-%m-%Y')}")
+        day_box.setCurrentIndex(max(0, min(len(days) - 1, (now.date() - days[0]).days)))
+        row.addWidget(day_box)
+    time_edit = QTimeEdit()
+    time_edit.setDisplayFormat("HH:mm:ss")
+    time_edit.setTime(QTime(now.hour, now.minute, now.second))
+    time_edit.setMinimumWidth(130)
+    row.addWidget(time_edit, 1)
+    lay.addLayout(row)
+    btns = QHBoxLayout()
+    btns.addStretch(1)
+    ok_btn, cancel_btn = QPushButton("OK"), QPushButton("Cancel")
+    base = ("QPushButton { background: %s; color: #FFFFFF; border: 1px solid %s; border-radius: 6px;"
+            " padding: 6px 16px; min-width: 64px; font-size: 12px; font-weight: bold; }"
+            "QPushButton:hover { background: %s; border-color: #2F80ED; }")
+    ok_btn.setStyleSheet(base % ('#2F80ED', '#5EA4FF', '#4B96FA'))
+    cancel_btn.setStyleSheet(base % ('#13213A', '#243552', '#1A2C49'))
+    for b in (ok_btn, cancel_btn):
+        b.setCursor(Qt.PointingHandCursor)
+        btns.addWidget(b)
+    ok_btn.setDefault(True)
+    ok_btn.clicked.connect(dlg.accept)
+    cancel_btn.clicked.connect(dlg.reject)
+    lay.addLayout(btns)
+    time_edit.setFocus()
+    time_edit.selectAll()
+
+    while dlg.exec_() == QDialog.Accepted:
+        qt = time_edit.time()
+        hms = clock_time(qt.hour(), qt.minute(), qt.second())
+        if one_day:
+            target = datetime.combine(first_sec.date(), hms)
+            if target < first_sec:
+                target += timedelta(days=1)          # after midnight
+        else:
+            target = datetime.combine(days[day_box.currentIndex()], hms)
+        offset = target.timestamp() - t0
+        # The first second shown starts before the recording's first
+        # sample (it starts at a fraction of a second): still in it.
+        if -1.0 < offset <= dur:
+            return max(0.0, offset)
+        shown = target.strftime('%H:%M:%S' if one_day else '%d-%m-%Y %H:%M:%S')
+        themed_message_box(dlg, QMessageBox.Warning, "Go to Time",
+                           f"{shown} is not in this recording.\n\nRecording: {span}")
+    return None
+
+
 class HolterToolHandlers:
     """
     Centralized button/tool handler implementations for Holter UI.
@@ -7085,13 +7107,23 @@ class HolterToolHandlers:
         parent._curr_speed_idx = next_s
         val = speeds[next_s]
         
+        # 12.5 as it is (was int(): 12 -- the magnifier draws at the strip's mm/s)
         for s in getattr(parent, "_ch_strips", []):
-            s.set_paper_speed(int(val))
+            s.set_paper_speed(val)
         if hasattr(parent, "_mini_strip"):
-            parent._mini_strip.set_paper_speed(int(val))
+            parent._mini_strip.set_paper_speed(val)
         if btn:
-            btn.setText(f"Paper speed:{val}mm/s")
-        
+            btn.setText(f"Paper speed:{val:g}mm/s")     # "50", "12.5" (was "50.0")
+
+        # The REPLAY panel: the frame's length from its Time-whole / Time-share
+        # and this speed together (HolterReplayPanel._frame_seconds), the
+        # replay reloaded there. Until 2026-12-30 the speed set 10 s x 25 / speed
+        # here and Time-whole / Time-share set 10 / 3.6 s on their own -- after
+        # 50 mm/s, Time-whole showed 10 s with the button still at 50 mm/s.
+        if hasattr(parent, "_apply_frame_length"):
+            parent._apply_frame_length()
+            return
+
         # Adjust strip_length_sec so the replay engine delivers the right amount of data.
         parent._strip_length_sec = 10.0 * (25.0 / max(1.0, float(val)))
         if getattr(parent, "_replay_engine", None):

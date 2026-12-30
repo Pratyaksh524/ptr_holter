@@ -2515,9 +2515,10 @@ class HolterMainWindow(QDialog):
         """EDIT SEGMENTS' list (2026-12-07, the user: segments, not the PVC /
         PAC events): the auto and manual segment rows of the report's Event
         Timeline (report_generator._build_timeline_events) -- auto segments
-        only after "Auto Arrhythmia Detection" was pressed (as Full
-        Disclosure; the doctor's label changes applied, deleted ones left
-        out), Asystole (not gated by that button) and manual segments. Its
+        (the doctor's label changes applied, deleted ones left out; read
+        whether or not "Auto Arrhythmia Detection" was pressed since
+        2026-12-30, as the report -- was: only after the click, as Full
+        Disclosure's marks), Asystole and manual segments. Its
         Normal Sinus Rhythm rows and manual beat rows are left out (the
         user, 2026-12-07: only auto and manual marked segments). A start
         row and its end row become one row. Each row: 'timestamp' /

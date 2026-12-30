@@ -858,10 +858,13 @@ class HolterExpertReviewPanel(QWidget):
         `a`), its middle when shorter than twice that."""
         return float(a) + min(_SPAN_VIEW_SEC, max(0.0, float(b) - float(a)) / 2.0)
 
-    def _build_targets(self, summary, stats, got, start_epoch):
+    @classmethod
+    def _build_targets(cls, summary, stats, got, start_epoch):
         """{row name: [(time s, what it is)]}: where a click on the row takes
         the replay -- the time goes to the middle of the 12 leads -- read
-        from the same data as the row's value:
+        from the same data as the row's value (REPLAY's table rows and tiles
+        use it too, on the class, since 2026-12-30 -- HolterReplayPanel.
+        _refresh_targets):
           - one moment (the row's own time): Max / Min HR and Sinus Max / Min
             HR -- the middle of their HR_AVG_BEATS-beat stretch (the time in
             the row is its first beat); Longest RR -- the middle of the R-R,
@@ -883,8 +886,8 @@ class HolterExpertReviewPanel(QWidget):
         nor has any row while the recording is not analysed (no report
         numbers), except the ST / T / axis rows."""
         out = {}
-        clock = lambda t: self._clock(t, start_epoch)
-        span = self._span_middle
+        clock = lambda t: cls._clock(t, start_epoch)
+        span = cls._span_middle
         dur = lambda sec: f"{int(sec) // 3600:02d}:{(int(sec) % 3600) // 60:02d}:{int(sec) % 60:02d}"
         if stats:
             from ..report_generator import HR_AVG_BEATS
