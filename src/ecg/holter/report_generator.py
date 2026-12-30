@@ -4958,7 +4958,8 @@ def _generate_pdf_report(session_dir, patient_info, summary, output_path, settin
         print(f"[HolterReport] HRT REPORT page skipped: {_hrt_e}")
 
     #    ECG STRIPS (2026-12-11, the user): the strips added in Full Disclosure
-    #    (Add Event) and the auto strips (Max / Min HR, pause, V / SV runs, AF;
+    #    (Add Event) and the auto strips (Max / Min HR, pause, V / SV runs,
+    #    sinus brady / tachy, AF and Flutter -- one strip each since 2026-12-30;
     #    the Max ST strips are on the ST ANALYSIS pages since 2026-12-28, E94)
     #    on the pages just above Full Disclosure -- report_strips.py
     #    (strip_flowables); no strips, no pages. Not drawn when unticked in
