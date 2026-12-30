@@ -8,7 +8,7 @@ Screens:
   1. HolterStartDialog        - patient info + duration + start
   2. HolterStatusBar          - REC indicator, elapsed, live BPM, arrhythmia ticker
   3. HolterSummaryCards       - KPI cards (Avg HR, Min/Max, Beats, Pauses, Quality, SDNN)
-  4. HolterOverviewPanel      - full stats table (Name/Value pairs)
+  4. HolterExpertReviewPanel  - OVERVIEW tab: RR trend, Lorenz, templates, 12 leads, summary table
   5. HolterHRVPanel           - HRV table per hour + bottom stats strip
   6. HolterReplayPanel        - RR scatter/Lorenz + scrub slider + ECG strip
   7. HolterEventsPanel        - Arrhythmia events list with strip nav
@@ -1195,7 +1195,7 @@ class HolterSummaryCards(QFrame):
         self._relayout_cards()
 
 from .panels.holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas, HolterRRTrendCanvas, HRTrendCanvas
-from .panels.holter_overview import HolterOverviewPanel, HolterExpertReviewPanel
+from .panels.holter_overview import HolterExpertReviewPanel
 from .panels.holter_replay import HolterReplayPanel
 from .panels.holter_template import HolterBeatTemplatePanel, TemplateCardWidget, _TemplateMetricCard
 from .panels.holter_histogram import HolterHistogramPanel

@@ -13,7 +13,7 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QThread, QTimer, Qt, QObject, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QPixmap
+from PyQt5.QtGui import QBrush, QColor, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QAbstractItemView, QButtonGroup, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
@@ -45,7 +45,6 @@ from ..holter_helpers import (
 )
 
 from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, MagnifierOverlay, STCanvas, STTMarkerCanvas, HolterRRTrendCanvas, HRTrendCanvas
-from .holter_widgets import ECTOPIC_MARK_COLORS
 from .holter_lorenz import FreehandLorenzCanvas, RRTrendCanvas
 
 # 4. HOLTER OVERVIEW PANEL
@@ -72,110 +71,19 @@ _ROW_ARTIFACT = "Artifact beats (not counted)"
 _ROW_AF_HR = "AF / AFL average HR"
 _ROW_AF_BURDEN = "AF / AFL burden"
 
-class HolterOverviewPanel(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setStyleSheet(f"background:{UI_BG};")
-        self._build_ui()
-
-    def _find_template_host(self):
-        parent = self.parentWidget()
-        while parent is not None:
-            if hasattr(parent, "_show_template_card_menu"):
-                return parent
-            parent = parent.parentWidget()
-        window = self.window()
-        if window is not None and hasattr(window, "_show_template_card_menu"):
-            return window
-        return None
-    def _build_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(8)
-
-        title = QLabel("Overview")
-        title.setStyleSheet(
-            f"color:{UI_TEXT};font-size:14px;font-weight:700;background:{UI_PANEL_ALT};"
-            f"padding:8px;border-radius:6px;border:1px solid {UI_BORDER};"
-        )
-        layout.addWidget(title)
-
-        self._table = QTableWidget(0, 2)
-        self._table.setHorizontalHeaderLabels(["Name", "Value"])
-        self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self._table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self._table.setStyleSheet(_table_style())
-        self._table.setAlternatingRowColors(True)
-        self._table.verticalHeader().setVisible(False)
-        self._table.setEditTriggers(QTableWidget.NoEditTriggers)
-        layout.addWidget(self._table, 1)
-
-    def update_summary(self, s: dict):
-        rows = [
-            ("Total Beats",          f"{s.get('total_beats', 0):,}"),
-            ("AVG Heart Rate",       f"{s.get('avg_hr', 0):.0f} bpm"),
-            ("Max HR",               f"{s.get('max_hr', 0):.0f} bpm"),
-            ("Min HR",               f"{s.get('min_hr', 0):.0f} bpm"),
-            ("Sinus Max HR",         f"{s.get('max_hr', 0):.0f} bpm"),
-            ("Sinus Min HR",         f"{s.get('min_hr', 0):.0f} bpm"),
-            ("Longest RR Interval",  f"{s.get('longest_rr_ms', 0)/1000:.2f}s"),
-            ("RRI (>=2.0s)",          str(pauses)),
-            ("Tachycardia Beats",    str(s.get('tachy_beats', 0))),
-            ("Bradycardia Beats",    str(s.get('brady_beats', 0))),
-            ("Ventricular Beats",    str(s.get('ve_beats', 0))),
-            ("Supraventricular Beats", str(s.get('sve_beats', 0))),
-            ("Template Clusters",    str(s.get('template_count', 0))),
-            ("X Total",              str(s.get('pauses', 0))),
-            ("SDNN (HRV)",           f"{s.get('sdnn', 0):.1f} ms"),
-            ("rMSSD (HRV)",          f"{s.get('rmssd', 0):.1f} ms"),
-            ("pNN50 (HRV)",          f"{s.get('pnn50', 0):.2f}%"),
-            ("ST Elevation",         "-"),
-            ("ST Depression",        "-"),
-            ("Signal Quality",       f"{s.get('avg_quality', 1.0)*100:.1f}%"),
-            ("Chunks Analyzed",      str(s.get('chunks_analyzed', 0))),
-        ]
-        self._table.setRowCount(len(rows))
-        for i, (name, value) in enumerate(rows):
-            ni = QTableWidgetItem(name)
-            ni.setForeground(QColor(UI_MUTED))
-            ni.setBackground(QColor(UI_PANEL if i % 2 == 0 else UI_PANEL_ALT))
-            vi = QTableWidgetItem(value)
-            vi.setForeground(QColor(UI_TEXT))
-            vi.setBackground(QColor(UI_PANEL if i % 2 == 0 else UI_PANEL_ALT))
-            vi.setFont(QFont("Arial", 12, QFont.Bold))
-            self._table.setItem(i, 0, ni)
-            self._table.setItem(i, 1, vi)
-        self._table.resizeRowsToContents()
-
-
 # 4b. HOLTER EXPERT REVIEW PANEL
-class _MarkedStrip(ECGStripCanvas):
-    """An OVERVIEW strip (holter_widgets.ECGStripCanvas, the waves plain
-    green as before) with, drawn on top (2026-12-29, E99 (7); the user: the
-    12 leads showed no letter, "you cannot tell which beat is the PVC"):
-      - the letters Full Disclosure writes over its marked beats -- V, S,
-        VE, AE, JE, JP (holter_full_disclosure.ectopic_mark_code), in its
-        colours (holter_widgets.ECTOPIC_MARK_COLORS) -- and, `times` True,
-        each one's system time where there is room (Lead I, as Full
-        Disclosure); a letter that would overlap the one before is left out;
-      - a dashed box over `box` (start s, end s): on the rhythm strip, the
-        10 s the 12 leads show.
-    Times / x from the strip's own data (set_data's start_sec, 500 Hz,
-    spread over the full width as ECGStripCanvas draws it)."""
+class _BoxedStrip(ECGStripCanvas):
+    """The OVERVIEW rhythm strip (holter_widgets.ECGStripCanvas, the waves
+    plain green) with a dashed box over `box` (start s, end s): the 10 s
+    the 12 leads show (2026-12-29, E99 (7)). x from the strip's own data
+    (set_data's start_sec, 500 Hz, spread over the full width as
+    ECGStripCanvas draws it). It and Lead I also wrote Full Disclosure's
+    beat letters (V, S, JP ...) until 2026-12-30, when the user had them
+    taken out of OVERVIEW ("Overview me se hta do ye bss")."""
 
-    def __init__(self, *args, times=True, **kwargs):
+    def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._ov_times = times
-        self._ov_mark_t = np.zeros(0)       # the recording's marked beats, s (sorted)
-        self._ov_mark_code = []             # their letters
-        self._ov_start_epoch = None
         self._ov_box = None
-
-    def set_overview_marks(self, times, codes, start_epoch):
-        self._ov_mark_t = np.asarray(times, dtype=float)
-        self._ov_mark_code = list(codes)
-        self._ov_start_epoch = start_epoch
-        self.update()
 
     def set_overview_box(self, box):
         self._ov_box = box
@@ -185,62 +93,24 @@ class _MarkedStrip(ECGStripCanvas):
         super().paintEvent(event)
         data = getattr(self, '_data', None)
         n = 0 if data is None else len(data)
-        if n < 2:
+        if n < 2 or self._ov_box is None:
             return
-        from PyQt5.QtGui import QFontMetrics
         fs = float(getattr(self, '_fs', 500) or 500)
         s0 = float(getattr(self, '_start_sec', 0.0) or 0.0)
-        s1 = s0 + n / fs
         w, h = self.width(), self.height()
         x_of = lambda t: (t - s0) * fs * (w / (n - 1))
+        xa, xb = max(0.0, x_of(self._ov_box[0])), min(w - 1.0, x_of(self._ov_box[1]))
+        if xb <= xa:
+            return
         p = QPainter(self)
         try:
             p.setRenderHint(QPainter.Antialiasing, True)
-            if self._ov_box is not None:
-                xa, xb = max(0.0, x_of(self._ov_box[0])), min(w - 1.0, x_of(self._ov_box[1]))
-                if xb > xa:
-                    pen = QPen(QColor(UI_TEXT))
-                    pen.setStyle(Qt.DashLine)
-                    pen.setWidthF(1.2)
-                    p.setPen(pen)
-                    p.setBrush(Qt.NoBrush)
-                    p.drawRect(QRect(int(xa), 1, int(xb - xa), h - 3))
-            if not self._ov_mark_t.size:
-                return
-            i0, i1 = np.searchsorted(self._ov_mark_t, [s0, s1], side='left')
-            palette = ECTOPIC_MARK_COLORS[
-                'graph' if 'graph' in (getattr(self, '_theme_mode', 'dark'), getattr(self, '_display_theme_mode', 'dark'))
-                else 'dark']
-            shown = [(float(t), c) for t, c in zip(self._ov_mark_t[i0:i1], self._ov_mark_code[i0:i1]) if c in palette]
-            if not shown:
-                return
-            letter_font = QFont(self.font())
-            letter_font.setBold(True)
-            letter_font.setPointSize(10 if self._ov_times else 8)
-            time_font = QFont(self.font())
-            time_font.setPointSize(8)
-            fm, tfm = QFontMetrics(letter_font), QFontMetrics(time_font)
-            base = fm.ascent() + 1
-            left = [x_of(t) - fm.horizontalAdvance(c) / 2.0 for t, c in shown]
-            last_right = -1e9
-            for k, (t, c) in enumerate(shown):
-                if left[k] < last_right + 2:
-                    continue
-                p.setFont(letter_font)
-                p.setPen(QColor(palette[c]))
-                p.drawText(int(left[k]), base, c)
-                right = left[k] + fm.horizontalAdvance(c)
-                if self._ov_times and self._ov_start_epoch:
-                    try:
-                        txt = datetime.fromtimestamp(float(self._ov_start_epoch) + t).strftime('%H:%M:%S')
-                    except (TypeError, ValueError, OSError):
-                        txt = ''
-                    limit = left[k + 1] - 4 if k + 1 < len(shown) else w
-                    if txt and right + 3 + tfm.horizontalAdvance(txt) <= limit:
-                        p.setFont(time_font)
-                        p.drawText(int(right + 3), base, txt)
-                        right += 3 + tfm.horizontalAdvance(txt)
-                last_right = right
+            pen = QPen(QColor(UI_TEXT))
+            pen.setStyle(Qt.DashLine)
+            pen.setWidthF(1.2)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(QRect(int(xa), 1, int(xb - xa), h - 3))
         finally:
             p.end()
 
@@ -279,12 +149,16 @@ class HolterExpertReviewPanel(QWidget):
         # the full recording's R-R in 1 min chunks on a 48 h axis (holter_lorenz.RRTrendCanvas);
         # a click takes the replay to that time (_on_trend_time_clicked), the
         # line on it is where the 12 leads are (set_replay_frame); the minute
-        # under the mouse at the top right (set_hover_readout, as REPLAY's)
+        # under the mouse at the top right (set_hover_readout, as REPLAY's);
+        # a drag or the mouse wheel zooms the time axis, "Reset zoom" shows
+        # the whole 48 h again (set_zoomable, as REPLAY's; E99 (12))
         self._rr_trend_full = RRTrendCanvas(title="RR Interval Trend (Full Recording)")
         self._rr_trend_full.time_clicked.connect(self._on_trend_time_clicked)
         self._rr_trend_full.setCursor(Qt.PointingHandCursor)
-        self._rr_trend_full.setToolTip("Click: show that time in the 12 leads")
+        self._rr_trend_full.setToolTip("Click: show that time in the 12 leads\n"
+                                       "Drag or mouse wheel: zoom the time axis")
         self._rr_trend_full.set_hover_readout(True)
+        self._rr_trend_full.set_zoomable(True)
         trend_l.addWidget(self._rr_trend_full)
         layout.addWidget(trend_card)
 
@@ -399,9 +273,7 @@ class HolterExpertReviewPanel(QWidget):
         self._expert_lead_strips = {}  # lead_name -> ECGStripCanvas
         for lead in self._lead_names_12:
             # Expert/Overview mode: disable ALL coloring (disable_all_coloring=True) - no arrhythmia colors, just green
-            # Lead I also writes Full Disclosure's beat letters + times over it (_MarkedStrip)
-            strip_cls = _MarkedStrip if lead == "I" else ECGStripCanvas
-            strip = strip_cls(height=60, color="#00FF00", pen_width=0.9, lead_name=lead, show_vertical_lines=False, show_annotations=False, disable_all_coloring=True)
+            strip = ECGStripCanvas(height=60, color="#00FF00", pen_width=0.9, lead_name=lead, show_vertical_lines=False, show_annotations=False, disable_all_coloring=True)
             strip.set_gain(1.0)
             strip.setMinimumHeight(36)
             strip.setMaximumHeight(16777215)
@@ -413,7 +285,7 @@ class HolterExpertReviewPanel(QWidget):
 
         # Rhythm strip at bottom (Lead II) - also disable vertical lines and ALL coloring;
         # _RHYTHM_CONTEXT_SEC of Lead II around the 12 leads' frame, that frame
-        # in a dashed box, the beat letters (_MarkedStrip, _set_rhythm_context);
+        # in a dashed box (_BoxedStrip, _set_rhythm_context);
         # was the same 10 s as the Lead II row. Its time on the right (_update_head).
         rhythm_head = QHBoxLayout()
         rhythm_head.setSpacing(10)
@@ -428,7 +300,7 @@ class HolterExpertReviewPanel(QWidget):
         rhythm_head.addWidget(rhythm_ttl)
         rhythm_head.addWidget(self._rhythm_hint, 1)
         center_l.addLayout(rhythm_head)
-        self._mini = _MarkedStrip(height=40, color="#00AA00", pen_width=0.9, show_vertical_lines=False, show_annotations=False, disable_all_coloring=True, times=False)
+        self._mini = _BoxedStrip(height=40, color="#00AA00", pen_width=0.9, show_vertical_lines=False, show_annotations=False, disable_all_coloring=True)
         self._mini.setMinimumHeight(44)
         self._mini.setMaximumHeight(64)
         center_l.addWidget(_lead_row("II", self._mini, "ovRhythmRow"))
@@ -516,8 +388,6 @@ class HolterExpertReviewPanel(QWidget):
         if sd:
             from ..lorenz_beats import saved_beat_classes
             got = saved_beat_classes(sd)
-        # Full Disclosure's beat letters on Lead I and the rhythm strip
-        self._set_beat_marks(got[0] if got is not None else None, start_epoch)
         if got is not None:
             self._rr_trend_full.set_beats(got[0], got[1], start_epoch)
 
@@ -965,21 +835,6 @@ class HolterExpertReviewPanel(QWidget):
         self._rhythm_hint.setText(
             join(f"Lead II  {self._clock(rs[0], start)} \u2013 {self._clock(rs[1], start)}", "dashed box = 12-lead frame")
             if rs else join("Lead II, the 12-lead frame"))
-
-    def _set_beat_marks(self, beats, start_epoch):
-        """Full Disclosure's beat letters (holter_full_disclosure.
-        ectopic_mark_code) of the recording's beats (lorenz_beats.
-        saved_beat_classes -- the detector's, the doctor's labels applied)
-        on Lead I and the rhythm strip (_MarkedStrip); none without beats."""
-        times, codes = [], []
-        if beats:
-            from ..holter_full_disclosure import ectopic_mark_code
-            marks = sorted((float(b.get('timestamp', 0.0) or 0.0), c) for b in beats
-                           for c in (ectopic_mark_code(b),) if c)
-            times, codes = [m[0] for m in marks], [m[1] for m in marks]
-        for strip in (self._expert_lead_strips.get("I"), self._mini):
-            if isinstance(strip, _MarkedStrip):
-                strip.set_overview_marks(times, codes, start_epoch)
 
     # -- the rows and the trend as a way into the ECG (2026-12-29, the user:
     # "RR trend aur table rows clickable kr do", E99 items 4 / 6) -----------------

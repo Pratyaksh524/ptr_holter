@@ -93,8 +93,9 @@ def ectopic_mark_code(beat):
     detector beat, the doctor's labels applied) on lead I, or None for a
     beat it leaves unmarked (N and the rest): 'VE' / 'AE' / 'JE' for an
     escape beat (escape_detection), 'JP' for a junctional premature one,
-    else 'V' / 'S' for a PVC / PAC. OVERVIEW's 12 leads and rhythm strip
-    write the same letters (2026-12-29, E99 (7))."""
+    else 'V' / 'S' for a PVC / PAC. (OVERVIEW's Lead I and rhythm strip
+    wrote the same letters from 2026-12-29, E99 (7), until the user had
+    them taken out of OVERVIEW on 2026-12-30.)"""
     escape_type = str(beat.get('escape_type') or '').lower()
     if escape_type in ('ventricular', 'atrial', 'junctional'):
         return {'ventricular': 'VE', 'atrial': 'AE', 'junctional': 'JE'}[escape_type]

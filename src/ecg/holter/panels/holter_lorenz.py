@@ -118,7 +118,9 @@ class RRTrendCanvas(HolterRRTrendCanvas):
     time and mean heart rate / R-R with the shortest - longest (OVERVIEW and
     REPLAY). Below _COMPACT_H px high (REPLAY and LORENZ on short screens)
     the title row and the hour labels take less height, so the plot keeps
-    more of it."""
+    more of it. set_zoomable (OVERVIEW and REPLAY, 2026-12-30): a drag
+    across the plot or the mouse wheel zooms the time axis, a "Reset zoom"
+    chip goes back to the whole axis; the other trends stay as they were."""
 
     # a left click inside the recording's part of the axis: that time, s
     # from the start (no minute snapping; outside the recording: nothing)
@@ -131,6 +133,11 @@ class RRTrendCanvas(HolterRRTrendCanvas):
     _MIN_COVER = 0.5                    # of a minute (inside the recording) its R-Rs must cover
     _AXIS_HOURS = 48
     _COMPACT_H = 90                     # below this height: a thinner title row and hour-label row
+    _ZOOM_MIN_SEC = 300.0               # the narrowest zoom: 5 min (5 of the 1 min values)
+    _DRAG_PX = 6                        # a press moved this far: a zoom drag, not a click
+    _WHEEL_STEP = 0.8                   # a wheel notch in: the shown span x 0.8 (out: / 0.8)
+    # the zoomed axis's label steps, s: the smallest that leaves each label room
+    _TICK_STEPS = (60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600)
 
     def __init__(self, parent=None, title: str = ""):
         super().__init__(parent, title=title)
@@ -140,6 +147,11 @@ class RRTrendCanvas(HolterRRTrendCanvas):
         self._cursor = None             # the replay position, s from the start (set_cursor)
         self._hover_on = False          # set_hover_readout
         self._hover = None              # the time under the mouse, s from the start
+        self._zoomable = False          # set_zoomable
+        self._view = None               # the zoomed span (a, b), s from the start; None: the whole axis
+        self._press_x = None            # a left press in the plot (zoomable): a click or a drag, on release
+        self._drag_x = None             # the drag's moving end, px, once it is a drag
+        self._reset_rect = None         # the "Reset zoom" chip while zoomed (paintEvent), for its click
 
     # -- data ---------------------------------------------------------------
     def set_beats(self, beats, classes, start_epoch=None):
@@ -166,13 +178,17 @@ class RRTrendCanvas(HolterRRTrendCanvas):
         self._set_rr(rr, start_epoch, max((t for t, _ in raw), default=0.0))
 
     def _set_rr(self, rr, start_epoch, t_end: float):
-        """The minutes of the R-Rs `rr` [(t of the beat ending it, ms)]."""
+        """The minutes of the R-Rs `rr` [(t of the beat ending it, ms)]. A
+        zoom (set_zoomable) stays for the same recording, not another."""
+        old_t0 = self._t0
         try:
             t0 = float(start_epoch)
             self._t0 = t0 if t0 > 1e9 else None
         except (TypeError, ValueError):
             self._t0 = None
         self._t_end = float(t_end)
+        if self._view is not None:
+            self._set_view(self._view if self._t0 == old_t0 else None)
         self._minutes = None
         self._points, self._values = [], []
         if rr:
@@ -201,6 +217,13 @@ class RRTrendCanvas(HolterRRTrendCanvas):
 
     # -- axis ---------------------------------------------------------------
     def _axis(self):
+        """(axis start, axis length) in s from the recording start: the
+        zoomed span (set_zoomable), else the whole axis (_full_axis)."""
+        if self._view is not None:
+            return self._view[0], self._view[1] - self._view[0]
+        return self._full_axis()
+
+    def _full_axis(self):
         """(axis start, axis length) in s from the recording start: from the
         starting clock hour, _AXIS_HOURS -- longer only for a longer
         recording (to its last hour)."""
@@ -232,16 +255,72 @@ class RRTrendCanvas(HolterRRTrendCanvas):
 
     def mousePressEvent(self, event):
         """time_clicked with the clicked time when it is inside the plot and
-        the recording (0 .. the last beat), then the parent's (clicked)."""
+        the recording (0 .. the last beat), then the parent's (clicked).
+        Zoomable (set_zoomable): the "Reset zoom" chip shows the whole axis;
+        a press in the plot waits for its release -- a click gives
+        time_clicked then, a drag zooms (mouseReleaseEvent)."""
         if event.button() == Qt.LeftButton:
             rect = self._plot_rect()
             x = float(event.pos().x())
-            if rect.width() > 0 and rect.left() <= x <= rect.right():
+            if self._zoomable:
+                if self._reset_rect is not None and self._reset_rect.contains(QPointF(event.pos())):
+                    self._press_x = self._drag_x = None
+                    self._set_view(None)
+                    event.accept()
+                    return
+                if rect.width() > 0 and rect.left() <= x <= rect.right():
+                    self._press_x = x
+            elif rect.width() > 0 and rect.left() <= x <= rect.right():
                 a0, length = self._axis()
                 t = a0 + (x - rect.left()) / rect.width() * length
                 if 0.0 <= t <= self._t_end:
                     self.time_clicked.emit(float(t))
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        """Zoomable: the press was a click -- time_clicked with the pressed
+        time (inside the recording) -- or a drag: the dragged span shown (at
+        least _ZOOM_MIN_SEC); dragged back to under _DRAG_PX: neither."""
+        if event.button() == Qt.LeftButton and self._press_x is not None:
+            x0, x1 = self._press_x, self._drag_x
+            self._press_x = self._drag_x = None
+            rect = self._plot_rect()
+            if rect.width() > 0:
+                a0, length = self._axis()
+                t_of = lambda x: a0 + (x - rect.left()) / rect.width() * length
+                if x1 is None:
+                    t = t_of(x0)
+                    if 0.0 <= t <= self._t_end:
+                        self.time_clicked.emit(float(t))
+                elif abs(x1 - x0) >= self._DRAG_PX:
+                    self._set_view((t_of(x0), t_of(x1)))
+            self.update()
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event):
+        """Zoomable: a notch in shows _WHEEL_STEP of the span around the
+        mouse's time (down to _ZOOM_MIN_SEC), a notch out the span /
+        _WHEEL_STEP, up to the whole axis -- as the LORENZ plot's wheel, which
+        stops at the view it opens with (E83). Not zoomed, the wheel out
+        goes on to the page (REPLAY's scroll area on a small window)."""
+        if not self._zoomable:
+            super().wheelEvent(event)
+            return
+        steps = event.angleDelta().y() / 120.0
+        rect = self._plot_rect()
+        if steps == 0 or (steps < 0 and self._view is None) or rect.width() <= 0:
+            event.ignore()
+            return
+        try:
+            mx = float(event.position().x())
+        except AttributeError:
+            mx = float(event.pos().x())
+        a0, length = self._axis()
+        frac = (min(max(mx, rect.left()), rect.right()) - rect.left()) / rect.width()
+        t = a0 + frac * length
+        span = max(self._ZOOM_MIN_SEC, length * self._WHEEL_STEP ** steps)
+        self._set_view((t - frac * span, t + (1.0 - frac) * span))
+        event.accept()
 
     def time_of(self, index: int):
         """The time (s from the start) of minute `index` of clicked: the
@@ -268,6 +347,62 @@ class RRTrendCanvas(HolterRRTrendCanvas):
         if px(old) != px(t):
             self.update()
 
+    # -- zoom on the time axis (set_zoomable) --------------------------------
+    def set_zoomable(self, on=True):
+        """Zoom on the time axis (OVERVIEW, REPLAY; 2026-12-30, E99 (12): a
+        28 min recording is ~1% of the 48 h axis, a click there only good to
+        ~1.5 min): a drag across the plot shows the dragged span, the mouse
+        wheel zooms in / out around the mouse, a "Reset zoom" chip at the
+        top shows the whole axis again. A click still gives time_clicked, on
+        its release (a press may become a drag). The LORENZ, ST and HR Trend
+        utility trends do not call it: they stay as they were."""
+        self._zoomable = bool(on)
+        if not self._zoomable:
+            self._press_x = self._drag_x = None
+            self._set_view(None)
+
+    def _set_view(self, view):
+        """Show the span `view` (a, b) s from the start: at least
+        _ZOOM_MIN_SEC, slid inside the whole axis; None, or a span as long
+        as the whole axis: the whole axis (not zoomed)."""
+        if view is not None:
+            f0, flen = self._full_axis()
+            a, b = sorted(float(v) for v in view)
+            if b - a >= flen - 1e-6:
+                view = None
+            else:
+                if b - a < self._ZOOM_MIN_SEC:
+                    mid = (a + b) / 2.0
+                    a, b = mid - self._ZOOM_MIN_SEC / 2.0, mid + self._ZOOM_MIN_SEC / 2.0
+                shift = max(0.0, f0 - a) - max(0.0, b - (f0 + flen))
+                view = (a + shift, b + shift)
+        if view != self._view:
+            self._view = view
+            self.update()
+
+    def _zoom_ticks(self, a0, length, width, fm):
+        """The zoomed axis's label times, s from the start: on the clock
+        (12:30, 12:45 ...) every _TICK_STEPS step that leaves each label
+        room."""
+        most = max(2, int(width // (fm.horizontalAdvance("00:00") + 24)))
+        step = next((s for s in self._TICK_STEPS if length / s <= most), self._TICK_STEPS[-1])
+        base = 0.0
+        if self._t0 is not None:        # the start, s past its local midnight
+            st = datetime.fromtimestamp(self._t0)
+            base = st.hour * 3600 + st.minute * 60 + st.second + st.microsecond / 1e6
+        k0 = math.ceil((a0 + base) / step)
+        k1 = math.floor((a0 + length + base) / step)
+        return [k * step - base for k in range(k0, k1 + 1)]
+
+    def _drag_text(self):
+        """The readout while a zoom is dragged: the span's clock times and length."""
+        rect = self._plot_rect()
+        a0, length = self._axis()
+        ta, tb = sorted(a0 + (x - rect.left()) / rect.width() * length for x in (self._press_x, self._drag_x))
+        mins = int(round(max(tb - ta, self._ZOOM_MIN_SEC) / 60.0))
+        dur = f"{mins // 60}h {mins % 60:02d}m" if mins >= 60 else f"{mins} min"
+        return f"Zoom  {self._clock_text(ta)} \u2013 {self._clock_text(tb)}  \u00B7  {dur}"
+
     # -- the minute under the mouse (set_hover_readout) ----------------------
     def set_hover_readout(self, on=True):
         """While the mouse is over the plot: a dashed line there and, at the
@@ -286,6 +421,12 @@ class RRTrendCanvas(HolterRRTrendCanvas):
             self.update()
 
     def mouseMoveEvent(self, event):
+        if self._press_x is not None and event.buttons() & Qt.LeftButton:     # a zoom drag (set_zoomable)
+            rect = self._plot_rect()
+            x = min(max(float(event.pos().x()), rect.left()), rect.right())
+            if self._drag_x is not None or abs(x - self._press_x) >= self._DRAG_PX:
+                self._drag_x = x
+                self.update()
         if self._hover_on:
             rect = self._plot_rect()
             x = float(event.pos().x())
@@ -359,7 +500,23 @@ class RRTrendCanvas(HolterRRTrendCanvas):
         grid = QPen(QColor(255, 255, 255, 18), 1)
         # the minute under the mouse in place of the note (set_hover_readout)
         readout = self._hover_text(hr) if self._hover_on else ""
+        if self._drag_x is not None:    # a zoom drag: the span it will show
+            readout = self._drag_text()
         note = readout or "1 min mean  \u00B7  band: min \u2013 max"
+        self._reset_rect = None
+        if self._view is not None:      # zoomed: the chip back to the whole axis, right of the title
+            p.setFont(QFont("Segoe UI", 8 if compact else 9, QFont.Bold))
+            cx = 12 + p.fontMetrics().horizontalAdvance(title) + 10
+            p.setFont(QFont("Segoe UI", 8))
+            self._reset_rect = QRectF(cx, 1, fm.horizontalAdvance("Reset zoom") + 14,
+                                      min(fm.height() + 2, rect.top() - 3))
+            p.setPen(QPen(QColor(0, 255, 0, 170), 1))
+            p.setBrush(QColor(0, 255, 0, 34))
+            p.drawRoundedRect(self._reset_rect, 3, 3)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QColor("#FFFFFF"))
+            p.drawText(self._reset_rect, Qt.AlignCenter, "Reset zoom")
+            note = fm.elidedText(note, Qt.ElideLeft, max(0, int(rect.right() - self._reset_rect.right() - 10)))
         p.setPen(QColor("#FFFFFF") if readout else label)
         p.drawText(int(rect.right() - fm.horizontalAdvance(note)), top_y, note)
         p.setPen(QPen(QColor("#243242"), 1))
@@ -386,7 +543,7 @@ class RRTrendCanvas(HolterRRTrendCanvas):
         step_h = 4 if hours <= 48 else 6
         start_hour = datetime.fromtimestamp(self._t0 + a0).hour if self._t0 is not None else 0
         x_of = lambda sec: rect.left() + (sec - a0) / length * rect.width()
-        for h in range(hours + 1):
+        for h in range(hours + 1) if self._view is None else ():
             if (start_hour + h) % step_h:
                 continue
             sec = a0 + h * 3600.0
@@ -401,6 +558,20 @@ class RRTrendCanvas(HolterRRTrendCanvas):
                 txt = f"D{day + 1}" if when.hour == 0 and day > 0 else when.strftime('%H:%M')
             else:
                 txt = f"{h}h"
+            p.drawText(int(x - fm.horizontalAdvance(txt) / 2), int(rect.bottom() + 4 + fm.ascent()), txt)
+        # zoomed (set_zoomable): clock times every _zoom_ticks step, "D2" at midnight
+        for sec in self._zoom_ticks(a0, length, rect.width(), fm) if self._view is not None else ():
+            x = x_of(sec)
+            p.setPen(grid)
+            p.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+            p.setPen(label)
+            p.drawLine(QPointF(x, rect.bottom()), QPointF(x, rect.bottom() + 4))
+            if self._t0 is not None:
+                when = datetime.fromtimestamp(self._t0 + sec)
+                day = (when.date() - datetime.fromtimestamp(self._t0).date()).days
+                txt = f"D{day + 1}" if when.hour == 0 and when.minute == 0 and day > 0 else when.strftime('%H:%M')
+            else:
+                txt = f"{int(sec // 3600)}h{int(sec % 3600 // 60):02d}"
             p.drawText(int(x - fm.horizontalAdvance(txt) / 2), int(rect.bottom() + 4 + fm.ascent()), txt)
         m = self._minutes
         if m is None:
@@ -452,6 +623,11 @@ class RRTrendCanvas(HolterRRTrendCanvas):
                 p.setPen(QPen(QColor("#FFFFFF"), 1.2))
                 p.setBrush(Qt.NoBrush)
                 p.drawEllipse(QPointF(float(xs[i]), float(ym[i])), 3.0, 3.0)
+        if self._drag_x is not None:    # a zoom drag: the span it will show
+            xa, xb = sorted((self._press_x, self._drag_x))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, 40))
+            p.drawRect(QRectF(xa, rect.top(), xb - xa, rect.height()))
         p.end()
 
 

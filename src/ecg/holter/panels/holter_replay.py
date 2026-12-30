@@ -278,11 +278,15 @@ class HolterReplayPanel(QWidget):
         # as OVERVIEW's trend (2026-12-29, E99 (19)): a click shows that time
         # in the middle of the 12 leads (_on_trend_time_clicked), the white
         # line is where they are (set_replay_frame), the minute under the
-        # mouse -- clock time, heart rate / R-R -- at the top right
+        # mouse -- clock time, heart rate / R-R -- at the top right; a drag
+        # or the mouse wheel zooms the time axis, "Reset zoom" shows the
+        # whole 48 h again (set_zoomable, as OVERVIEW's; E99 (12))
         self._hr_trend_canvas.time_clicked.connect(self._on_trend_time_clicked)
         self._hr_trend_canvas.setCursor(Qt.PointingHandCursor)
-        self._hr_trend_canvas.setToolTip("Click: show that time in the 12 leads")
+        self._hr_trend_canvas.setToolTip("Click: show that time in the 12 leads\n"
+                                         "Drag or mouse wheel: zoom the time axis")
         self._hr_trend_canvas.set_hover_readout(True)
+        self._hr_trend_canvas.set_zoomable(True)
         layout.addWidget(self._hr_trend_canvas)
         # Keep these as dummy attrs so update_lorenz doesn't crash
         self._rr_trend_full = self._hr_trend_canvas
