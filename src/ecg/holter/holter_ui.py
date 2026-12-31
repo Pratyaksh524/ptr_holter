@@ -2075,6 +2075,7 @@ class HolterMainWindow(QDialog):
             self._replay_panel.seek_requested.connect(self._on_seek_requested)
         self._replay_panel.section_requested.connect(self._on_workspace_section_requested)
         self._replay_panel.playback_state_changed.connect(self._set_record_browser_enabled)
+        self._replay_panel.beat_labels_changed.connect(self._on_lorenz_beat_labels_changed)
         self._replay_panel.update_lorenz(self._metrics_list, session_dir=self.session_dir)
         self._replay_panel.update_summary(self._summary)
         self._tabs.addTab(self._replay_panel, _make_icon("REPLAY"), "REPLAY")
@@ -2105,6 +2106,7 @@ class HolterMainWindow(QDialog):
         self._lorenz_tab_panel = HolterLorenzPanel(replay_engine=self._replay_engine)
         self._lorenz_tab_panel.update_from_metrics(self._metrics_list, session_dir=self.session_dir)
         self._lorenz_tab_panel.seek_requested.connect(self._on_seek_requested)
+        self._lorenz_tab_panel.beat_labels_changed.connect(self._on_lorenz_beat_labels_changed)
         self._tabs.addTab(self._lorenz_tab_panel, _make_icon("LORENZ"), "LORENZ")
 
 
@@ -2438,6 +2440,16 @@ class HolterMainWindow(QDialog):
         if path:
             self._report_stats_path = None
             self._set_report_stats(path)
+
+    def _on_lorenz_beat_labels_changed(self):
+        """The doctor gave the selected beats another label from the LORENZ
+        or REPLAY scatter's right-click menu (FreehandLorenzCanvas, saved in
+        beat_label_edits; 2026-12-30, the user): the HISTOGRAM tab reads the
+        beats again (it does that itself for its own changes), then
+        everything _on_beat_labels_changed reads again."""
+        if hasattr(self, '_hist_panel'):
+            self._hist_panel.update_from_metrics(self._metrics_list, session_dir=self.session_dir)
+        self._on_beat_labels_changed()
 
     def _on_beat_labels_changed(self):
         """The doctor gave a beat another label on the HISTOGRAM tab

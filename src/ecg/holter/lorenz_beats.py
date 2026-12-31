@@ -52,8 +52,12 @@ beat the detector itself labelled V / S under an Artifact label is counted
 V / S there, not X (report_generator.keep_detector_ectopic_under_artifact,
 the report since 2026-12-22, OVERVIEW / REPLAY since 2026-12-29), and a
 junctional premature S beat is not in S Total / SVE but in Total and its
-own row (report_generator.junctional_premature_not_sve); the plots keep
-them X / S.
+own row (report_generator.junctional_premature_not_sve). The Lorenz plots'
+points (lorenz_points) have the Artifact exception too since 2026-12-30
+(the user: "Lorenz ko bhi report wala exception de do" -- on
+2026-12-23_12-22-57 the tiles said VE 85 and the plot V 0, all 85 PVCs
+under a 14 min Artifact label); they keep a junctional premature beat S.
+beat_classes / saved_beat_classes themselves are without the exception.
 Results are read from the saved analysis (recording_analysis); None when it
 is not there, and the plots then keep their old live-chunk points.
 """
@@ -158,11 +162,17 @@ def saved_beat_classes(session_dir: str):
 def lorenz_points(session_dir: str) -> Optional[List[Tuple[float, float, float, str]]]:
     """[(t of beat n (s), RR(n) ms, RR(n+1) ms, class)] of every beat that
     has a beat before and after it; None when the recording's PVC / PAC beats
-    or auto segments are not saved."""
+    or auto segments are not saved. The class is saved_beat_classes' with
+    the report's Artifact exception (report_generator.
+    keep_detector_ectopic_under_artifact; module docstring): a beat the
+    detector or the doctor labelled V / S under an Artifact label is V / S,
+    as the VE / SVE numbers beside the plot count it -- not X."""
     got = saved_beat_classes(session_dir)
     if got is None:
         return None
     beats, classes = got
+    from .report_generator import keep_detector_ectopic_under_artifact
+    classes = keep_detector_ectopic_under_artifact(beats, classes)
     times = [float(b.get('timestamp', 0.0) or 0.0) for b in beats]
     points = []
     for n in range(1, len(beats) - 1):

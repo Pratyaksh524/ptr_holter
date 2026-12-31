@@ -631,6 +631,84 @@ class RRTrendCanvas(HolterRRTrendCanvas):
         p.end()
 
 
+def beats_at_times(session_dir: str, times) -> list:
+    """The detector's beats (ectopic_beats_detector, with the doctor's
+    labels: beat_label_edits.edited_cached_beats) at `times` (s) -- the
+    times of Lorenz dots (lorenz_beats.lorenz_points: a dot's time is its
+    beat's own timestamp, so within 1 ms). A time with no beat is left out;
+    [] when the beats are not saved."""
+    if not session_dir:
+        return []
+    import bisect
+    from ..beat_label_edits import edited_cached_beats
+    try:
+        beats = edited_cached_beats(os.path.join(session_dir, 'recording.ecgh'))
+    except Exception as e:
+        print(f"[Lorenz] Could not read the saved beats: {e}")
+        return []
+    if not beats:
+        return []
+    order = sorted((float(b.get('timestamp', 0.0) or 0.0), k) for k, b in enumerate(beats))
+    bt = [t for t, _k in order]
+    out = []
+    for t in sorted(set(float(t) for t in times)):
+        j = bisect.bisect_left(bt, t - 1e-3)
+        if j < len(bt) and bt[j] <= t + 1e-3:
+            out.append(beats[order[j][1]])
+    return out
+
+
+def relabel_beats(session_dir: str, beats, new_label: Optional[str], escape_type: Optional[str] = None):
+    """Give every beat of `beats` (beats_at_times) the label `new_label`
+    -- None: back to the detector's own label -- and save it with the
+    recording: beat_label_edits.json, the file the HISTOGRAM tile menu
+    writes, so the report, the summary numbers and every tab read the new
+    labels (2026-12-30, the user: "lorenz right click ko histogram wale save
+    path se jod do"). The rules are beat_label_edits.set_beat_label's (a
+    change is kept by the beat's time and the detector's label; the label
+    the detector gave takes the change away; 'E' keeps its `escape_type`);
+    the file is read and written once for the whole selection -- a call per
+    beat rewrote it for each of ~1000 dots.
+    Returns (beats changed, saved): (0, True) when every beat already has
+    the label; saved False when the file could not be written."""
+    import bisect
+    from ..beat_label_edits import LABELS, _SAME_SEC, load_edits, save_edits
+    if new_label is not None and new_label not in LABELS:
+        raise ValueError(f"not a beat label: {new_label!r}")
+    if escape_type not in (None, 'atrial', 'junctional', 'ventricular'):
+        raise ValueError(f"not an escape subtype: {escape_type!r}")
+    targets = []        # (t, the detector's label, the new label)
+    for b in beats or []:
+        cur = str(b.get('label', 'N'))
+        orig = str(b.get('original_label', cur)) if b.get('edited') else cur
+        new = orig if new_label is None else new_label
+        if new == cur and (new_label is None or new != 'E' or not escape_type
+                           or b.get('escape_type') == escape_type):
+            continue
+        targets.append((float(b.get('timestamp', 0.0) or 0.0), orig, new))
+    if not targets:
+        return 0, True
+    targets.sort()
+    tt = [t for t, _o, _n in targets]
+
+    def replaced(e) -> bool:
+        j = bisect.bisect_left(tt, e['t'] - _SAME_SEC)
+        while j < len(tt) and tt[j] <= e['t'] + _SAME_SEC:
+            if targets[j][1] == e['original_label']:
+                return True
+            j += 1
+        return False
+
+    edits = [e for e in load_edits(session_dir) if not replaced(e)]
+    for t, orig, new in targets:
+        if new_label is not None and (new != orig or new == 'E'):
+            edit = {'t': t, 'original_label': orig, 'label': new}
+            if new == 'E' and escape_type:
+                edit['escape_type'] = escape_type
+            edits.append(edit)
+    return len(targets), bool(save_edits(session_dir, edits))
+
+
 class FreehandLorenzCanvas(LorenzCanvas):
     """LorenzCanvas whose left-drag selection is a free-hand lasso: the line
     follows the mouse, and on release it closes into that shape -- filled,
@@ -645,6 +723,10 @@ class FreehandLorenzCanvas(LorenzCanvas):
     smallest one did.
     Was: an ellipse spanning the drag rectangle, gone on release
     (LorenzCanvas._finalize_lasso_selection).
+    Dot i is beat i of the data (_get_plot_xy), and on the LORENZ and REPLAY
+    scatters the right-click "Beat Attribute" saves the selected beats'
+    labels with the recording (set_relabel_session_dir, contextMenuEvent;
+    2026-12-30).
     Used by the LORENZ, OVERVIEW and REPLAY scatters. It lives here and not
     in holter_widgets.py: that file is part of the Full Disclosure beats
     cache's code fingerprint, and any change there marks every recording
@@ -660,11 +742,230 @@ class FreehandLorenzCanvas(LorenzCanvas):
     _CLOSE_PX = 3          # the line this near an earlier point of itself closes the shape
     _CLOSE_SKIP = 8        # ... not counting its last points (they are always that near)
     _MIN_LOOP_PX = 6       # a closed loop smaller than this (jitter) does not count
+    _HIDDEN_MS = -1.0e6    # where a dot outside the RR Display Range is put: far off the widget (_get_plot_xy)
+
+    # the selected beats got another label, saved with the recording (how many)
+    beat_labels_saved = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._lasso = []              # QPointF, widget pixels
         self._lasso_drawing = False
+        self._relabel_dir = None      # set_relabel_session_dir: the tab's recording folder
+
+    def set_relabel_session_dir(self, getter):
+        """Turn the saved beat labels on for this scatter (LORENZ, REPLAY):
+        `getter()` gives the recording folder of the dots shown. The
+        right-click menu then offers the HISTOGRAM tile menu's labels for
+        the selected dots and saves them (contextMenuEvent). Not called
+        (OVERVIEW; the user, 2026-12-30: "not in overview"): the menu has
+        the view entries only."""
+        self._relabel_dir = getter
+
+    def _get_plot_xy(self):
+        """(xs, ys) of the dots, dot i = beat i of the data given (set_data):
+        a dot is drawn where both its RRs are inside the RR Display Range;
+        one that is not is put at _HIDDEN_MS, far off the widget, and keeps
+        its place in the lists.
+        Was (LorenzCanvas): the x values inside the range and the y values
+        inside the range, each list filtered on its own, then paired by
+        position -- one RR outside the range (a pause above 2000 ms) is the
+        x of one dot and the y of the dot before, so from there on dot j was
+        not beat j: its colour (_beat_classes[j]), its selection and the
+        time the tab jumps to (_all_rr_points[j]) were another beat's, and
+        x and y of different beats were paired. 2026-12-10_10-54-52: 33 RRs
+        outside, 1648 of 5733 dots paired wrongly, 1671 in another beat's
+        colour; 2026-12-23_12-22-57: 11 outside, 1993 dots numbered up to
+        11 beats off. A saved label (contextMenuEvent) needs dot i = beat i.
+        DeltaRR view: LorenzCanvas's, unchanged."""
+        if self._view_mode == "delta_rr":
+            return super()._get_plot_xy()
+        lo, hi = self._rr_range
+        xs, ys = [], []
+        for xv, yv in zip(self._x, self._y):
+            if lo <= xv <= hi and lo <= yv <= hi:
+                xs.append(xv)
+                ys.append(yv)
+            else:
+                xs.append(self._HIDDEN_MS)
+                ys.append(self._HIDDEN_MS)
+        return xs, ys
+
+    def _selected_beat_times(self) -> list:
+        """The times (s) of the selected dots that are on the plot (inside
+        the RR Display Range): the tab's rr_points, one per dot (set_data).
+        [] when the scatter was given no time per dot (live chunks, the
+        OVERVIEW scatter)."""
+        pts = self._all_rr_points
+        if not pts or len(pts) != len(self._x):
+            return []
+        lo, hi = self._rr_range
+        return [float(pts[i][0]) for i in sorted(self._selected_indices)
+                if 0 <= i < len(pts) and i < len(self._y)
+                and lo <= self._x[i] <= hi and lo <= self._y[i] <= hi]
+
+    def contextMenuEvent(self, event):
+        """LorenzCanvas's View / Display / Zoom / Pixel Size / RR Display
+        Range entries (_add_view_menus); with the saved beat labels on
+        (set_relabel_session_dir; LORENZ, REPLAY) then "Beat Attribute" with
+        the HISTOGRAM tile menu's labels for the selected dots, saved with
+        the recording (_relabel_selected). Without it (OVERVIEW) the menu
+        ends after the view entries.
+        Was (LorenzCanvas's "Beat Attribute" N / S / V / P / AF / Other / X /
+        U and "Delete Selected", on all three scatters): the dots recoloured
+        or taken off this plot only -- nothing saved, no count changed, gone
+        at the next reload. Taken off OVERVIEW's menu too (2026-12-30, the
+        user: "haan overview ke menu se bhi hta do"), so LorenzCanvas's own
+        menu, _reclassify and _delete_selected are not reached from here.
+        "Delete Selected" is not offered: there is no saved "deleted beat";
+        "Q  Unreadable" takes a beat out of the counts."""
+        sd = self._relabel_dir() if callable(self._relabel_dir) else None
+        menu = QMenu(self)
+        menu.setStyleSheet(f"""
+            QMenu {{ background: {COL_DARK}; color: white; border: 1px solid {COL_GREEN_DRK}; }}
+            QMenu::item:selected {{ background: {COL_GREEN_DRK}; }}
+            QMenu::item:disabled {{ color: #8A94A6; }}
+            QMenu::separator {{ height: 1px; background: {COL_GREEN_DRK}; }}
+        """)
+        self._add_view_menus(menu)
+        if sd:
+            menu.addSeparator()
+            self._add_beat_label_menu(menu, sd)
+        menu.exec_(event.globalPos())
+
+    def _add_view_menus(self, menu):
+        """LorenzCanvas.contextMenuEvent's entries above "Beat Attribute",
+        the same names and actions. Written again here: that menu is built
+        and shown in one method of holter_widgets.py, which is in the Full
+        Disclosure beats cache's code fingerprint (class docstring)."""
+        view_menu = menu.addMenu("   View")
+        act_lorenz = view_menu.addAction("RR Interval Scatter (Lorenz)")
+        act_delta_rr = view_menu.addAction("DeltaRR Difference Scatter")
+        act_lorenz.setCheckable(True)
+        act_lorenz.setChecked(self._view_mode == "lorenz")
+        act_delta_rr.setCheckable(True)
+        act_delta_rr.setChecked(self._view_mode == "delta_rr")
+        act_lorenz.triggered.connect(lambda: self._set_view("lorenz"))
+        act_delta_rr.triggered.connect(lambda: self._set_view("delta_rr"))
+
+        disp_menu = menu.addMenu("   Display")
+        act_complete = disp_menu.addAction("Complete Scatter")
+        act_timeshare = disp_menu.addAction("Time-sharing Scatter (16 panels)")
+        act_complete.setCheckable(True)
+        act_complete.setChecked(self._display_mode == "complete")
+        act_timeshare.setCheckable(True)
+        act_timeshare.setChecked(self._display_mode == "timesharing")
+        act_complete.triggered.connect(lambda: self._set_display("complete"))
+        act_timeshare.triggered.connect(lambda: self._set_display("timesharing"))
+
+        menu.addSeparator()
+
+        zoom_menu = menu.addMenu("   Zoom")
+        zoom_menu.addAction("Zoom In  (+)").triggered.connect(lambda: self._do_zoom(True))
+        zoom_menu.addAction("Zoom Out (-)").triggered.connect(lambda: self._do_zoom(False))
+        zoom_menu.addAction("Reset Zoom").triggered.connect(lambda: self._reset_zoom())
+
+        pix_menu = menu.addMenu("   Pixel Size")
+        pix_menu.addAction("Small  (2 px)").triggered.connect(lambda: self._set_pixel(2))
+        pix_menu.addAction("Medium (3 px)").triggered.connect(lambda: self._set_pixel(3))
+        pix_menu.addAction("Large  (5 px)").triggered.connect(lambda: self._set_pixel(5))
+
+        rng_menu = menu.addMenu("   RR Display Range")
+        rng_menu.addAction("Auto (200--2000 ms)").triggered.connect(lambda: self._set_rr_range(200, 2000))
+        rng_menu.addAction("Normal (400--1200 ms)").triggered.connect(lambda: self._set_rr_range(400, 1200))
+        rng_menu.addAction("Wide (100--3000 ms)").triggered.connect(lambda: self._set_rr_range(100, 3000))
+        rng_menu.addAction("Custom...").triggered.connect(self._custom_rr_range_dialog)
+
+    def _add_beat_label_menu(self, menu, sd: str):
+        """A line saying which beats are selected (how many, their system
+        time span, their labels now) and "Beat Attribute": the labels of the
+        HISTOGRAM tile menu (holter_histogram._on_tile_menu) -- N, S (SVE /
+        atrial escape), V (VE / ventricular escape), Q -- and "Back to the
+        detector's label" when a selected beat was changed. Only in the
+        complete RR scatter: the DeltaRR and the time-sharing views have no
+        dot-to-beat map."""
+        from ..beat_label_edits import LABELS
+        plain = self._view_mode == "lorenz" and self._display_mode == "complete"
+        beats = beats_at_times(sd, self._selected_beat_times()) if plain and self._selected_indices else []
+        if not plain:
+            text = "Beat labels: in the complete RR scatter only"
+        elif not beats:
+            text = "No beat selected  (draw around the dots first)"
+        else:
+            from collections import Counter
+            ts = [float(b.get('timestamp', 0.0) or 0.0) for b in beats]
+            when = _format_system_time(sd, min(ts))
+            if len(beats) > 1:
+                when += f" - {_format_system_time(sd, max(ts))}"
+            now = Counter(str(b.get('label', 'N')) for b in beats)
+            text = (f"{len(beats)} beat{'s' if len(beats) != 1 else ''}  \u00B7  {when}  \u00B7  "
+                    + ", ".join(f"{lab} {n}" for lab, n in sorted(now.items())))
+        head = menu.addAction("   " + text)
+        head.setEnabled(False)
+        attr_menu = menu.addMenu("   Beat Attribute")
+        attr_menu.setStyleSheet(menu.styleSheet())
+        attr_menu.setEnabled(bool(beats))
+        if not beats:
+            return
+        for lab, name in LABELS.items():
+            if lab == 'E':
+                continue
+            if lab in ('S', 'V'):
+                group = attr_menu.addMenu("S    Supraventricular" if lab == 'S' else "V    Ventricular")
+                group.setStyleSheet(menu.styleSheet())
+                group.addAction(f"{lab}    {'SVE (PAC)' if lab == 'S' else 'VE (PVC)'}").triggered.connect(
+                    lambda _c=False, new=lab: self._relabel_selected(sd, beats, new))
+                group.addAction("AE    Atrial escape" if lab == 'S' else "VE    Ventricular escape").triggered.connect(
+                    lambda _c=False, typ=('atrial' if lab == 'S' else 'ventricular'):
+                    self._relabel_selected(sd, beats, 'E', typ))
+                continue
+            attr_menu.addAction(f"{lab}    {name}").triggered.connect(
+                lambda _c=False, new=lab: self._relabel_selected(sd, beats, new))
+        changed = [b for b in beats if b.get('edited')]
+        if changed:
+            attr_menu.addSeparator()
+            attr_menu.addAction(
+                f"Back to the detector's label ({len(changed)} changed beat{'s' if len(changed) != 1 else ''})"
+            ).triggered.connect(lambda _c=False: self._relabel_selected(sd, changed, None))
+
+    def _relabel_selected(self, sd: str, beats, new_label: Optional[str], escape_type: Optional[str] = None):
+        """Save `new_label` (None: the detector's own) for `beats`
+        (relabel_beats), asking first when it is more than one beat -- one
+        click can change a whole cloud. Then the selection is dropped and
+        beat_labels_saved tells the tab, which tells the main window
+        (holter_ui._on_lorenz_beat_labels_changed): every tab and number
+        that reads the beats reads them again."""
+        from ..beat_label_edits import LABELS
+        from .holter_hrv import themed_message_box
+        if new_label is None:
+            what = "back to the detector's label"
+        elif new_label == 'E':
+            what = "to " + {'atrial': 'AE (atrial escape)', 'junctional': 'JE (junctional escape)'}.get(
+                escape_type, 'VE (ventricular escape)')
+        else:
+            what = f"to {new_label} ({LABELS[new_label]})"
+        if len(beats) > 1:
+            ts = [float(b.get('timestamp', 0.0) or 0.0) for b in beats]
+            ask = themed_message_box(
+                self, QMessageBox.Question, "Beat label",
+                f"Change {len(beats)} beats ({_format_system_time(sd, min(ts))} - "
+                f"{_format_system_time(sd, max(ts))}) {what}?\n\n"
+                "The labels are saved with the recording: the report and every count follow them.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ask != QMessageBox.Yes:
+                return
+        n, saved = relabel_beats(sd, beats, new_label, escape_type)
+        if not saved:
+            themed_message_box(self, QMessageBox.Warning, "Beat label",
+                               "The new labels could not be saved in the recording folder.")
+            return
+        if not n:
+            return
+        print(f"[Lorenz] {n} beat(s) relabelled {what} ({os.path.basename(sd)})")
+        self._selected_indices.clear()
+        self._clear_lasso()
+        self.update()
+        self.beat_labels_saved.emit(n)
 
     def _clear_lasso(self):
         self._lasso = []
@@ -739,16 +1040,6 @@ class FreehandLorenzCanvas(LorenzCanvas):
     def mouseDoubleClickEvent(self, event):
         self._clear_lasso()
         super().mouseDoubleClickEvent(event)
-
-    def _reclassify(self, new_class):
-        super()._reclassify(new_class)
-        self._clear_lasso()
-        self.update()
-
-    def _delete_selected(self):
-        super()._delete_selected()
-        self._clear_lasso()
-        self.update()
 
     def mousePressEvent(self, event):
         if self._display_mode != "complete" or event.button() != Qt.LeftButton:
@@ -882,6 +1173,10 @@ class FreehandLorenzCanvas(LorenzCanvas):
 # 11b. HOLTER LORENZ PANEL
 class HolterLorenzPanel(QWidget):
     seek_requested = pyqtSignal(float)
+    # beats got another label from the scatter's right-click menu, saved
+    # (FreehandLorenzCanvas.beat_labels_saved) -- the main window reads the
+    # beats again for every tab (holter_ui._on_lorenz_beat_labels_changed)
+    beat_labels_changed = pyqtSignal()
 
     def __init__(self, parent=None, duration_sec: float = 86400, replay_engine=None):
         super().__init__(parent)
@@ -925,8 +1220,10 @@ class HolterLorenzPanel(QWidget):
         
         self.lorenz_canvas = FreehandLorenzCanvas()     # free-hand lasso selection
         self.lorenz_canvas.beats_selected.connect(self._on_beats_selected)
-        self.lorenz_canvas.beats_reclassified.connect(self._on_beats_reclassified)
-        self.lorenz_canvas.beats_deleted.connect(self._on_beats_deleted)
+        # right-click "Beat Attribute": saved with the recording (2026-12-30)
+        self.lorenz_canvas.set_relabel_session_dir(lambda: getattr(self, '_lorenz_session_dir', None))
+        self.lorenz_canvas.beat_labels_saved.connect(
+            lambda _n: QTimer.singleShot(0, self.beat_labels_changed.emit))
         # Square-ish plot at the top of the column: up to as tall as the
         # column is wide (see _fit_to_height), shrinking on short screens so
         # the filter buttons below never overlap it.
@@ -1532,16 +1829,6 @@ class HolterLorenzPanel(QWidget):
             strip.color = "#00d215"
             strip.pen_width = 0.8
             strip.update()
-
-    def _on_beats_reclassified(self, indices, new_class):
-        """Reclassification is already applied directly in LorenzCanvas._beat_classes;
-        just trigger a replot to refresh colors."""
-        self.lorenz_canvas.update()
-
-    def _on_beats_deleted(self, indices):
-        """Beats were removed from the canvas data; nothing to persist back to metrics
-        in this lightweight implementation -- just refresh the display."""
-        self.lorenz_canvas.update()
 
 
 

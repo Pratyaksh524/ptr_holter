@@ -666,9 +666,12 @@ class HolterExpertReviewPanel(QWidget):
         """The Templates table: the TEMPLATE tab's cards as they are there
         (holter_template.HolterBeatTemplatePanel.templates_changed) -- the
         same template id, class and beat count, in the same order, with the
-        doctor's renames / class changes / merges / deletes. Those cards take
-        V / S from ectopic_beats_detector, AF / AFL / Unidentified from the
-        auto segments and N / Other / the rate cards from the recorded beats
+        doctor's renames / class changes / merges / deletes. Those cards are
+        the report's beat classes once the recording is analysed (holter_
+        template._report_class_rows, 2026-12-31: their counts are this tab's
+        Total / V Total / S Total); before that they took V / S from
+        ectopic_beats_detector, AF / AFL / Unidentified from the auto
+        segments and N / Other / the rate cards from the recorded beats
         (holter_template._build_template_rows). Until 2026-12-29 the table
         added up the live 5 s chunks' own templates (template_summary): a
         part of the beats only (2026-12-23_12-22-57: 387 of ~2261) and

@@ -493,7 +493,7 @@ class HolterInsightPanel(QFrame):
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'strip-event-start-2026-12-30'   # strips: an auto strip starts on its event's own second (was 2 s before it); before: whole-second starts + second marks (E102), AF and Flutter auto strips separate (E101)
+    _REPORT_CONTENT_VERSION = 'lorenz-artifact-ectopic-2026-12-30'   # the Lorenz plot draws a detector V / S beat under an Artifact label as V / S (was X); before: an auto strip starts on its event's own second (was 2 s before it); before: whole-second starts + second marks (E102), AF and Flutter auto strips separate (E101)
 
     def _finish_build(self):
         self._building = False

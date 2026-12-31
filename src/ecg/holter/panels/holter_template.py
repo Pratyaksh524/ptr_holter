@@ -52,6 +52,9 @@ from .holter_widgets import ECGStripCanvas, HistogramCanvas, LorenzCanvas, Magni
 
 # ---------------------------------------------------------------------------
 # Template cards from the recorded beats + the auto segment detection.
+# Since 2026-12-31 these are the cards only until the recording is analysed
+# (and while recording); after that the cards are the report's beat classes
+# (_report_class_rows, the note above it).
 #
 # One card per beat morphology.  The live beat labels (metrics.jsonl
 # all_beats / template_summary, analysis_worker._label_beat) are N / S / V;
@@ -703,6 +706,144 @@ def _build_template_rows(metrics_list, segments=None, reader=None, ectopic_beats
         })
     return out
 
+# ---------------------------------------------------------------------------
+# Cards from the report's beat classes (2026-12-31, the user: "card counts
+# report wale beat classes se kr do").
+#
+# Once the recording is analysed (the PVC / PAC detector's beats and the auto
+# segments are there), a card is one class of report_generator.
+# recording_stats -- lorenz_beats.beat_classes with the report's Artifact
+# exception and the junctional premature beats on their own -- and its count
+# is that class's beats, so the cards say what OVERVIEW / REPLAY and report
+# page 1 say (_report_class_rows):
+#   N, V (PVCs + VT beats = V Total), S (PACs + SVT beats = S Total),
+#   P (paced), AF and AFL (the AF class, by the segment the beat is in),
+#   JP (junctional premature), VE / AE / JE (escape beats) -- these add up to
+#   "Total beats", recording_stats' total_beats;
+#   X (under an Artifact label), Unidentified (U) and Other (VFib complexes)
+#   -- shown, not in "Total beats", as the report leaves them out.
+# Tachy / Brady / Pause stay extra rate cards (their beats are N beats, on the
+# N card too): not in "Total beats" nor in the "All" button's count.
+# Before (_build_template_rows, now only the cards until the analysis is
+# there or while recording): N / Other / the rate cards from the live 5 s
+# chunks, V / S the detector's labels alone, AF / AFL / Unidentified a Lead II
+# R-peak count of their segments, no Paced or Artifact card -- no count was
+# another screen's. 2026-12-10_10-54-52: N 1054 (report N 2368), V 279 (V
+# Total 571), S 5 (S Total 519), 376 paced beats on no card, "Total beats"
+# 2,917 (Total 3975).
+# ---------------------------------------------------------------------------
+# report class -> (card label, counted in "Total beats")
+_REPORT_CLASS_CARDS = {
+    'N': ('N', True), 'V': ('V', True), 'S': ('S', True), 'P': ('P', True),
+    'J': ('JP', True), 'VE': ('VE', True), 'AE': ('AE', True), 'JE': ('JE', True),
+    'X': ('X', False), 'U': ('Unidentified', False), 'Other': ('Other', False),
+}
+_RATE_ONLY_CARDS = ('Brady', 'Tachy', 'Pause')
+_NO_VIEW_SCAN_CARDS = ('X', 'Unidentified', 'Other')   # noise: no clean view to look for
+
+
+def _report_class_rows(segments, reader, ectopic_beats):
+    """The card rows from the report's beat classes (the note above):
+    `ectopic_beats` the PVC / PAC detector's beats with the doctor's labels,
+    `segments` the auto segments with the doctor's label changes -- what
+    report_generator.recording_stats classifies. None without beats.
+    A card's beat (first_timestamp) is one of its own beats with a clean
+    12-lead view (_cleanest_view): for N a steady sinus beat
+    (_rate_card_beats) first; else the beats the detector itself gave the
+    card's letter first, those whose view touches no auto segment before
+    those clear of Artifact / Unidentified only, then the rest. The noise
+    cards (X, Unidentified, Other) show their first beat. Rows carry
+    'counted' (in "Total beats") and 'extra' (a rate card)."""
+    if not ectopic_beats:
+        return None
+    from ..lorenz_beats import beat_classes
+    from ..report_generator import keep_detector_ectopic_under_artifact, junctional_premature_not_sve
+    beats = sorted(ectopic_beats, key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
+    classes = keep_detector_ectopic_under_artifact(beats, beat_classes(beats, segments or []))
+    classes = ['J' if junctional_premature_not_sve(b, c) else c for b, c in zip(beats, classes)]
+    afl_spans = []
+    for seg in segments or []:
+        try:
+            if str(seg.get('label', '')) == 'Atrial Flutter':
+                afl_spans.append((float(seg['start_sec']), float(seg['end_sec'])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    af_spans, all_spans, non_nsr_spans = _segment_spans(segments)
+    noise_spans = _noise_spans(segments)
+    not_sinus_spans = sorted(non_nsr_spans + [(s, e) for s, e, _k in af_spans] + noise_spans)
+    det_times, det_labels = _detector_n_index(beats)
+    all_times = list(det_times)
+    n_times = [float(t) for t, lbl in zip(det_times, det_labels) if lbl == 'N']
+
+    items = {}
+    for b, cls in zip(beats, classes):
+        t = float(b.get('timestamp', 0.0) or 0.0)
+        if cls == 'AF':
+            label, counted = ('AFL' if _in_spans(t, afl_spans) else 'AF'), True
+        else:
+            label, counted = _REPORT_CLASS_CARDS.get(cls, ('Other', False))
+        item = items.setdefault(label, {'label': label, 'count': 0, 'rr': [], 'qrs': [],
+                                        'counted': counted, 'extra': False, '_own': [], '_lettered': []})
+        item['count'] += 1
+        item['_own'].append(t)
+        if str(b.get('label', '')) == label:
+            item['_lettered'].append(t)
+        if b.get('rr_ms'):
+            item['rr'].append(float(b['rr_ms']))
+        if b.get('qrs_ms'):
+            item['qrs'].append(float(b['qrs_ms']))
+
+    def by_view(times):
+        clear = [t for t in times if _view_clear_of_spans(t, all_spans)]
+        taken = set(clear)
+        quiet = [t for t in times if t not in taken and _view_clear_of_spans(t, noise_spans)]
+        taken.update(quiet)
+        return clear + quiet + [t for t in times if t not in taken]
+
+    for label, item in items.items():
+        own = item.pop('_own')
+        lettered = item.pop('_lettered')
+        if label in _NO_VIEW_SCAN_CARDS:
+            item['first_timestamp'] = own[0]
+            continue
+        lettered_set = set(lettered)
+        cands = by_view(lettered) + by_view([t for t in own if t not in lettered_set])
+        if label == 'N':
+            own_set = set(own)
+            steady = [t for t in _rate_card_beats('N', det_times, det_labels, not_sinus_spans) if t in own_set]
+            steady_set = set(steady)
+            cands = steady + [t for t in cands if t not in steady_set]
+        view = _cleanest_view(reader, cands, all_times, n_times)
+        item['first_timestamp'] = view if view is not None else own[0]
+
+    for label in _RATE_ONLY_CARDS:
+        cands = _rate_card_beats(label, det_times, det_labels, not_sinus_spans)
+        if not cands:
+            continue
+        view = _cleanest_view(reader, cands, all_times, n_times)
+        items[label] = {'label': label, 'count': len(cands), 'rr': [], 'qrs': [],
+                        'counted': False, 'extra': True,
+                        'first_timestamp': view if view is not None else cands[0]}
+
+    rows = sorted(items.values(), key=lambda it: it['count'], reverse=True)
+    return [{
+        'template_key': it['label'],
+        'template_id': f'T{i}',
+        'label': it['label'],
+        'count': it['count'],
+        'rr': it['rr'],
+        'qrs': it['qrs'],
+        'first_timestamp': float(it['first_timestamp'] or 0.0),
+        'viewed': True,
+        'ambiguous': False,
+        'inserted': False,
+        'demix': False,
+        'auto_update': False,
+        'counted': it['counted'],
+        'extra': it['extra'],
+    } for i, it in enumerate(rows, start=1)]
+
+
 # 8. HOLTER TEMPLATE PANEL (template gallery)
 # The card classes, (label, menu title), in order -- one list for the card's
 # class box, the right-click "Template properties", the "Merge template" type
@@ -1274,6 +1415,10 @@ class HolterBeatTemplatePanel(QWidget):
             "unidentified": _TemplateMetricCard("Unidentified", "0", _TEMPLATE_CLASS_COLORS["unidentified"]),
             "beat_distribution": _TemplateMetricCard("Beat distribution", "N: 0", "#16C172"),
         }
+        self._stat_cards["total"].setToolTip(
+            "N + V + S + Paced + AF / AFL + escape and junctional premature beats, as Total on OVERVIEW / REPLAY\n"
+            "and report page 1. Artifact (X), Unidentified and VFib (Other) complexes are not in it;\n"
+            "Tachy / Brady / Pause cards are N beats counted on the N card.")
         stats.addWidget(self._stat_cards["total"], 0, 0)
         stats.addWidget(self._stat_cards["templates"], 0, 1)
         stats.addWidget(self._stat_cards["unidentified"], 0, 2)
@@ -1434,7 +1579,11 @@ class HolterBeatTemplatePanel(QWidget):
         layout.addWidget(self._splitter, 1)
 
     def update_from_metrics(self, metrics_list: list, summary: dict):
-        """Build the cards: one per beat label plus AF / AFL / Unidentified (see
+        """Build the cards. Analysed recording (the detector's beats and the
+        auto segments are there): one per report beat class, counted as
+        OVERVIEW / REPLAY and report page 1 count them (_report_class_rows).
+        Until then, and while recording: one per beat label plus AF / AFL /
+        Unidentified (see
         _build_template_rows).  The chunks' own template ids (C01, C02 ...)
         restart in every chunk, so they are not used to join chunks: joined
         by id, chunk 1's N, V and Tachy clusters all became one card.
@@ -1448,11 +1597,21 @@ class HolterBeatTemplatePanel(QWidget):
         reader = getattr(engine, "_reader", None) if engine is not None else None
         segments = self._auto_segments(reader)
         ectopic_beats = self._ectopic_beats(reader) if segments is not None else None
-        try:
-            self._template_rows = _build_template_rows(metrics_list, segments, reader, ectopic_beats)
-        except Exception as e:
-            print(f"[Template] AF / AFL / Unidentified cards unavailable: {e}")
-            self._template_rows = _build_template_rows(metrics_list, None, None)
+        # analysed: the cards are the report's beat classes (2026-12-31)
+        rows = None
+        if reader is not None and segments is not None and ectopic_beats:
+            try:
+                rows = _report_class_rows(segments, reader, ectopic_beats)
+            except Exception as e:
+                print(f"[Template] report class cards unavailable: {e}")
+        if rows is not None:
+            self._template_rows = rows
+        else:
+            try:
+                self._template_rows = _build_template_rows(metrics_list, segments, reader, ectopic_beats)
+            except Exception as e:
+                print(f"[Template] AF / AFL / Unidentified cards unavailable: {e}")
+                self._template_rows = _build_template_rows(metrics_list, None, None)
         self._waveform_cache.clear()      # a card's beat may have moved
         self._refresh_stats()
         self._render_cards()
@@ -1535,19 +1694,33 @@ class HolterBeatTemplatePanel(QWidget):
     def _filtered_rows(self):
         """The cards of the chosen filter button: All, or those whose label's
         class (_card_class) is the button's -- Unidentified, Tachy and Brady
-        only under their own button, not Other; AFL under its own, not AF."""
+        only under their own button, not Other; AFL under its own, not AF. A
+        class with no button of its own (the escape cards VE / AE / JE) is
+        under Other, as JP is."""
         filtered = []
+        buttons = getattr(self, "_filter_buttons", {})
         for row in self._template_rows:
             label = str(row.get("label", "N") or "N").strip() or "N"
-            if self._current_filter == "all" or _card_class(label) == self._current_filter:
+            cls = _card_class(label)
+            if cls not in buttons:
+                cls = "Other"
+            if self._current_filter == "all" or cls == self._current_filter:
                 filtered.append(row)
         return filtered
 
     def _refresh_stats(self):
         """The stat cards and the filter buttons' counts from the cards; then
         templates_changed with the cards (every change of the cards ends
-        here, so the OVERVIEW Templates table follows each one)."""
-        total_beats = sum(int(row.get("count", 0) or 0) for row in self._template_rows)
+        here, so the OVERVIEW Templates table follows each one).
+        "Total beats": the cards counted in the report's Total ('counted':
+        N, V, S, P, AF, AFL, JP and the escapes -- not X, Unidentified, Other
+        nor the rate cards; _report_class_rows), so it is OVERVIEW's / REPLAY's
+        Total. The "All" button: every complex, the rate cards ('extra')
+        left out -- their beats are on the N card already. Rows without
+        those keys (the cards before the analysis, _build_template_rows): all
+        counted, as before."""
+        total_beats = sum(int(row.get("count", 0) or 0) for row in self._template_rows
+                          if row.get("counted", True))
         unidentified = sum(int(row.get("count", 0) or 0) for row in self._template_rows
                            if str(row.get("label", "")).strip() == "Unidentified")
         label_totals = {}
@@ -1582,7 +1755,8 @@ class HolterBeatTemplatePanel(QWidget):
         _saved_filter = self._current_filter
         for _k, _btn in getattr(self, "_filter_buttons", {}).items():
             self._current_filter = _k
-            _n = sum(int(r.get("count", 0) or 0) for r in self._filtered_rows())
+            _n = sum(int(r.get("count", 0) or 0) for r in self._filtered_rows()
+                     if _k != "all" or not r.get("extra"))
             _btn.setText(f"{_names.get(_k, _k)}  {_n:,}")
         self._current_filter = _saved_filter
         self.templates_changed.emit([dict(row) for row in self._template_rows])

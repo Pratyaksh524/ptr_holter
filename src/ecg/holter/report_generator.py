@@ -1258,7 +1258,9 @@ def keep_detector_ectopic_under_artifact(beats, classes) -> List[str]:
     Artifact label (50 / 60 Hz) covers it keeps its V / S. Full Disclosure
     shows its letter; the report counts it (report_count_beats, since
     2026-12-22) and OVERVIEW / REPLAY too (recording_stats; 2026-12-29, the
-    user: "overview ko report wala exception de do"). Every other X stays
+    user: "overview ko report wala exception de do"); the Lorenz plots draw
+    it V / S (lorenz_beats.lorenz_points; 2026-12-30, the user: "Lorenz ko
+    bhi report wala exception de do"). Every other X stays
     X -- an N beat, or a beat V / S only by a VT / SVT segment, under
     Artifact."""
     out = list(classes)

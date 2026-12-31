@@ -189,6 +189,10 @@ class HolterReplayPanel(QWidget):
     lead_changed   = pyqtSignal(int)
     section_requested = pyqtSignal(str)
     frame_received = pyqtSignal(object)
+    # beats got another label from the Lorenz scatter's right-click menu,
+    # saved (FreehandLorenzCanvas.beat_labels_saved; 2026-12-30) -- the main
+    # window reads the beats again (holter_ui._on_lorenz_beat_labels_changed)
+    beat_labels_changed = pyqtSignal()
 
     def __init__(self, parent=None, duration_sec: float = 86400):
         super().__init__(parent)
@@ -404,6 +408,12 @@ class HolterReplayPanel(QWidget):
         lh.addStretch()
         lw_l.addWidget(self._lorenz_head)
         self._lorenz_canvas = FreehandLorenzCanvas(parent=left_wrap)     # free-hand lasso selection (holter_lorenz)
+        # right-click "Beat Attribute": the selected beats' labels saved with
+        # the recording, as the HISTOGRAM tile menu (2026-12-30, the user:
+        # "replay vale option me dena ye chiz / not in overview")
+        self._lorenz_canvas.set_relabel_session_dir(lambda: getattr(self, '_lorenz_session_dir', None))
+        self._lorenz_canvas.beat_labels_saved.connect(
+            lambda _n: QTimer.singleShot(0, self.beat_labels_changed.emit))
         # the plot kept square (_SquarePlotHost); the filter buttons under it
         # on two rows of four, or beside it on two columns of four when the
         # card is short (_arrange_lorenz). Was: one row of eight, 604 px,
