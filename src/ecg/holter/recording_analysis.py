@@ -164,7 +164,8 @@ _DOCTOR_FILES = (
     'manual_segments.json',                  # Full Disclosure: segments marked by hand
     'deleted_auto_segments.json',            # auto segments removed (Full Disclosure, AF ANALYSIS)
     'relabeled_auto_segments.json',          # auto segments given another label (auto_segment_edits)
-    'beat_label_edits.json',                 # detector beats given another label (beat_label_edits, HISTOGRAM tiles)
+    'beat_label_edits.json',                 # detector beats given another label (beat_label_edits: HISTOGRAM tiles, Lorenz, TEMPLATE cards)
+    'template_card_edits.json',              # TEMPLATE cards: typed T IDs, Confirm marks (holter_template)
     'auto_arrhythmia_marking_enabled.json',  # "Auto Arrhythmia Detection" pressed
     'af_tab_removed.json',                   # manual AF removed in AF ANALYSIS (its restore copy)
     'hrv_events.json',                       # HRV Event: periods inserted, rows removed, its Conclusion

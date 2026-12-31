@@ -92,14 +92,17 @@ def ectopic_mark_code(beat):
     """The letter Full Disclosure writes over `beat` (an ectopic beats
     detector beat, the doctor's labels applied) on lead I, or None for a
     beat it leaves unmarked (N and the rest): 'VE' / 'AE' / 'JE' for an
-    escape beat (escape_detection), 'JP' for a junctional premature one,
+    escape beat (escape_detection), 'JP' for a junctional premature one the
+    doctor has not relabelled (lorenz_beats.is_junctional_premature, which
+    every JP count reads),
     else 'V' / 'S' for a PVC / PAC. (OVERVIEW's Lead I and rhythm strip
     wrote the same letters from 2026-12-29, E99 (7), until the user had
     them taken out of OVERVIEW on 2026-12-30.)"""
     escape_type = str(beat.get('escape_type') or '').lower()
     if escape_type in ('ventricular', 'atrial', 'junctional'):
         return {'ventricular': 'VE', 'atrial': 'AE', 'junctional': 'JE'}[escape_type]
-    if beat.get('junctional_premature'):
+    from .lorenz_beats import is_junctional_premature
+    if is_junctional_premature(beat):
         return 'JP'
     code = beat.get('label')
     return code if code in ('V', 'S') else None
@@ -5856,9 +5859,10 @@ class HolterFullDisclosureDialog(QDialog):
             from .holter_summary_calc import get_template_beats_for_badges
             self._ectopic_badges = get_template_beats_for_badges(
                 pattern_beats(beats, getattr(self._engine, '_metrics', None)), [])
+            from .lorenz_beats import is_junctional_premature
             junctional_premature_times = {
                 round(float(b.get('timestamp', 0.0) or 0.0), 3)
-                for b in beats if b.get('junctional_premature')
+                for b in beats if is_junctional_premature(b)
             }
             self._ectopic_badges = [
                 b for b in self._ectopic_badges
@@ -5867,10 +5871,11 @@ class HolterFullDisclosureDialog(QDialog):
             ]
             for beat in beats:
                 escape_type = str(beat.get('escape_type') or '').lower()
-                if escape_type not in ('atrial', 'ventricular', 'junctional') and not beat.get('junctional_premature'):
+                premature = is_junctional_premature(beat)
+                if escape_type not in ('atrial', 'ventricular', 'junctional') and not premature:
                     continue
                 t = float(beat.get('timestamp', 0.0) or 0.0)
-                if beat.get('junctional_premature'):
+                if premature:
                     code, name = 'JP', 'Junctional premature'
                 else:
                     code = {'atrial': 'AE', 'ventricular': 'VE', 'junctional': 'JE'}[escape_type]

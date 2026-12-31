@@ -493,7 +493,7 @@ class HolterInsightPanel(QFrame):
         return (sd, repr(sorted((str(k), str(v)) for k, v in self._patient_info.items())), tuple(files),
                 self._REPORT_CONTENT_VERSION)
 
-    _REPORT_CONTENT_VERSION = 'lorenz-artifact-ectopic-2026-12-30'   # the Lorenz plot draws a detector V / S beat under an Artifact label as V / S (was X); before: an auto strip starts on its event's own second (was 2 s before it); before: whole-second starts + second marks (E102), AF and Flutter auto strips separate (E101)
+    _REPORT_CONTENT_VERSION = 'junctional-as-fd-2026-12-31'   # junctional premature beats under an Artifact / Unidentified label are in Total beats, and the "Junctional premature" row counts the beats Full Disclosure marks JP (lorenz_beats.is_junctional_premature: not the relabelled ones); before: the Lorenz plot draws a detector V / S beat under an Artifact label as V / S (was X); before: an auto strip starts on its event's own second (was 2 s before it); before: whole-second starts + second marks (E102), AF and Flutter auto strips separate (E101)
 
     def _finish_build(self):
         self._building = False

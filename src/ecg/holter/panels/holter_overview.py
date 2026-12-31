@@ -530,7 +530,7 @@ class HolterExpertReviewPanel(QWidget):
                 _af_hr_str = f"{_af['avg_hr']:.0f} bpm"
             # junctional premature and escape beats (escape_detection
             # summarize_escape_beats), report page 1's rows: the junctional
-            # premature ones are not in S Total (junctional_premature_not_sve),
+            # premature ones are not in S Total (lorenz_beats.junctional_premature_class),
             # the escape ones in neither V nor S Total; both in Total
             _esc = _stats.get('escape') or {}
             if _esc:
@@ -679,7 +679,9 @@ class HolterExpertReviewPanel(QWidget):
         self._template_rows = list(rows or [])
         self._template_table.setRowCount(len(self._template_rows))
         for i, row in enumerate(self._template_rows):
-            vals = [str(row.get("template_id", "T?")), str(row.get("label", "N")),
+            # 'name': the class with its shape when the class has several
+            # cards ("V shape 2"; holter_template._card_name, 2026-12-31)
+            vals = [str(row.get("template_id", "T?")), str(row.get("name") or row.get("label", "N")),
                     str(int(row.get("count", 0) or 0))]
             for j, v in enumerate(vals):
                 item = QTableWidgetItem(v)

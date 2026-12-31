@@ -60,7 +60,7 @@ _MULTILINE_ROWS = ('T wave', 'ST Elevation', 'ST Depression', 'QRS Axis', 'Axis 
 
 # -- REPLAY look: KPI tiles, segmented toggles, class-coloured filters --------
 # Colours of the Lorenz classes, as LorenzCanvas draws the dots.
-_CLASS_COLORS = {"all": "#2F80ED", "N": "#00D215", "S": "#FF3333", "V": "#FF9900", "VE": "#FF66CC", "AE": "#FF66CC", "JE": "#FF66CC", "E": "#FF66CC", "P": "#00E5FF",
+_CLASS_COLORS = {"all": "#2F80ED", "N": "#00D215", "S": "#FF3333", "V": "#FF9900", "VE": "#FF66CC", "AE": "#FF66CC", "JE": "#FF66CC", "J": "#FF66CC", "E": "#FF66CC", "P": "#00E5FF",
                  "AF": "#FFD700", "X": "#888888", "U": "#C878FF"}
 # Accent of each summary tile: heart rate green, VE orange, SVE red, pauses
 # amber, HRV blue, the rest neutral.
@@ -415,8 +415,8 @@ class HolterReplayPanel(QWidget):
         self._lorenz_canvas.beat_labels_saved.connect(
             lambda _n: QTimer.singleShot(0, self.beat_labels_changed.emit))
         # the plot kept square (_SquarePlotHost); the filter buttons under it
-        # on two rows of four, or beside it on two columns of four when the
-        # card is short (_arrange_lorenz). Was: one row of eight, 604 px,
+        # on two rows, or beside it on four rows when the card is short
+        # (_LORENZ_BTN_ROWS, _arrange_lorenz). Was: one row of eight, 604 px,
         # which held the card at 668 px on every screen
         self._lorenz_host = _SquarePlotHost(self._lorenz_canvas)
         self._lorenz_body = QBoxLayout(QBoxLayout.TopToBottom)
@@ -463,8 +463,32 @@ class HolterReplayPanel(QWidget):
         s_act.triggered.connect(lambda _=False: self._set_lorenz_class_filter("S"))
         se_act.triggered.connect(lambda _=False: self._set_lorenz_class_filter("AE"))
         s_btn.setMenu(s_menu)
+        # a click on the button itself: its first class (lorenz_beats.BUTTON_CLASSES)
+        s_btn.clicked.connect(lambda _=False: self._set_lorenz_class_filter("S"))
         s_btn.setStyleSheet(_class_filter_style(False, _CLASS_COLORS.get("S", "#FFFFFF")).replace("QPushButton", "QToolButton"))
         self._lorenz_class_btns["S"] = s_btn
+
+        # The junctional beats: premature (JP, the button's default) or
+        # junctional escape (JE).
+        j_btn = QToolButton()
+        j_btn.setText("J")
+        j_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        j_btn.setPopupMode(QToolButton.MenuButtonPopup)
+        j_btn.setCheckable(True)
+        j_btn.setFixedHeight(28)
+        j_btn.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        j_btn.setCursor(Qt.PointingHandCursor)
+        j_btn.setToolTip("Junctional beats: premature (JP) or junctional escape (JE)")
+        j_menu = QMenu(j_btn)
+        j_menu.setStyleSheet(s_menu.styleSheet())
+        j_menu.addAction("JP   Junctional premature").triggered.connect(
+            lambda _=False: self._set_lorenz_class_filter("JP"))
+        j_menu.addAction("JE   Junctional escape").triggered.connect(
+            lambda _=False: self._set_lorenz_class_filter("JE"))
+        j_btn.setMenu(j_menu)
+        j_btn.clicked.connect(lambda _=False: self._set_lorenz_class_filter("JP"))
+        j_btn.setStyleSheet(_class_filter_style(False, _CLASS_COLORS["J"]).replace("QPushButton", "QToolButton"))
+        self._lorenz_class_btns["J"] = j_btn
 
         # Keep ventricular choices together: V = PVC/VE and E = escape.
         v_btn = QToolButton()
@@ -484,6 +508,7 @@ class HolterReplayPanel(QWidget):
         v_act.triggered.connect(lambda _=False: self._set_lorenz_class_filter("V"))
         e_act.triggered.connect(lambda _=False: self._set_lorenz_class_filter("VE"))
         v_btn.setMenu(v_menu)
+        v_btn.clicked.connect(lambda _=False: self._set_lorenz_class_filter("V"))
         v_btn.setStyleSheet(_class_filter_style(False, _CLASS_COLORS.get("V", "#FFFFFF")).replace("QPushButton", "QToolButton"))
         self._lorenz_class_btns["V"] = v_btn
         self._lorenz_body.addWidget(self._lorenz_grid_w, 0, Qt.AlignVCenter)
@@ -948,7 +973,16 @@ class HolterReplayPanel(QWidget):
     _NARROW_W = 1200                 # below this panel width: less padding in the Play row and the toolbar
     _TABLE_MIN_W = 240               # the summary table card's narrowest width
     _ECG_SHARE = 0.62                # the side cards stay side by side only while the 12-lead card keeps this much
-    _LORENZ_BTN_ORDER = ("all", "N", "P", "AF", "X", "U", "S", "V")
+    # the Lorenz filter buttons' rows, (button, columns it takes): under the
+    # plot, and beside it (True)
+    _LORENZ_BTN_ROWS = {
+        False: ((("all", 1), ("N", 1), ("P", 1), ("AF", 1), ("X", 1)),
+                (("U", 2), ("S", 1), ("J", 1), ("V", 1))),
+        True: ((("all", 1), ("N", 1), ("P", 1)),
+               (("AF", 1), ("X", 2)),
+               (("U", 3),),
+               (("S", 1), ("J", 1), ("V", 1))),
+    }
 
     def _schedule_relayout(self):
         """_relayout once, after the events now queued (one call for many resizes)."""
@@ -1192,21 +1226,45 @@ class HolterReplayPanel(QWidget):
             self._set_side_page(self._side_page)
 
     def _arrange_lorenz(self, beside):
-        """The filter buttons under the plot, two rows of four, or beside
-        it (`beside`), four rows of two."""
+        """The filter buttons under the plot, two rows, or beside it
+        (`beside`), four rows (_LORENZ_BTN_ROWS)."""
         if beside == self._lorenz_beside:
             return
         self._lorenz_beside = beside
         self._lorenz_body.setDirection(QBoxLayout.LeftToRight if beside else QBoxLayout.TopToBottom)
-        cols = 2 if beside else 4
+        rows = self._LORENZ_BTN_ROWS[bool(beside)]
         g = self._lorenz_grid
-        btns = [self._lorenz_class_btns[k] for k in self._LORENZ_BTN_ORDER]
-        for b in btns:
+        for b in self._lorenz_class_btns.values():
             g.removeWidget(b)
-        for i, b in enumerate(btns):
-            g.addWidget(b, i // cols, i % cols)
-        for c in range(4):
+        for r, row in enumerate(rows):
+            c = 0
+            for key, span in row:
+                g.addWidget(self._lorenz_class_btns[key], r, c, 1, span)
+                c += span
+        cols = sum(span for _key, span in rows[0])
+        for c in range(5):
             g.setColumnStretch(c, 1 if c < cols else 0)
+
+    def _lorenz_btns_size(self, beside):
+        """(width, height) px the filter buttons need under the plot or
+        beside it: each column as wide as its widest one-column button, a
+        wider one's missing width shared over its columns."""
+        rows = self._LORENZ_BTN_ROWS[bool(beside)]
+        g = self._lorenz_grid
+        gw, gh = g.horizontalSpacing(), g.verticalSpacing()
+        hint = {k: b.sizeHint() for k, b in self._lorenz_class_btns.items()}
+        cols = [0] * sum(span for _key, span in rows[0])
+        for spanning in (False, True):
+            for row in rows:
+                c = 0
+                for key, span in row:
+                    if (span > 1) == spanning:
+                        lack = hint[key].width() - sum(cols[c:c + span]) - (span - 1) * gw
+                        for k in range(c, c + span):
+                            cols[k] += max(0, -(-lack // span))
+                    c += span
+        bh = max(h.height() for h in hint.values())
+        return sum(cols) + (len(cols) - 1) * gw, len(rows) * bh + (len(rows) - 1) * gh
 
     def _fit_top(self):
         """The middle row's widths. The 12-lead card first: the side cards
@@ -1221,17 +1279,12 @@ class HolterReplayPanel(QWidget):
         if W < 200 or Hs < 40:
             return
         hw = sp.handleWidth()
-        sh = [self._lorenz_class_btns[k].sizeHint().width() for k in self._LORENZ_BTN_ORDER]
-        gs = self._lorenz_grid.horizontalSpacing()
-        bh = max(self._lorenz_class_btns[k].sizeHint().height() for k in self._LORENZ_BTN_ORDER)
-        w4 = sum(max(sh[j], sh[4 + j]) for j in range(4)) + 3 * gs      # buttons under the plot
-        h4 = 2 * bh + gs
-        w2 = max(sh[0::2]) + max(sh[1::2]) + gs                         # beside it
-        h2 = 4 * bh + 3 * gs
+        under_w, under_h = self._lorenz_btns_size(False)      # buttons under the plot
+        side_w, side_h = self._lorenz_btns_size(True)         # beside it
         lay = self._lorenz_card.layout()
         m = lay.contentsMargins()
         pad_w = m.left() + m.right() + 2          # + the card's 1 px border each side
-        min_lorenz = w4 + pad_w
+        min_lorenz = under_w + pad_w
         wide = min_lorenz + self._TABLE_MIN_W + 2 * hw <= (1.0 - self._ECG_SHARE) * W
         self._set_wide_mode(wide)
         if wide:
@@ -1244,12 +1297,12 @@ class HolterReplayPanel(QWidget):
         bsp = self._lorenz_body.spacing()
         ex = _SquarePlotHost._EXTRA_W
         # the canvas height each arrangement gives
-        below = min(ih - h4 - bsp, budget - pad_w - ex)
-        beside = min(ih, budget - pad_w - w2 - bsp - ex) if ih >= h2 else -1
+        below = min(ih - under_h - bsp, budget - pad_w - ex)
+        beside = min(ih, budget - pad_w - side_w - bsp - ex) if ih >= side_h else -1
         use_beside = beside > below
         ch = max(1, beside if use_beside else below)
         if use_beside:
-            lorenz_w = ch + ex + bsp + w2 + pad_w
+            lorenz_w = ch + ex + bsp + side_w + pad_w
         else:
             lorenz_w = max(min_lorenz, ch + ex + pad_w)
         lorenz_w = min(lorenz_w, budget)
@@ -1884,12 +1937,12 @@ class HolterReplayPanel(QWidget):
 
     def _set_lorenz_class_filter(self, key: str):
         key = str(key or "all")
-        if key not in self._lorenz_class_btns and key not in {"VE", "AE", "JE", "E"}:
+        from ..lorenz_beats import button_class
+        if not any(button_class(k, key) == key for k in self._lorenz_class_btns):
             key = "all"
         self._class_filter = key
         for btn_key, btn in self._lorenz_class_btns.items():
-            is_active = (btn_key == key or (btn_key == "V" and key == "VE") or
-                         (btn_key == "S" and key == "AE"))
+            is_active = button_class(btn_key, key) == key
             btn.setChecked(is_active)
             style = _class_filter_style(is_active, _CLASS_COLORS.get(btn_key, "#FFFFFF"))
             if isinstance(btn, QToolButton):
@@ -1902,7 +1955,8 @@ class HolterReplayPanel(QWidget):
         """Update the Lorenz/scatter plot. Points and their classes come from
         the recording's saved PVC / PAC beats and auto segments
         (lorenz_beats: one point per beat, paired with the real next beat,
-        classes N / S / V / P / AF / X / U / Other); the live chunks' RRs
+        classes N / S / V / P / AF / X / U, the junctional premature JP and
+        the escapes VE / AE / JE); the live chunks' RRs
         below are kept for the overview table, and for the plot only when
         those results are not saved."""
         self._last_metrics_list = list(metrics_list or [])
@@ -1955,15 +2009,10 @@ class HolterReplayPanel(QWidget):
         beat_points = lorenz_points(getattr(self, '_lorenz_session_dir', None))
         if beat_points is not None:
             # each class button shows how many beats it holds
-            from collections import Counter as _Counter
-            _counts = _Counter(p[3] for p in beat_points)
-            _names = {"all": "All", "U": "Unidentified", "VE": "VE", "AE": "AE", "JE": "JE"}
+            from ..lorenz_beats import BUTTON_NAMES as _names, button_class, class_counts
+            _counts = class_counts(beat_points)
             for _k, _b in self._lorenz_class_btns.items():
-                _shown_key = _k
-                if _k == "S" and self._class_filter == "AE":
-                    _shown_key = "AE"
-                elif _k == "V" and self._class_filter == "VE":
-                    _shown_key = "VE"
+                _shown_key = button_class(_k, self._class_filter)
                 _n = len(beat_points) if _shown_key == "all" else _counts.get(_shown_key, 0)
                 _b.setText(f"{_names.get(_shown_key, _shown_key)}  {_n}")
             self._schedule_relayout()       # the buttons' widths changed with their counts

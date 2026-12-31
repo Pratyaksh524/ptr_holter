@@ -1097,33 +1097,25 @@ def pause_list(beat_times: Sequence[float], no_qrs: Sequence[Tuple[float, float]
     return out
 
 
-def junctional_premature_not_sve(beat: Dict[str, Any], label: str) -> bool:
-    """True for a beat escape_detection marked junctional premature whose
-    report label / class is `label` 'S' and that the doctor has not
-    relabelled: it is counted on its own, not as SVE -- the report
-    (junctional_premature_out_of_sve) and OVERVIEW / REPLAY's S Total
-    (recording_stats; 2026-12-29, the user: "junctional premature ko S
-    Total se bhi hata do") read this one rule."""
-    return bool(beat.get('junctional_premature')) and label == 'S' and not beat.get('edited')
-
-
-def junctional_premature_out_of_sve(beats: Sequence[Dict[str, Any]]) -> None:
-    """Take the junctional premature beats out of the report's SVE (PAC)
-    counts, in place: a beat escape_detection marked junctional premature
-    that is 'S' after the report's relabelling (its PAC label, or an SVT
-    segment's class) gets the label 'J', the MIT-BIH code of a junctional
-    premature beat. label_beat_sequences then gives it no PAC pattern, so it
-    is in no SVE count or pattern, Longest / Fastest SV run, hourly SVE
-    column, SVE strip or SVE rate. It is still a beat (Total beats, the
-    hourly Beats column), and page 1's "Junctional premature" row
-    (summarize_escape_beats) is the only place it is counted. Full
-    Disclosure shows it the same way: JP, no PAC (2026-12-28, the user:
-    "junctional premature PAC me na gine ... uske liye alag se 1st page par
-    entry h naa toh ussi me aaye ye bss"). A beat the doctor relabelled
-    ('edited') keeps the doctor's label (junctional_premature_not_sve).
-    Run it before bridged_unreadable_beats and label_beat_sequences."""
-    for b in beats or []:
-        if junctional_premature_not_sve(b, b.get('label')):
+def junctional_premature_out_of_sve(beats: Sequence[Dict[str, Any]], classes: Sequence[str]) -> None:
+    """Give the junctional premature beats (lorenz_beats.
+    is_junctional_premature) of class 'S', 'X', 'U' or 'Other' (`classes`, of
+    `beats`, same order) the label 'J' in place, the MIT-BIH code of a
+    junctional premature beat, after the report's relabelling ('S', or 'Q'
+    for one under Artifact / Unidentified / VFib). label_beat_sequences then
+    gives it no PAC pattern, so it is in no SVE count or pattern, Longest /
+    Fastest SV run, hourly SVE column, SVE strip or SVE rate, and it is a
+    beat (Total beats, the hourly Beats column). One of class 'N' / 'AF'
+    keeps its 'N': it was no SVE and is in Total already; one in a VT run
+    keeps its 'V', so the run and Total VE stay whole. Page 1 counts all of
+    them in its "Junctional premature" row. Full Disclosure shows them the
+    same way: JP, no PAC (2026-12-28, the user: "junctional premature PAC me
+    na gine ... uske liye alag se 1st page par entry h naa toh ussi me aaye
+    ye bss"). Run it before bridged_unreadable_beats and
+    label_beat_sequences."""
+    from .lorenz_beats import is_junctional_premature
+    for b, c in zip(beats or [], classes or []):
+        if c in ('S', 'X', 'U', 'Other') and is_junctional_premature(b):
             b['label'] = 'J'
 
 
@@ -1262,7 +1254,8 @@ def keep_detector_ectopic_under_artifact(beats, classes) -> List[str]:
     it V / S (lorenz_beats.lorenz_points; 2026-12-30, the user: "Lorenz ko
     bhi report wala exception de do"). Every other X stays
     X -- an N beat, or a beat V / S only by a VT / SVT segment, under
-    Artifact."""
+    Artifact -- but a junctional premature one is counted as that
+    (lorenz_beats.junctional_premature_class, on these classes)."""
     out = list(classes)
     for i, (b, c) in enumerate(zip(beats, out)):
         label = str(b.get('label', '') or '')
@@ -1287,7 +1280,8 @@ def report_count_beats(raw, segments, live_beats=None) -> Dict[str, Any]:
     premature beats out of SVE), 'seq' (the beats the V / S patterns are
     read from, label_beat_sequences run on them: all, less an unreadable
     stretch bridged inside one VT / SVT segment -- bridged_unreadable_beats),
-    'escape' (summarize_escape_beats)}. (2026-12-29, E20: moved out of the
+    'escape' (summarize_escape_beats, its 'junctional_premature' by
+    lorenz_beats.is_junctional_premature)}. (2026-12-29, E20: moved out of the
     report's page 1, its results unchanged.)"""
     from .holter_summary_calc import label_beat_sequences
     from_detector = raw is not None
@@ -1327,8 +1321,11 @@ def report_count_beats(raw, segments, live_beats=None) -> Dict[str, Any]:
             elif c in ('X', 'U', 'Other') and b.get('label') != 'P':
                 b['label'] = 'Q'
         # junctional premature beats: page 1's "Junctional premature" row
-        # only, not SVE (junctional_premature_out_of_sve)
-        junctional_premature_out_of_sve(beats)
+        # only, not SVE; one under Artifact / Unidentified is a beat too, not 'Q'
+        junctional_premature_out_of_sve(beats, classes)
+        if escape:
+            from .lorenz_beats import is_junctional_premature
+            escape['junctional_premature'] = sum(1 for b in beats if is_junctional_premature(b))
     # The beats the V / S patterns (runs, couplets ...) are read from: all
     # of them, less an unreadable stretch inside one VT / SVT segment
     # between two beats of its kind (bridged_unreadable_beats) -- the run
@@ -1554,8 +1551,8 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
       'start_time' (epoch s), 'duration_sec',
       'total_beats' (N + V + S + AF + P, the escape and junctional
       premature beats too), 've_total' (PVCs + VT beats), 'sve_total' (PACs
-      + SVT beats, less the junctional premature ones --
-      junctional_premature_not_sve) -- lorenz_beats.beat_classes with the
+      + SVT beats, less the junctional premature ones -- lorenz_beats.
+      junctional_premature_class) -- lorenz_beats.beat_classes with the
       report's Artifact exception (keep_detector_ectopic_under_artifact),
       'hr': {'avg', 'max', 'max_t', 'min', 'min_t'} or None,
       'sinus_max', 'sinus_min': (bpm, s) or None,
@@ -1563,15 +1560,17 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
       'pauses': [(s, RR s)] (pause_list()),
       'tachy', 'brady': {'sec', 'pct'} (rate_time()),
       'x_total': beats under an Artifact label (50 / 60 Hz; the Lorenz X
-      class) less the detector's own PVCs / PACs there, 'u_total':
+      class) less the detector's own PVCs / PACs and the junctional
+      premature beats there, 'u_total':
       unreadable 'Q' / Unidentified ones (Lorenz U),
       'af': {'episodes', 'total_sec', 'pct', 'longest_sec' (af_summary of
       af_episodes), 'avg_hr', 'spans': [(start s, end s, type)] in time order
       (OVERVIEW's / REPLAY's row click)},
       'paced': paced_stats(),
       'escape': escape_detection.summarize_escape_beats (the escape beats /
-      escape rhythms of each kind and 'junctional_premature' -- report page
-      1's rows; {} when it cannot be read).
+      escape rhythms of each kind) and 'junctional_premature' (the beats
+      Full Disclosure marks JP: lorenz_beats.is_junctional_premature) --
+      report page 1's rows; {} when it cannot be read.
     Times are seconds from the recording start. Reads saved results only."""
     path = os.path.join(session_dir or '', 'recording.ecgh')
     if not session_dir or not os.path.exists(path):
@@ -1621,12 +1620,15 @@ def recording_stats(session_dir: str) -> Optional[Dict[str, Any]]:
     # HISTOGRAM classes are not changed (beat_classes).
     from .lorenz_beats import beat_classes
     classes = keep_detector_ectopic_under_artifact(beats, beat_classes(beats, segments))
-    # a junctional premature S beat: 'J', out of S Total as out of page 1's
-    # SVE -- counted in Total and in its own row ('escape' below, OVERVIEW)
-    classes = ['J' if junctional_premature_not_sve(b, c) else c for b, c in zip(beats, classes)]
+    # a junctional premature beat: 'J', out of S Total as out of page 1's
+    # SVE, and out of X / U -- counted in Total and in its own row ('escape'
+    # below, OVERVIEW); one in a VT run stays V, and is in that row too
+    from .lorenz_beats import is_junctional_premature, junctional_premature_class
+    classes = [junctional_premature_class(b, c) for b, c in zip(beats, classes)]
     try:
         from .escape_detection import summarize_escape_beats
         escape = summarize_escape_beats(beats)
+        escape['junctional_premature'] = sum(1 for b in beats if is_junctional_premature(b))
     except Exception as e:
         print(f"[HolterReport] escape summary unavailable: {e}")
         escape = {}

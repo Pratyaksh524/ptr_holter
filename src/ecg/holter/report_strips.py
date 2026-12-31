@@ -744,13 +744,14 @@ def _fast_runs(session_dir: str, path: str) -> Optional[Dict[str, List[Tuple[int
             g['edited'] = True
     segments = apply_edits_to_segments(get_cached_detection(path), session_dir) or []
     beats.sort(key=lambda b: float(b.get('timestamp', 0.0) or 0.0))
-    for b, c in zip(beats, beat_classes(beats, segments)):
+    classes = beat_classes(beats, segments)
+    for b, c in zip(beats, classes):
         if c in ('V', 'S') and b.get('label') in ('N', 'S', 'V'):
             b['label'] = c
         elif c in ('X', 'U', 'Other') and b.get('label') != 'P':
             b['label'] = 'Q'
     # as page 1: a junctional premature beat is no SV run beat
-    junctional_premature_out_of_sve(beats)
+    junctional_premature_out_of_sve(beats, classes)
     seq = beats
     bridged = bridged_unreadable_beats(beats, segments)
     if bridged:

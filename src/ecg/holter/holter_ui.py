@@ -2086,6 +2086,8 @@ class HolterMainWindow(QDialog):
         # the OVERVIEW Templates table shows these cards (connected before
         # the first build below, so it gets that one too)
         self._template_panel.templates_changed.connect(self._expert_panel.set_template_rows)
+        # a card edit saves beat labels (2026-12-31): everything reads them again
+        self._template_panel.beat_labels_changed.connect(self._on_lorenz_beat_labels_changed)
         if self._replay_engine:
             try:
                 self._template_panel.set_replay_engine(self._replay_engine)
@@ -2387,7 +2389,14 @@ class HolterMainWindow(QDialog):
         if beats is not None:
             self._set_report_stats(path)
             self._set_r_on_t_summary(beats)
-            return pattern_beats(beats, self._metrics_list)
+            out = pattern_beats(beats, self._metrics_list)
+            # a beat the doctor relabelled is no junctional premature event
+            # (lorenz_beats.is_junctional_premature; pattern_beats keeps the
+            # detector's mark but not 'edited')
+            for g, b in zip(out, beats):
+                if b.get('edited'):
+                    g.pop('junctional_premature', None)
+            return out
         # not computed for this recording yet: no R-on-T value ("-") and no
         # report numbers, not those of the recording opened before
         self._r_on_t_text = None
@@ -2444,7 +2453,8 @@ class HolterMainWindow(QDialog):
     def _on_lorenz_beat_labels_changed(self):
         """The doctor gave the selected beats another label from the LORENZ
         or REPLAY scatter's right-click menu (FreehandLorenzCanvas, saved in
-        beat_label_edits; 2026-12-30, the user): the HISTOGRAM tab reads the
+        beat_label_edits; 2026-12-30, the user), or a TEMPLATE card's beats
+        another class (holter_template._relabel_cards, 2026-12-31): the HISTOGRAM tab reads the
         beats again (it does that itself for its own changes), then
         everything _on_beat_labels_changed reads again."""
         if hasattr(self, '_hist_panel'):
@@ -2457,9 +2467,9 @@ class HolterMainWindow(QDialog):
         detector's beats is read again -- the summary's NN HRV and the report
         numbers (OVERVIEW / REPLAY), the event lists and R-on-T, both Lorenz
         plots, the RR trends (OVERVIEW / REPLAY / LORENZ, the ST tab's HR
-        graph), the HRV tab. The TEMPLATE cards are not rebuilt here (that
-        would drop the card class changes made there, which are not saved):
-        they read the new label when the recording is opened again. The wait
+        graph), the HRV tab, the TEMPLATE cards (since 2026-12-31, when their
+        own edits became saved beat labels: built again now if that tab is
+        on screen, else when it is next shown). The wait
         cursor meanwhile (~1 s for 37 min of recording, ~4 s for 14 h)."""
         path = getattr(getattr(self._replay_engine, '_reader', None), 'path', None) if self._replay_engine else None
         if not path:
@@ -2486,6 +2496,8 @@ class HolterMainWindow(QDialog):
                 self._st_panel.refresh_hr_graph()
             if hasattr(self, '_hrv_panel'):
                 self._hrv_panel.update_hrv(self._metrics_list, self._summary, session_dir=self.session_dir)
+            if hasattr(self, '_template_panel'):
+                self._template_panel.refresh_after_beat_labels()
         finally:
             QApplication.restoreOverrideCursor()
 
@@ -3303,6 +3315,11 @@ class HolterMainWindow(QDialog):
         if self._writer:
             try:
                 self._finalize_live_writer()
+            except Exception:
+                pass
+        if hasattr(self, '_template_panel'):
+            try:
+                self._template_panel.stop_background()      # its shape reader of a long recording
             except Exception:
                 pass
         if self._replay_engine:

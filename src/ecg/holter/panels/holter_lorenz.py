@@ -752,6 +752,7 @@ class FreehandLorenzCanvas(LorenzCanvas):
         self._lasso = []              # QPointF, widget pixels
         self._lasso_drawing = False
         self._relabel_dir = None      # set_relabel_session_dir: the tab's recording folder
+        self._jp_times = set()        # the times of the JP dots shown (set_data)
 
     def set_relabel_session_dir(self, getter):
         """Turn the saved beat labels on for this scatter (LORENZ, REPLAY):
@@ -885,7 +886,7 @@ class FreehandLorenzCanvas(LorenzCanvas):
         complete RR scatter: the DeltaRR and the time-sharing views have no
         dot-to-beat map."""
         from ..beat_label_edits import LABELS
-        plain = self._view_mode == "lorenz" and self._display_mode == "complete"
+        plain =  self._view_mode == "lorenz" and self._display_mode == "complete"
         beats = beats_at_times(sd, self._selected_beat_times()) if plain and self._selected_indices else []
         if not plain:
             text = "Beat labels: in the complete RR scatter only"
@@ -897,7 +898,7 @@ class FreehandLorenzCanvas(LorenzCanvas):
             when = _format_system_time(sd, min(ts))
             if len(beats) > 1:
                 when += f" - {_format_system_time(sd, max(ts))}"
-            now = Counter(str(b.get('label', 'N')) for b in beats)
+            now = Counter(self._beat_letter(b) for b in beats)
             text = (f"{len(beats)} beat{'s' if len(beats) != 1 else ''}  \u00B7  {when}  \u00B7  "
                     + ", ".join(f"{lab} {n}" for lab, n in sorted(now.items())))
         head = menu.addAction("   " + text)
@@ -927,6 +928,16 @@ class FreehandLorenzCanvas(LorenzCanvas):
             attr_menu.addAction(
                 f"Back to the detector's label ({len(changed)} changed beat{'s' if len(changed) != 1 else ''})"
             ).triggered.connect(lambda _c=False: self._relabel_selected(sd, changed, None))
+
+    def _beat_letter(self, beat) -> str:
+        """A selected beat's letter in the right-click line: JP for a dot of
+        the plot's JP class (one of an SVT run has the label N), VE / AE / JE
+        for an escape beat, else its label."""
+        if float(beat.get('timestamp', 0.0) or 0.0) in self._jp_times:
+            return 'JP'
+        if str(beat.get('label', 'N')) == 'E' or beat.get('escape_type'):
+            return {'ventricular': 'VE', 'atrial': 'AE', 'junctional': 'JE'}.get(beat.get('escape_type'), 'VE')
+        return str(beat.get('label', 'N'))
 
     def _relabel_selected(self, sd: str, beats, new_label: Optional[str], escape_type: Optional[str] = None):
         """Save `new_label` (None: the detector's own) for `beats`
@@ -1016,7 +1027,19 @@ class FreehandLorenzCanvas(LorenzCanvas):
 
     # the shape is in pixels: anything that moves or replaces the dots drops it
     def set_data(self, *args, **kwargs):
+        """LorenzCanvas.set_data; a junctional premature dot ('JP') is given
+        to it as 'JE', so both junctional classes have the one colour of
+        LorenzCanvas's colour map, which has no JP (white, "Other", without
+        this; not added there: holter_widgets.py is in the saved beats' cache
+        key, an edit re-analyses every recording). Colour only: the filter
+        buttons, counts and saved labels read lorenz_beats' own classes, and
+        the right-click line names those dots JP (_jp_times: their times)."""
         self._clear_lasso()
+        if kwargs.get('beat_classes'):
+            kwargs['beat_classes'] = ['JE' if c == 'JP' else c for c in kwargs['beat_classes']]
+        self._jp_times = {float(p[0]) for p in kwargs.get('rr_points') or [] if p[2] == 'JP'}
+        if self._jp_times:
+            kwargs['rr_points'] = [(p[0], p[1], 'JE') if p[2] == 'JP' else p for p in kwargs['rr_points']]
         super().set_data(*args, **kwargs)
 
     def wheelEvent(self, event):
@@ -1232,7 +1255,9 @@ class HolterLorenzPanel(QWidget):
         self.lorenz_canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         l_layout.addWidget(self.lorenz_canvas, 1)
 
-        # Filter buttons matching the Template tab
+        # Filter buttons, two rows: All N P AF X / Unidentified (two columns
+        # wide) S J V. S, J and V hold two classes each (lorenz_beats.
+        # BUTTON_CLASSES): a click shows the first, the menu has both.
         btn_row = QGridLayout()
         btn_row.setHorizontalSpacing(4)
         btn_row.setVerticalSpacing(4)
@@ -1256,8 +1281,12 @@ class HolterLorenzPanel(QWidget):
             btn.setCursor(Qt.PointingHandCursor)
             btn.clicked.connect(lambda checked=False, k=key: self._set_lorenz_filter(k))
             self._filter_btns[key] = btn
-            _i = len(self._filter_btns) - 1
-            btn_row.addWidget(btn, _i // 4, _i % 4)
+            if key == "U":
+                btn_row.addWidget(btn, 1, 0, 1, 2)
+            else:
+                btn_row.addWidget(btn, 0, len(self._filter_btns) - 1)
+        for _c in range(5):
+            btn_row.setColumnStretch(_c, 1)
 
         # S is a compact dropdown: SVE/PAC or atrial escape.
         s_btn = QToolButton()
@@ -1265,7 +1294,9 @@ class HolterLorenzPanel(QWidget):
         s_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
         s_btn.setPopupMode(QToolButton.MenuButtonPopup)
         s_btn.setCheckable(True)
-        s_btn.setFixedSize(72, 28)
+        s_btn.setFixedHeight(28)
+        s_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        s_btn.setCursor(Qt.PointingHandCursor)
         s_btn.setToolTip("Supraventricular beats: SVE/PAC or atrial escape")
         s_menu = QMenu(s_btn)
         s_menu.setStyleSheet(f"QMenu{{background:{UI_PANEL};color:{UI_TEXT};border:1px solid {UI_BORDER};}}"
@@ -1275,10 +1306,33 @@ class HolterLorenzPanel(QWidget):
         s_act.triggered.connect(lambda _=False: self._set_lorenz_filter("S"))
         se_act.triggered.connect(lambda _=False: self._set_lorenz_filter("AE"))
         s_btn.setMenu(s_menu)
+        s_btn.clicked.connect(lambda _=False: self._set_lorenz_filter("S"))
         s_btn.setStyleSheet(_style_filter_btn(active=False).replace("QPushButton", "QToolButton"))
         self._filter_btns["S"] = s_btn
-        _i = len(self._filter_btns) - 1
-        btn_row.addWidget(s_btn, _i // 4, _i % 4)
+        btn_row.addWidget(s_btn, 1, 2)
+
+        # J holds the junctional beats: premature (JP, its default) or
+        # junctional escape (JE).
+        j_btn = QToolButton()
+        j_btn.setText("J")
+        j_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        j_btn.setPopupMode(QToolButton.MenuButtonPopup)
+        j_btn.setCheckable(True)
+        j_btn.setFixedHeight(28)
+        j_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        j_btn.setCursor(Qt.PointingHandCursor)
+        j_btn.setToolTip("Junctional beats: premature (JP) or junctional escape (JE)")
+        j_menu = QMenu(j_btn)
+        j_menu.setStyleSheet(s_menu.styleSheet())
+        j_menu.addAction("JP   Junctional premature").triggered.connect(
+            lambda _=False: self._set_lorenz_filter("JP"))
+        j_menu.addAction("JE   Junctional escape").triggered.connect(
+            lambda _=False: self._set_lorenz_filter("JE"))
+        j_btn.setMenu(j_menu)
+        j_btn.clicked.connect(lambda _=False: self._set_lorenz_filter("JP"))
+        j_btn.setStyleSheet(_style_filter_btn(active=False).replace("QPushButton", "QToolButton"))
+        self._filter_btns["J"] = j_btn
+        btn_row.addWidget(j_btn, 1, 3)
 
         # V is a compact clinical dropdown: ordinary ventricular ectopy (V)
         # or ventricular escape (VE).
@@ -1288,7 +1342,9 @@ class HolterLorenzPanel(QWidget):
         v_btn.setPopupMode(QToolButton.MenuButtonPopup)
         v_btn.setCheckable(True)
         v_btn.setChecked(False)
-        v_btn.setFixedSize(72, 28)
+        v_btn.setFixedHeight(28)
+        v_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        v_btn.setCursor(Qt.PointingHandCursor)
         v_btn.setToolTip("Ventricular beats: VE/PVC or Escape")
         v_menu = QMenu(v_btn)
         v_menu.setStyleSheet(f"QMenu{{background:{UI_PANEL};color:{UI_TEXT};border:1px solid {UI_BORDER};}}"
@@ -1298,10 +1354,10 @@ class HolterLorenzPanel(QWidget):
         v_act.triggered.connect(lambda _=False: self._set_lorenz_filter("V"))
         e_act.triggered.connect(lambda _=False: self._set_lorenz_filter("VE"))
         v_btn.setMenu(v_menu)
+        v_btn.clicked.connect(lambda _=False: self._set_lorenz_filter("V"))
         v_btn.setStyleSheet(_style_filter_btn(active=False).replace("QPushButton", "QToolButton"))
         self._filter_btns["V"] = v_btn
-        _i = len(self._filter_btns) - 1
-        btn_row.addWidget(v_btn, _i // 4, _i % 4)
+        btn_row.addWidget(v_btn, 1, 4)
         l_layout.addLayout(btn_row)
 
         # beats per class (plain text: the space under the buttons was empty)
@@ -1516,8 +1572,8 @@ class HolterLorenzPanel(QWidget):
         """Each filter button shows its beat count; the table lists them with
         their share (the points the plot shows; plain labels when there are
         none saved)."""
+        from ..lorenz_beats import BUTTON_NAMES as names, button_class, class_counts
         points = getattr(self, "_beat_points", None)
-        names = {"all": "All", "U": "Unidentified", "VE": "VE", "AE": "AE", "JE": "JE"}
         table = getattr(self, "_class_table", None)
         if points is None:
             for k, b in self._filter_btns.items():
@@ -1525,23 +1581,21 @@ class HolterLorenzPanel(QWidget):
             if table is not None:
                 table.setRowCount(0)
             return
-        from collections import Counter
-        counts = Counter(p[3] for p in points)
+        # (a junctional premature beat of a VT run is in JP and in V: the rows
+        # can add up to more than Total by those)
+        counts = class_counts(points)
         total = len(points)
         for k, b in self._filter_btns.items():
-            shown_key = k
-            if k == "S" and self._current_filter == "AE":
-                shown_key = "AE"
-            elif k == "V" and self._current_filter == "VE":
-                shown_key = "VE"
+            shown_key = button_class(k, self._current_filter)
             n = total if shown_key == "all" else counts.get(shown_key, 0)
             b.setText(f"{names.get(shown_key, shown_key)}  {n:,}")
         if table is None:
             return
-        order = [k for k in ("N", "S", "V", "VE", "AE", "JE", "P", "AF", "X", "U") if counts.get(k)]
+        order = [k for k in ("N", "S", "V", "VE", "AE", "JP", "JE", "P", "AF", "X", "U") if counts.get(k)]
         table.setRowCount(len(order) + 1)
         full = {"N": "Normal (sinus)", "S": "Supraventricular", "V": "Ventricular",
-                "VE": "Ventricular escape", "AE": "Atrial escape", "JE": "Junctional escape", "P": "Paced",
+                "VE": "Ventricular escape", "AE": "Atrial escape", "JP": "Junctional premature",
+                "JE": "Junctional escape", "P": "Paced",
                 "AF": "AF / Atrial flutter", "X": "Artifact", "U": "Unidentified"}
         rows = [(full.get(k, class_names.get(k, k)) + f" ({k})", counts[k]) for k in order] + [("Total", total)]
         for r, (name, n) in enumerate(rows):
@@ -1555,15 +1609,17 @@ class HolterLorenzPanel(QWidget):
             table.setRowHeight(r, 24)
 
     def _set_lorenz_filter(self, key: str):
+        from ..lorenz_beats import CLASS_NAMES, button_class
         self._current_filter = key
         for k, btn in self._filter_btns.items():
-            is_active = (k == key or (k == "V" and key == "VE") or
-                         (k == "S" and key == "AE"))
+            is_active = button_class(k, key) == key
             btn.setChecked(is_active)
             style = _style_filter_btn(active=is_active)
             if isinstance(btn, QToolButton):
                 style = style.replace("QPushButton", "QToolButton")
             btn.setStyleSheet(style)
+        # S / J / V name and count the class picked in their menu
+        self._update_class_counts(CLASS_NAMES)
         self._apply_lorenz_filter()
 
     def _apply_lorenz_filter(self):
